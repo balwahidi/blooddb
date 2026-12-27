@@ -1459,6 +1459,7 @@ pub fn Engine.checkpoint(mut eng: Engine) -> u64 needs { std.sys.Fs } {
     // The lazy fallback preserves direct-Engine correctness without making steady
     // checkpoints reread the prior snapshot or WAL.
     ensure_checkpoint_meta(mut eng)
+    let _ = Engine.compact_storage(mut eng)
     let cpid = eng.next_checkpoint_id
     let ddls = collect_schema_ddls(eng)
     let image = encode_snapshot(eng, cpid, ddls.view_of())
@@ -1502,7 +1503,6 @@ pub fn Engine.checkpoint(mut eng: Engine) -> u64 needs { std.sys.Fs } {
     } catch { _ => false }
     if !rotated { eng.checkpoint_in_progress = false; return 0u64 }
 
-    let _ = Engine.compact_storage(mut eng)
     note_snapshot_image(mut eng, image.len())
     eng.next_checkpoint_id = cpid + 1u64
     eng.wal_frames_since_checkpoint = 0u64
@@ -1555,6 +1555,7 @@ pub fn Engine.prepare_pinned_checkpoint(mut eng: Engine, now_ns: u64) -> Option<
     ensure_checkpoint_meta(mut eng)
     let snap_path = Engine.snapshot_path(eng)
     if snap_path.is_empty() { return .None }
+    let _ = Engine.compact_storage(mut eng)
 
     let cpid = eng.next_checkpoint_id
     let ddls = collect_schema_ddls(eng)
@@ -1839,7 +1840,6 @@ pub fn Engine.finish_checkpoint_rotate(
     } catch { _ => false }
     if !rotated { return 0u64 }
 
-    let _ = Engine.compact_storage(mut eng)
     note_snapshot_image(mut eng, image_len)
 
     // Adaptive WAL checkpoint threshold: scale with dataset size (2 MiB .. 16 MiB)
