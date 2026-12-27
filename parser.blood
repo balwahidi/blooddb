@@ -176,8 +176,14 @@ priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         p.advance()
         p.expect_kw("TRANSACTION")?
         // Optional READ ONLY / READ WRITE / WITH CONSISTENT SNAPSHOT
-        while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
-        return .Begin
+        let consistent = false
+        while p.peek().kind != .Semi && p.peek().kind != .Eof {
+            if p.peek().kind == .Ident && ascii_to_upper(p.peek().text) == "CONSISTENT" {
+                consistent = true
+            }
+            p.advance()
+        }
+        return if consistent { .BeginConsistent } else { .Begin }
     }
     if kw == "COMMIT" {
         p.advance()

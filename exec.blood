@@ -829,13 +829,29 @@ pub fn execute_stmt(
             .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
         }
 
+        .BeginConsistent => {
+            if sess.tx.active {
+                let _ = commit_tx(mut eng, mut sess, log_wal)
+            }
+            let tid = eng.alloc_tx_id()
+            sess.tx.begin(tid)
+            if eng.ensure_tx_read_view(tid, std.sys.Clock.now()) is .Err(emsg) {
+                eng.locks.release_all(tid)
+                sess.tx.reset()
+                return .Err { code: 1021u16, sqlstate: "HY000", msg: emsg }
+            }
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
         .Commit => {
             commit_tx(mut eng, mut sess, log_wal)
         }
 
         .Rollback => {
             if sess.tx.active {
-                eng.locks.release_all(sess.tx.tx_id)
+                let tid = sess.tx.tx_id
+                eng.release_tx_view(tid)
+                eng.locks.release_all(tid)
                 sess.tx.reset()
             }
             .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
@@ -948,17 +964,29 @@ pub fn execute_stmt(
         .Select(sel) => exec_select(mut eng, mut sess, sel, params),
 
         .Insert { db, table, cols, rows, select_src, ignore, replace, on_dup } => {
-            exec_insert(mut eng, mut sess, db, table, cols, rows, select_src, ignore, replace, on_dup, params, log_wal)
+            let prev_cr = sess.tx_current_read
+            sess.tx_current_read = true
+            let r = exec_insert(mut eng, mut sess, db, table, cols, rows, select_src, ignore, replace, on_dup, params, log_wal)
+            sess.tx_current_read = prev_cr
+            r
         }
 
         .Update { target, joins, sets, where_expr, order_by, limit, .. } => {
+            let prev_cr = sess.tx_current_read
+            sess.tx_current_read = true
             let (db, table, alias) = if target is .Base { db, name, alias } { (db.clone(), name.clone(), alias.clone()) } else { ("", "", "") }
-            exec_update(mut eng, mut sess, db, table, alias, joins, sets, where_expr, order_by, limit, params, log_wal)
+            let r = exec_update(mut eng, mut sess, db, table, alias, joins, sets, where_expr, order_by, limit, params, log_wal)
+            sess.tx_current_read = prev_cr
+            r
         }
 
         .Delete { from, where_expr, order_by, limit, .. } => {
+            let prev_cr = sess.tx_current_read
+            sess.tx_current_read = true
             let (db, table, alias) = if from is .Base { db, name, alias } { (db.clone(), name.clone(), alias.clone()) } else { ("", "", "") }
-            exec_delete(mut eng, mut sess, db, table, alias, where_expr, order_by, limit, params, log_wal)
+            let r = exec_delete(mut eng, mut sess, db, table, alias, where_expr, order_by, limit, params, log_wal)
+            sess.tx_current_read = prev_cr
+            r
         }
     }
 }
@@ -1415,6 +1443,7 @@ priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResu
     // Atomic preflight: validate the whole transaction against a simulated view before
     // touching any base table, so a conflict rejects with ZERO partial mutations.
     if preflight_validate_and_lock(mut eng, sess) is .Some(err) {
+        eng.release_tx_view(tx_id)
         eng.locks.release_all(tx_id)
         sess.tx.reset()
         return err
@@ -1423,6 +1452,7 @@ priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResu
     if log_wal && canon.len() > 0u64 {
         wal_log_commit(mut eng, canon)
     }
+    eng.release_tx_view(tx_id)
     eng.locks.release_all(tx_id)
     sess.tx.reset()
     .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
@@ -1512,6 +1542,7 @@ pub fn apply_single_set_var(
             return true
         }
         if new_ac && !sess.autocommit && sess.tx.active {
+            eng.release_tx_view(sess.tx.tx_id)
             eng.locks.release_all(sess.tx.tx_id)
             sess.tx.reset()
         }
@@ -1541,6 +1572,7 @@ pub fn prepare_ddl_wal(
 ) -> Result<Option<PreparedDdl>, ExecResult> needs { std.sys.Clock } {
     if eng.wal_path.is_empty() { return .Ok(.None) }
     let now_ns = std.sys.Clock.now()
+    let _ = eng.reap_aborted_tx_views(now_ns)
     match stmt {
         .CreateDb { name, if_not_exists } => {
             let k = ascii_to_lower(name)
@@ -1957,6 +1989,7 @@ pub fn prepare_commit_wal(mut eng: Engine, mut sess: Session) -> Result<Vec<u8>,
         return .Err(err)
     }
     let now_ns = std.sys.Clock.now()
+    let _ = eng.reap_aborted_tx_views(now_ns)
     let canon = canonicalize_tx_ops_with_autoinc(eng, sess.tx.ops.view_of())
     let est_ret = estimate_tx_retention_bytes(eng, canon.view_of())
     let tbl_growth = estimate_tx_table_growth(eng, canon.view_of())
@@ -2037,6 +2070,7 @@ pub fn finalize_commit_apply(mut eng: Engine, mut sess: Session, flush_ok: bool,
     }
     let tx_id = sess.tx.tx_id
     if !flush_ok {
+        eng.release_tx_view(tx_id)
         eng.locks.release_all(tx_id)
         sess.tx.reset()
         return .Err { code: 1021u16, sqlstate: "HY000", msg: "WAL group-commit flush failed; transaction aborted cleanly" }
@@ -2046,6 +2080,7 @@ pub fn finalize_commit_apply(mut eng: Engine, mut sess: Session, flush_ok: bool,
     }
     let canon = canonicalize_tx_ops_with_autoinc(eng, sess.tx.ops.view_of())
     apply_canonical_ops(mut eng, canon.view_of())
+    eng.release_tx_view(tx_id)
     eng.locks.release_all(tx_id)
     sess.tx.reset()
     .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
@@ -2059,76 +2094,141 @@ pub struct LiveRow {
 }
 
 priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
-    if eng.dbs.get_view(db_k) is .Some(d) {
-        if d.tables.get_view(tbl_k) is .Some(t) {
-            let cols = t.cols.clone()
-            let out: Vec<LiveRow> = []
-            let rid_to_idx: Map<u64, u64> = Map.new()
+    let cols: Vec<ColDef> = []
+    let out: Vec<LiveRow> = []
+    let rid_to_idx: Map<u64, u64> = Map.new()
+    let found_table = false
 
-            let rc = eng.page_store.row_count(t.page_table_id)
-            if t.page_table_id < eng.page_store.tables.len_linear() {
-                let pv = eng.page_store.tables.view_linear()[t.page_table_id].pages.view_linear()
-                let seen: u64 = 0u64
-                let pi: u64 = 0u64
-                while pi < pv.len && seen < rc {
-                    if (pi & 7u64) == 0u64 && eng.is_snapshot_aborted() {
-                        return .Some((cols, []))
-                    }
-                    std.sync.Shared.with(pv[pi]) { pg =>
-                        let si: u64 = 0u64
-                        while si < pg.slots.len() && seen < rc {
-                            if pg.slots[si].alive {
-                                rid_to_idx.insert(seen, out.len())
-                                out.push(LiveRow { row_id: seen, vals: pg.slots[si].vals.clone() })
-                            }
-                            seen = seen + 1u64
-                            si = si + 1u64
-                        }
-                    }
-                    pi = pi + 1u64
-                }
-            }
-
-            if sess.tx.active {
-                let oi: u64 = 0u64
-                while oi < sess.tx.ops.len() {
-                    let op = sess.tx.ops[oi]
-                    if op.db == db_k && op.table == tbl_k {
-                        match op.kind {
-                            .Insert => {
-                                rid_to_idx.insert(op.row_id, out.len())
-                                out.push(LiveRow { row_id: op.row_id, vals: op.vals.clone() })
-                            }
-                            .Update => {
-                                if rid_to_idx.lookup(op.row_id) is .Some(idx) {
-                                    out[idx].vals = op.vals.clone()
+    // Repeatable Read consistent snapshot: when inside an active explicit transaction
+    // and NOT executing a locking read or DML (tx_current_read == false), read the
+    // pinned multi-table TxReadView first (immune to concurrent commits & DDL!).
+    let used_tx_view = false
+    if sess.tx.active && !sess.tx_current_read {
+        let vv = eng.tx_views.view_linear()
+        let vi: u64 = 0u64
+        while vi < vv.len {
+            if vv[vi].tx_id == sess.tx.tx_id {
+                used_tx_view = true
+                let mi: u64 = 0u64
+                while mi < vv[vi].metas.len() {
+                    if vv[vi].metas[mi].db == db_k && vv[vi].metas[mi].table == tbl_k {
+                        found_table = true
+                        cols = vv[vi].metas[mi].cols.clone()
+                        let target_ptid = vv[vi].metas[mi].table_id
+                        let pts = vv[vi].snap.tables.view_linear()
+                        let pti: u64 = 0u64
+                        while pti < pts.len {
+                            if pts[pti].table_id == target_ptid {
+                                let rc = pts[pti].row_count
+                                let pv = pts[pti].pages.view_linear()
+                                let seen: u64 = 0u64
+                                let pi: u64 = 0u64
+                                while pi < pv.len && seen < rc {
+                                    std.sync.Shared.with(pv[pi]) { pg =>
+                                        let si: u64 = 0u64
+                                        while si < pg.slots.len() && seen < rc {
+                                            if pg.slots[si].alive {
+                                                rid_to_idx.insert(seen, out.len())
+                                                out.push(LiveRow { row_id: seen, vals: pg.slots[si].vals.clone() })
+                                            }
+                                            seen = seen + 1u64
+                                            si = si + 1u64
+                                        }
+                                    }
+                                    pi = pi + 1u64
                                 }
+                                break
                             }
-                            .Delete => {
-                                if rid_to_idx.lookup(op.row_id) is .Some(idx) {
-                                    out[idx].vals = [] // tombstone
-                                }
-                            }
-                            .AutoInc => {}
+                            pti = pti + 1u64
                         }
+                        break
                     }
-                    oi = oi + 1u64
+                    mi = mi + 1u64
                 }
-                // Filter out tombstones
-                let clean: Vec<LiveRow> = []
-                let ci: u64 = 0u64
-                while ci < out.len() {
-                    if out[ci].vals.len() > 0u64 {
-                        clean.push(out[ci].clone())
-                    }
-                    ci = ci + 1u64
-                }
-                return .Some((cols, clean))
+                break
             }
-            return .Some((cols, out))
+            vi = vi + 1u64
         }
     }
-    .None
+
+    if !found_table {
+        if eng.dbs.get_view(db_k) is .Some(d) {
+            if d.tables.get_view(tbl_k) is .Some(t) {
+                found_table = true
+                cols = t.cols.clone()
+                if !used_tx_view {
+                    let rc = eng.page_store.row_count(t.page_table_id)
+                    if t.page_table_id < eng.page_store.tables.len_linear() {
+                        let pv = eng.page_store.tables.view_linear()[t.page_table_id].pages.view_linear()
+                        let seen: u64 = 0u64
+                        let pi: u64 = 0u64
+                        while pi < pv.len && seen < rc {
+                            if (pi & 7u64) == 0u64 && eng.is_snapshot_aborted() {
+                                return .Some((cols, []))
+                            }
+                            std.sync.Shared.with(pv[pi]) { pg =>
+                                let si: u64 = 0u64
+                                while si < pg.slots.len() && seen < rc {
+                                    if pg.slots[si].alive {
+                                        rid_to_idx.insert(seen, out.len())
+                                        out.push(LiveRow { row_id: seen, vals: pg.slots[si].vals.clone() })
+                                    }
+                                    seen = seen + 1u64
+                                    si = si + 1u64
+                                }
+                            }
+                            pi = pi + 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !found_table {
+        return .None
+    }
+
+    if sess.tx.active {
+        let oi: u64 = 0u64
+        while oi < sess.tx.ops.len() {
+            let op = sess.tx.ops[oi]
+            if op.db == db_k && op.table == tbl_k {
+                match op.kind {
+                    .Insert => {
+                        rid_to_idx.insert(op.row_id, out.len())
+                        out.push(LiveRow { row_id: op.row_id, vals: op.vals.clone() })
+                    }
+                    .Update => {
+                        if rid_to_idx.lookup(op.row_id) is .Some(idx) {
+                            out[idx].vals = op.vals.clone()
+                        } else {
+                            rid_to_idx.insert(op.row_id, out.len())
+                            out.push(LiveRow { row_id: op.row_id, vals: op.vals.clone() })
+                        }
+                    }
+                    .Delete => {
+                        if rid_to_idx.lookup(op.row_id) is .Some(idx) {
+                            out[idx].vals = [] // tombstone
+                        }
+                    }
+                    .AutoInc => {}
+                }
+            }
+            oi = oi + 1u64
+        }
+        // Filter out tombstones
+        let clean: Vec<LiveRow> = []
+        let ci: u64 = 0u64
+        while ci < out.len() {
+            if out[ci].vals.len() > 0u64 {
+                clean.push(out[ci].clone())
+            }
+            ci = ci + 1u64
+        }
+        return .Some((cols, clean))
+    }
+    .Some((cols, out))
 }
 
 priv fn tx_touches_table(tx: TxOverlay, db_k: str, tbl_k: str) -> bool {
@@ -2167,7 +2267,7 @@ priv fn try_indexed_scan(
     where_opt: Option<Expr>,
     params: [Value],
 ) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
-    if tx_touches_table(sess.tx, db_k, tbl_k) { return .None }
+    if (sess.tx.active && !sess.tx_current_read) || tx_touches_table(sess.tx, db_k, tbl_k) { return .None }
     if where_opt is .Some(w) {
         if extract_eq_pred(w, eng, sess, params) is .Some((col_name, val)) {
             if eng.dbs.get_view(db_k) is .Some(d) {
@@ -2620,7 +2720,20 @@ priv fn exec_select(
     // Handle lock acquisition for FOR UPDATE / FOR SHARE
     let lock_mode = sel.lock_mode
     let needs_lock = lock_mode != .None && sess.tx.active
+    let prev_cr = sess.tx_current_read
+    if sess.tx.active {
+        if needs_lock {
+            sess.tx_current_read = true
+        } else {
+            sess.tx_current_read = false
+            if eng.ensure_tx_read_view(sess.tx.tx_id, std.sys.Clock.now()) is .Err(emsg) {
+                sess.tx_current_read = prev_cr
+                return .Err { code: 1021u16, sqlstate: "HY000", msg: emsg }
+            }
+        }
+    }
     let (cols, jrows) = run_select_joined(eng, sess, sel, EvalRow.empty(), params)
+    sess.tx_current_read = prev_cr
 
     let kept_rows: Vec<Vec<Value>> = []
     if needs_lock {
@@ -3031,6 +3144,7 @@ priv fn try_fast_group_select(
     let db_k = resolve_db(db, sess)
     let tbl_k = ascii_to_lower(name)
     let alias = if alias_raw.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias_raw) }
+    if sess.tx.active && !sess.tx_current_read { return .None }
     if db_k == "information_schema" || tx_touches_table(sess.tx, db_k, tbl_k) { return .None }
 
     if eng.dbs.get_view(db_k) is .Some(d) {
@@ -6832,5 +6946,87 @@ test "mid-query shared cancellation aborts active outside-mutex sort/group/join 
         assert chk is .Err(.Err { code: 1021u16, .. })
         assert eng.page_store.active_pins.len() == 0u64
         assert eng.page_store.retained_bytes == 0u64
+    }
+}
+
+test "Repeatable Read multi-table snapshot, own writes, savepoints, and concurrent DDL isolation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_rr_basic", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        let sb = Session.new(2u64, "default")
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE accts (id INT PRIMARY KEY, bal INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ledger (id INT PRIMARY KEY, amt INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO accts VALUES (1, 100), (2, 100)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ledger VALUES (1, 0)", []) is .Ok { .. }
+
+        // A starts Repeatable Read transaction and reads accts (pins BOTH accts and ledger!).
+        assert execute_sql(mut eng, mut sa, "BEGIN", []) is .Ok { .. }
+        let a1 = execute_sql(mut eng, mut sa, "SELECT SUM(bal) FROM accts", [])
+        assert a1 is .Rows { rows, .. } && rows[0][0] == .Int(200)
+
+        // B transfers 50 from acct 1 -> acct 2, inserts a ledger row, AND runs ALTER TABLE on accts!
+        assert execute_sql(mut eng, mut sb, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sb, "UPDATE accts SET bal = 50 WHERE id = 1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sb, "UPDATE accts SET bal = 150 WHERE id = 2", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sb, "INSERT INTO ledger VALUES (2, 50)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sb, "COMMIT", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sb, "ALTER TABLE accts ADD COLUMN note TEXT", []) is .Ok { .. }
+
+        // A STILL sees the exact pre-transfer multi-table snapshot (acct 1 = 100, ledger count = 1, 2 cols)!
+        let a2 = execute_sql(mut eng, mut sa, "SELECT bal FROM accts WHERE id = 1", [])
+        assert a2 is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(100)
+        let a_led = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM ledger", [])
+        assert a_led is .Rows { rows, .. } && rows[0][0] == .Int(1)
+
+        // A sees its own writes + savepoints on top of the snapshot.
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ledger VALUES (3, 77)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "SAVEPOINT sp1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ledger VALUES (4, 88)", []) is .Ok { .. }
+        let a_sp1 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM ledger", [])
+        assert a_sp1 is .Rows { rows, .. } && rows[0][0] == .Int(3)
+        assert execute_sql(mut eng, mut sa, "ROLLBACK TO sp1", []) is .Ok { .. }
+        let a_sp2 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM ledger", [])
+        assert a_sp2 is .Rows { rows, .. } && rows[0][0] == .Int(2)
+
+        // Locking read FOR UPDATE inside A sees CURRENT committed state (acct 1 = 50, ledger = 3 incl own id=3)!
+        let a_fu = execute_sql(mut eng, mut sa, "SELECT bal FROM accts WHERE id = 1 FOR UPDATE", [])
+        assert a_fu is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(50)
+
+        assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
+        assert eng.tx_views.len_linear() == 0u64
+        assert eng.page_store.active_pins.len() == 0u64
+        assert eng.page_store.retained_bytes == 0u64
+    }
+}
+
+test "Repeatable Read idle snapshot expiry and pressure cancellation reclaim pages and return 1021" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_rr_exp", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        let sb = Session.new(2u64, "default")
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO t VALUES (1, 10)", []) is .Ok { .. }
+
+        // START TRANSACTION WITH CONSISTENT SNAPSHOT pins immediately even before first SELECT!
+        assert execute_sql(mut eng, mut sa, "START TRANSACTION WITH CONSISTENT SNAPSHOT", []) is .Ok { .. }
+        assert eng.tx_views.len_linear() == 1u64
+        assert execute_sql(mut eng, mut sb, "UPDATE t SET v = 20 WHERE id = 1", []) is .Ok { .. }
+        assert eng.page_store.retained_bytes > 0u64
+
+        // Pressure cancellation + reap_aborted_tx_views reclaims retired pages IMMEDIATELY while A is idle!
+        eng.page_store.mark_oldest_pin_cancelled()
+        let reaped = eng.reap_aborted_tx_views(std.sys.Clock.now())
+        assert reaped == 1u64
+        assert eng.tx_views.len_linear() == 0u64
+        assert eng.page_store.active_pins.len() == 0u64
+        assert eng.page_store.retained_bytes == 0u64
+
+        // When idle client A next runs SELECT, it gets explicit 1021!
+        let r = execute_sql(mut eng, mut sa, "SELECT v FROM t WHERE id = 1", [])
+        assert r is .Err { code: 1021u16, .. }
+        assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
+        assert !eng.aborted_tx_views.contains(sa.tx.tx_id)
     }
 }

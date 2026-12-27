@@ -960,6 +960,7 @@ pub fn handle_mysql_client(
         } else if cmd == COM_PING || cmd == COM_RESET_CONNECTION {
             if cmd == COM_RESET_CONNECTION && sess.tx.active {
                 let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+                    eng.release_tx_view(sess.tx.tx_id)
                     eng.locks.release_all(sess.tx.tx_id)
                 }
                 sess.tx.reset()
@@ -1072,9 +1073,10 @@ pub fn handle_mysql_client(
         }
     }
 
-    // Release any open transaction locks on disconnect
+    // Release any open transaction locks & snapshot pins on disconnect
     if sess.tx.active {
         let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+            eng.release_tx_view(sess.tx.tx_id)
             eng.locks.release_all(sess.tx.tx_id)
         }
         sess.tx.reset()
@@ -1211,6 +1213,7 @@ priv fn commit_active_tx_write_ahead(
                     continue
                 }
                 let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+                    eng.release_tx_view(sess.tx.tx_id)
                     eng.locks.release_all(sess.tx.tx_id)
                 }
                 sess.tx.reset()
@@ -1300,7 +1303,7 @@ priv fn exec_stmt_with_lock_retry(
     }
 
     // 2b. Implicit commit on BEGIN with buffered ops -> write-ahead group commit FIRST
-    if eff_stmt is .Begin && sess.tx.active && sess.tx.ops.len() > 0u64 {
+    if (eff_stmt is .Begin || eff_stmt is .BeginConsistent) && sess.tx.active && sess.tx.ops.len() > 0u64 {
         let cres = commit_active_tx_write_ahead(eng_shared, gc_sink, mut sess, deadline_ns)
         if cres is .Err { .. } {
             return cres

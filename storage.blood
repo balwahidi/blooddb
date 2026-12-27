@@ -851,6 +851,7 @@ pub struct Session {
     pub pending_growth_bytes: u64,
     pub pending_table_growth: Vec<(u64, u64)>,
     pub pending_pin_gate: bool,
+    pub tx_current_read: bool,
 }
 
 pub fn Session.new(conn_id: u64, default_db: str) -> Session {
@@ -872,7 +873,21 @@ pub fn Session.new(conn_id: u64, default_db: str) -> Session {
         pending_growth_bytes: 0u64,
         pending_table_growth: [],
         pending_pin_gate: false,
+        tx_current_read: false,
     }
+}
+
+pub struct TxPinnedTableMeta {
+    pub db: str,
+    pub table: str,
+    pub table_id: u64,
+    pub cols: Vec<ColDef>,
+}
+
+pub struct TxReadView {
+    pub tx_id: u64,
+    pub metas: Vec<TxPinnedTableMeta>,
+    pub snap: MultiPinnedSnapshot,
 }
 
 pub struct SchemaDdl {
@@ -906,15 +921,106 @@ pub struct Engine {
     pub default_autocommit: bool,
     pub wal_repair_failed: bool,
     pub page_store: PageStore,
+    pub tx_views: Vec<TxReadView>,
+    pub aborted_tx_views: Set<u64>,
     pub snap_deadline_ns: u64,
     pub snap_cancel_flags: Vec<std.sync.Shared<std.sync.Mutex<bool>>>,
 }
 
 pub fn Engine.release(move eng: Engine) {
+    Vec.drain_with(move eng.tx_views) { move tv =>
+        eng.page_store.unpin_multi_tables(move tv.snap)
+    }
     Vec.drain_with(move eng.snap_cancel_flags) { move fl =>
         std.sync.Shared.release_mutex(move fl)
     }
     eng.page_store.release()
+}
+
+pub fn Engine.release_tx_view(mut eng: Engine, tx_id: u64) {
+    let _ = eng.aborted_tx_views.remove(tx_id)
+    if eng.tx_views.len_linear() == 0u64 { return }
+    let kept: Vec<TxReadView> = Vec.new_linear()
+    Vec.drain_with(move eng.tx_views) { move tv =>
+        if tv.tx_id == tx_id {
+            eng.page_store.unpin_multi_tables(move tv.snap)
+        } else {
+            kept.push_linear(move tv)
+        }
+    }
+    eng.tx_views = move kept
+}
+
+pub fn Engine.reap_aborted_tx_views(mut eng: Engine, now_ns: u64) -> u64 {
+    eng.page_store.expire_old_pins(now_ns)
+    if eng.tx_views.len_linear() == 0u64 { return 0u64 }
+    let reaped: u64 = 0u64
+    let kept: Vec<TxReadView> = Vec.new_linear()
+    Vec.drain_with(move eng.tx_views) { move tv =>
+        if eng.page_store.is_pin_cancelled(tv.snap.pin_id) {
+            let tid = tv.tx_id
+            eng.page_store.unpin_multi_tables(move tv.snap)
+            let _ = eng.aborted_tx_views.insert(tid)
+            reaped = reaped + 1u64
+        } else {
+            kept.push_linear(move tv)
+        }
+    }
+    eng.tx_views = move kept
+    reaped
+}
+
+pub fn Engine.ensure_tx_read_view(mut eng: Engine, tx_id: u64, now_ns: u64) -> Result<(), str> {
+    let _ = eng.reap_aborted_tx_views(now_ns)
+    if eng.aborted_tx_views.contains(tx_id) {
+        return .Err("Transaction snapshot expired or cancelled under retention pressure")
+    }
+    let vv = eng.tx_views.view_linear()
+    let i: u64 = 0u64
+    while i < vv.len {
+        if vv[i].tx_id == tx_id {
+            return .Ok(())
+        }
+        i = i + 1u64
+    }
+    // Pin all alive tables across all databases atomically at this exact instant
+    // so multi-table reads inside the transaction observe a single consistent view.
+    let metas: Vec<TxPinnedTableMeta> = []
+    let tids: Vec<u64> = []
+    let db_keys = eng.dbs.keys()
+    let di: u64 = 0u64
+    while di < db_keys.len() {
+        let dk = db_keys[di]
+        if eng.dbs.get_view(dk) is .Some(d) {
+            let tkeys = d.tables.keys()
+            let ti: u64 = 0u64
+            while ti < tkeys.len() {
+                let tk = tkeys[ti]
+                if d.tables.get_view(tk) is .Some(t) {
+                    metas.push(TxPinnedTableMeta {
+                        db: dk.clone(),
+                        table: tk.clone(),
+                        table_id: t.page_table_id,
+                        cols: t.cols.clone(),
+                    })
+                    tids.push(t.page_table_id)
+                }
+                ti = ti + 1u64
+            }
+        }
+        di = di + 1u64
+    }
+    match eng.page_store.pin_multi_tables(tids.view_of(), now_ns, "rr-tx-${tx_id}") {
+        .Ok(snap) => {
+            eng.tx_views.push_linear(TxReadView {
+                tx_id,
+                metas: move metas,
+                snap: move snap,
+            })
+            .Ok(())
+        }
+        .Err(_) => .Err("Snapshot pin limit exceeded for transaction read view")
+    }
 }
 
 pub fn Engine.is_snapshot_aborted(eng: Engine) -> bool needs { std.sys.Clock } {
@@ -967,6 +1073,8 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         default_autocommit: true,
         wal_repair_failed: false,
         page_store: PageStore.new(RetentionPolicy.default()),
+        tx_views: Vec.new_linear(),
+        aborted_tx_views: Set.new(),
         snap_deadline_ns: 0u64,
         snap_cancel_flags: Vec.new_linear(),
     }

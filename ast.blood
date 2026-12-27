@@ -298,6 +298,7 @@ pub enum Stmt {
         limit: Option<Expr>,
     },
     Begin,
+    BeginConsistent,
     Commit,
     Rollback,
     Savepoint(str),

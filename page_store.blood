@@ -108,6 +108,19 @@ pub struct PinCancelSlot {
     pub flag: std.sync.Shared<std.sync.Mutex<bool>>,
 }
 
+pub struct PinnedMultiTable {
+    pub table_id: u64,
+    pub page_rows: u64,
+    pub row_count: u64,
+    pub pages: Vec<std.sync.Shared<RowPage>>,
+}
+
+pub struct MultiPinnedSnapshot {
+    pub pin_id: u64,
+    pub created_ns: u64,
+    pub tables: Vec<PinnedMultiTable>,
+}
+
 pub struct PinnedTable {
     pub pin_id: u64,
     pub table_id: u64,
@@ -326,6 +339,95 @@ priv fn PageStore.retire_if_shared(mut store: PageStore, move old: std.sync.Shar
     } else {
         std.sync.Shared.release(move old)
     }
+}
+
+pub fn PageStore.is_pin_cancelled(store: PageStore, pin_id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < store.active_pins.len() {
+        if store.active_pins[i].pin_id == pin_id {
+            return store.active_pins[i].cancelled
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn PageStore.pin_multi_tables(
+    mut store: PageStore,
+    table_ids: [u64],
+    now_ns: u64,
+    label: str,
+) -> Result<MultiPinnedSnapshot, PageStoreErr> {
+    store.reap_retired()
+    store.expire_old_pins(now_ns)
+    if store.active_pins.len() >= store.policy.max_active_pins {
+        return .Err(.TooManyActivePins)
+    }
+    let tv = store.tables.view_linear()
+    let pinned_tables: Vec<PinnedMultiTable> = Vec.new_linear()
+    let ti: u64 = 0u64
+    while ti < table_ids.len {
+        let tid = table_ids[ti]
+        if tid < tv.len && tv[tid].alive {
+            let pr = tv[tid].page_rows
+            let rc = tv[tid].row_count
+            let pv = tv[tid].pages.view_linear()
+            let pinned_pages: Vec<std.sync.Shared<RowPage>> = Vec.new_linear()
+            let pi: u64 = 0u64
+            while pi < pv.len {
+                pinned_pages.push_linear(std.sync.Shared.share(pv[pi]))
+                pi = pi + 1u64
+            }
+            pinned_tables.push_linear(PinnedMultiTable {
+                table_id: tid,
+                page_rows: pr,
+                row_count: rc,
+                pages: move pinned_pages,
+            })
+        }
+        ti = ti + 1u64
+    }
+    let pid = store.next_pin_id
+    store.next_pin_id = store.next_pin_id + 1u64
+    let flag = std.sync.Shared.new_mutex(false)
+    store.pin_cancel_flags.push_linear(PinCancelSlot { pin_id: pid, flag: move flag })
+    store.active_pins.push(ActivePinMeta {
+        pin_id: pid,
+        created_ns: now_ns,
+        cancelled: false,
+        label: label.clone(),
+    })
+    .Ok(MultiPinnedSnapshot {
+        pin_id: pid,
+        created_ns: now_ns,
+        tables: move pinned_tables,
+    })
+}
+
+pub fn PageStore.unpin_multi_tables(mut store: PageStore, move snap: MultiPinnedSnapshot) {
+    let pid = snap.pin_id
+    Vec.drain_with(move snap.tables) { move pt =>
+        release_page_vec(move pt.pages)
+    }
+    let kept: Vec<ActivePinMeta> = []
+    let i: u64 = 0u64
+    while i < store.active_pins.len() {
+        if store.active_pins[i].pin_id != pid {
+            kept.push(store.active_pins[i].clone())
+        }
+        i = i + 1u64
+    }
+    store.active_pins = move kept
+    let kept_flags: Vec<PinCancelSlot> = Vec.new_linear()
+    Vec.drain_with(move store.pin_cancel_flags) { move cs =>
+        if cs.pin_id == pid {
+            std.sync.Shared.release_mutex(move cs.flag)
+        } else {
+            kept_flags.push_linear(move cs)
+        }
+    }
+    store.pin_cancel_flags = move kept_flags
+    store.reap_retired()
 }
 
 pub fn PageStore.pin_table(
