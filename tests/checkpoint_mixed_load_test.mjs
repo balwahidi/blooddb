@@ -124,6 +124,74 @@ async function main() {
     await admin.query("USE cpdb");
     await admin.query("CREATE TABLE tx_log (id INT PRIMARY KEY, worker INT, amt DECIMAL(12,2))");
 
+    // === PART 0: 5 rounds of 5 overlapping staggered CHECKPOINT clients + 12 MiB big table + concurrent writer + SIGKILL + double restart ===
+    await admin.query("CREATE TABLE overlap_t (id INT PRIMARY KEY, n INT)");
+    await admin.query("CREATE TABLE big (id INT PRIMARY KEY, v TEXT)");
+    const pad32k = "A".repeat(32000);
+    for (let b = 0; b < 24; b++) {
+      const vals = [];
+      for (let j = 1; j <= 16; j++) vals.push(`(${b * 16 + j},'${pad32k}')`);
+      await admin.query("INSERT INTO big VALUES " + vals.join(","));
+    }
+    const expOverlapIds = [];
+    for (let r = 0; r < 5; r++) {
+      const cpConns = [];
+      for (let i = 0; i < 5; i++) cpConns.push(await connect("cpdb"));
+      const wConn = await connect("cpdb");
+
+      const cpTasks = cpConns.map(async (c, i) => {
+        await new Promise((res) => setTimeout(res, i * 2));
+        const [res] = await c.query("CHECKPOINT");
+        return Number(res.insertId || 0);
+      });
+      const wTask = (async () => {
+        for (let j = 1; j <= 40; j++) {
+          const id = r * 40 + j;
+          await wConn.query("INSERT INTO overlap_t VALUES (?, 1)", [id]);
+          expOverlapIds.push(id);
+        }
+      })();
+      const [cpIds] = await Promise.all([Promise.all(cpTasks), wTask]);
+      await wConn.query("INSERT INTO overlap_t VALUES (?, 1)", [1000 + r]);
+      expOverlapIds.push(1000 + r);
+      expOverlapIds.sort((a, b) => a - b);
+
+      const [preRows] = await admin.query("SELECT id FROM overlap_t ORDER BY id");
+      const preIds = preRows.map((x) => Number(x.id));
+      const preSum = preIds.reduce((a, b) => a + b, 0);
+      if (JSON.stringify(preIds) !== JSON.stringify(expOverlapIds)) {
+        throw new Error(`Overlap round ${r} pre-kill IDs mismatch`);
+      }
+
+      for (const c of [...cpConns, wConn, admin]) await c.end().catch(() => {});
+      srv.kill("SIGKILL");
+      await new Promise((res) => srv.once("exit", res));
+
+      srv = startServer(dir);
+      await waitReady(srv);
+      admin = await connect("cpdb");
+      const [postRows] = await admin.query("SELECT id FROM overlap_t ORDER BY id");
+      const postIds = postRows.map((x) => Number(x.id));
+      const postSum = postIds.reduce((a, b) => a + b, 0);
+      if (postIds.length !== preIds.length || postSum !== preSum || JSON.stringify(postIds) !== JSON.stringify(preIds)) {
+        throw new Error(`Overlap round ${r} LOST COMMITS: pre=${preIds.length} (sum=${preSum}) vs post=${postIds.length} (sum=${postSum}), cpIds=${JSON.stringify(cpIds)}`);
+      }
+      console.log(`[OVERLAP CP ${r + 1}/5] PASS: cpIds=${JSON.stringify(cpIds)}, rows=${postIds.length}/${preIds.length}, sum(id)=${postSum}`);
+    }
+    // Double restart check after overlapping checkpoints
+    await admin.end();
+    srv.kill("SIGKILL");
+    await new Promise((res) => srv.once("exit", res));
+    srv = startServer(dir);
+    await waitReady(srv);
+    admin = await connect("cpdb");
+    const [dblRows] = await admin.query("SELECT id FROM overlap_t ORDER BY id");
+    if (JSON.stringify(dblRows.map((x) => Number(x.id))) !== JSON.stringify(expOverlapIds)) {
+      throw new Error("Overlap double-restart ID mismatch!");
+    }
+    await admin.query("DROP TABLE big");
+    await admin.query("DROP TABLE overlap_t");
+
     // === PART 1: 3x SIGKILL crash tests DURING concurrent writes + explicit CHECKPOINT ===
     const acked = new Map(); // id -> cents
     let nextBase = 1;
@@ -267,6 +335,7 @@ async function main() {
 
     // Exact money & tx_cnt reconciliation + final SIGKILL recovery timing
     const [[acctSum]] = await admin.query("SELECT SUM(tx_cnt) AS c, SUM(bal) AS b FROM accts");
+    const [preAccts] = await admin.query("SELECT id, tx_cnt, bal FROM accts ORDER BY id");
     const [[hotRow]] = await admin.query("SELECT tx_cnt AS c, bal AS b FROM hot_acct WHERE id = 1");
     const expSepCommits = sepBase.commits + sepMixed.commits;
     const expHotCommits = hotBase.commits + hotMixed.commits;
@@ -291,10 +360,21 @@ async function main() {
     const finalRecMs = (performance.now() - recT0).toFixed(1);
     admin = await connect("cpdb");
     const [[postAcct]] = await admin.query("SELECT SUM(tx_cnt) AS c, SUM(bal) AS b FROM accts");
+    const [postAccts] = await admin.query("SELECT id, tx_cnt, bal FROM accts ORDER BY id");
     const [[postHot]] = await admin.query("SELECT tx_cnt AS c, bal AS b FROM hot_acct WHERE id = 1");
-    const [[postHist]] = await admin.query("SELECT COUNT(*) AS c, SUM(amt) AS s FROM ledger_5y");
-    if (Number(postAcct.c) !== expSepCommits || Number(postHot.c) !== expHotCommits || Number(postHist.c) !== TOTAL_HIST) {
-      throw new Error("Post-SIGKILL final reconciliation failed!");
+    const [[postHist]] = await admin.query("SELECT COUNT(*) AS c, MIN(id) AS min_id, MAX(id) AS max_id, SUM(amt) AS s FROM ledger_5y");
+    if (
+      Number(postAcct.c) !== expSepCommits ||
+      Math.round(Number(postAcct.b) * 100) !== expSepCommits * 125 ||
+      JSON.stringify(postAccts) !== JSON.stringify(preAccts) ||
+      Number(postHot.c) !== expHotCommits ||
+      Math.round(Number(postHot.b) * 100) !== expHotCommits * 50 ||
+      Number(postHist.c) !== TOTAL_HIST ||
+      Number(postHist.min_id) !== 1 ||
+      Number(postHist.max_id) !== TOTAL_HIST ||
+      Math.round(Number(postHist.s) * 100) !== expectedHistCents
+    ) {
+      throw new Error("Post-SIGKILL exact money / per-account / ID reconciliation failed!");
     }
     console.log(
       `[RECONCILE + RECOVERY] PASS: sep=${postAcct.c} ($${postAcct.b}), hot=${postHot.c} ($${postHot.b}), hist=${postHist.c} ($${postHist.s}), peak_VmHWM=${peakRss}MiB, snap=${(snapBytes / 1048576).toFixed(2)}MiB, wal=${(walBytes / 1024).toFixed(1)}KiB, final_recovery=${finalRecMs}ms`

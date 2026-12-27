@@ -509,7 +509,7 @@ priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
             std.sys.Fs.write_durable(tmp_wal, clean, std.os.SyncMode.Ordered)?
             std.sys.Fs.rename(tmp_wal, wal_path)?
             let parent = std.path.parent(wal_path) catch { _ => "" }
-            if !parent.is_empty() { sync_dir_quiet(parent) }
+            if !parent.is_empty() { let _ = sync_dir_checked(parent) }
             true
         } catch { _ => false }
         if !ok { repair_failed = true }
@@ -1294,7 +1294,7 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
                 let seeded = try {
                     std.sys.Fs.write_durable(eng.wal_path, seed.view_of(), std.os.SyncMode.Ordered)?
                     let parent = std.path.parent(eng.wal_path) catch { _ => "" }
-                    if !parent.is_empty() { sync_dir_quiet(parent) }
+                    if !parent.is_empty() { let _ = sync_dir_checked(parent) }
                     true
                 } catch { _ => false }
                 if !seeded { eng.wal_repair_failed = true }
@@ -1438,9 +1438,12 @@ priv fn collect_schema_ddls(eng: Engine) -> Vec<SchemaDdl> {
     out
 }
 
-priv fn sync_dir_quiet(path: str) needs { std.sys.Fs } {
+priv fn sync_dir_checked(path: str) -> bool needs { std.sys.Fs } {
     let os_path = std.path.OsPath.from_str(path)
-    let _ = try { std.sys.Fs.sync_dir_os(os_path)? } catch { _ => () }
+    try {
+        std.sys.Fs.sync_dir_os(os_path)?
+        true
+    } catch { _ => false }
 }
 
 // Writes a consistent checksummed snapshot, records its checkpoint in the WAL,
@@ -1450,6 +1453,8 @@ priv fn sync_dir_quiet(path: str) needs { std.sys.Fs } {
 // the matching marker identifies exactly which frames are already in the snapshot.
 pub fn Engine.checkpoint(mut eng: Engine) -> u64 needs { std.sys.Fs } {
     if eng.data_dir.is_empty() || eng.wal_path.is_empty() { return 0u64 }
+    if eng.checkpoint_in_progress || eng.in_flight_wal_commits > 0u64 { return 0u64 }
+    eng.checkpoint_in_progress = true
     // Recovery normally initializes checkpoint metadata before clients arrive.
     // The lazy fallback preserves direct-Engine correctness without making steady
     // checkpoints reread the prior snapshot or WAL.
@@ -1458,16 +1463,16 @@ pub fn Engine.checkpoint(mut eng: Engine) -> u64 needs { std.sys.Fs } {
     let ddls = collect_schema_ddls(eng)
     let image = encode_snapshot(eng, cpid, ddls.view_of())
     let snap_path = Engine.snapshot_path(eng)
-    if snap_path.is_empty() { return 0u64 }
+    if snap_path.is_empty() { eng.checkpoint_in_progress = false; return 0u64 }
 
     let payload = checkpoint_payload(cpid)
     let saved_defer = eng.defer_wal_flush
     eng.defer_wal_flush = false
     let marker_written = append_wal_frame(mut eng, WAL_KIND_CHECKPOINT, payload.view_of())
     eng.defer_wal_flush = saved_defer
-    if marker_written == 0u64 { return 0u64 }
+    if marker_written == 0u64 { eng.checkpoint_in_progress = false; return 0u64 }
 
-    let tmp_path = "${snap_path}.tmp"
+    let tmp_path = "${snap_path}.${cpid}.tmp"
     let wrote = try {
         // fsync the complete temp image before the atomic rename, then fsync the
         // parent directory so the rename itself survives power loss.
@@ -1475,11 +1480,16 @@ pub fn Engine.checkpoint(mut eng: Engine) -> u64 needs { std.sys.Fs } {
         std.sys.Fs.rename(tmp_path, snap_path)?
         if !eng.no_fsync {
             let parent = std.path.parent(snap_path) catch { _ => "" }
-            if !parent.is_empty() { sync_dir_quiet(parent) }
+            if !parent.is_empty() && !sync_dir_checked(parent) {
+                false
+            } else {
+                true
+            }
+        } else {
+            true
         }
-        true
     } catch { _ => false }
-    if !wrote { return 0u64 }
+    if !wrote { eng.checkpoint_in_progress = false; return 0u64 }
 
     let compact = std.bytes.Bytes.with_capacity(8u64 + marker_written)
     let hdr = wal_file_header()
@@ -1490,13 +1500,14 @@ pub fn Engine.checkpoint(mut eng: Engine) -> u64 needs { std.sys.Fs } {
         std.sys.Fs.write_durable(eng.wal_path, compact.view_of(), std.os.SyncMode.Ordered)?
         true
     } catch { _ => false }
-    if !rotated { return 0u64 }
+    if !rotated { eng.checkpoint_in_progress = false; return 0u64 }
 
     let _ = Engine.compact_storage(mut eng)
     note_snapshot_image(mut eng, image.len())
     eng.next_checkpoint_id = cpid + 1u64
     eng.wal_frames_since_checkpoint = 0u64
     eng.wal_bytes_since_checkpoint = 0u64
+    eng.checkpoint_in_progress = false
     // Checkpointing releases the old row-image encode buffer and WAL decode
     // temporaries. Trim the allocator at this infrequent durable boundary so
     // those temporaries do not permanently inflate RSS under years of churn.
@@ -1540,7 +1551,7 @@ pub struct PinnedCheckpoint {
 // Phase 2 outside Mutex<Engine> so concurrent readers & writers are not stalled.
 pub fn Engine.prepare_pinned_checkpoint(mut eng: Engine, now_ns: u64) -> Option<PinnedCheckpoint> needs { std.sys.Fs } {
     if eng.wal_path.is_empty() || eng.data_dir.is_empty() { return .None }
-    if eng.in_flight_wal_commits > 0u64 { return .None }
+    if eng.checkpoint_in_progress || eng.in_flight_wal_commits > 0u64 { return .None }
     ensure_checkpoint_meta(mut eng)
     let snap_path = Engine.snapshot_path(eng)
     if snap_path.is_empty() { return .None }
@@ -1614,12 +1625,13 @@ pub fn Engine.prepare_pinned_checkpoint(mut eng: Engine, now_ns: u64) -> Option<
         return .None
     }
 
+    eng.checkpoint_in_progress = true
     eng.next_checkpoint_id = cpid + 1u64
     eng.wal_frames_since_checkpoint = 0u64
     eng.wal_bytes_since_checkpoint = 0u64
     .Some(PinnedCheckpoint {
         cpid,
-        tmp_path: "${snap_path}.tmp",
+        tmp_path: "${snap_path}.${cpid}.tmp",
         snap_path,
         wal_tail_offset,
         capacity_hint,
@@ -1772,9 +1784,14 @@ pub fn Engine.finish_checkpoint_rotate(
         std.sys.Fs.rename(tmp_path, snap_path)?
         if !eng.no_fsync {
             let parent = std.path.parent(snap_path) catch { _ => "" }
-            if !parent.is_empty() { sync_dir_quiet(parent) }
+            if !parent.is_empty() && !sync_dir_checked(parent) {
+                false
+            } else {
+                true
+            }
+        } else {
+            true
         }
-        true
     } catch { _ => false }
     if !published { return 0u64 }
 
@@ -2348,6 +2365,15 @@ test "Pinned outside-mutex checkpoint enforces in_flight_wal_commits == 0, isola
                 assert execute_sql(mut eng, mut sess, "UPDATE acct SET bal = 999 WHERE id = 1", []) is .Ok { .. }
                 assert execute_sql(mut eng, mut sess, "INSERT INTO acct VALUES (3, 300)", []) is .Ok { .. }
 
+                // 2b. Overlapping checkpoint MUST be rejected while checkpoint_in_progress == true!
+                assert eng.checkpoint_in_progress
+                let overlap = Engine.prepare_pinned_checkpoint(mut eng, std.sys.Clock.now())
+                match move overlap {
+                    .Some(b) => { Engine.unpin_checkpoint(mut eng, move b); assert false }
+                    .None => {}
+                }
+                assert Engine.checkpoint(mut eng) == 0u64
+
                 // Phase 2: encode frozen pinned snapshot (must still contain id=1 bal=100, NOT 999 or id=3!)
                 let image = encode_pinned_checkpoint(pc)
                 let decoded = decode_snapshot_bytes(image.clone())
@@ -2367,12 +2393,17 @@ test "Pinned outside-mutex checkpoint enforces in_flight_wal_commits == 0, isola
                 let tail_off = pc.wal_tail_offset
                 let img_len = image.len()
 
-                // Phase 3: unpin + publish + rotate WAL preserving concurrent tail
+                // Phase 3: unpin + fault-test missing tmp_path preserves WAL + publish + rotate WAL
                 Engine.unpin_checkpoint(mut eng, move pc)
                 assert eng.page_store.active_pins.len() == 0u64
                 assert eng.page_store.retained_bytes == 0u64
+                let wal_before = match try std.sys.Fs.stat(eng.wal_path) { .Ok(st) => st.len, .Err(_) => 0u64 }
+                assert Engine.finish_checkpoint_rotate(mut eng, cpid, "${snap_path}.missing.tmp", snap_path.clone(), tail_off, img_len) == 0u64
+                let wal_after_fault = match try std.sys.Fs.stat(eng.wal_path) { .Ok(st) => st.len, .Err(_) => 0u64 }
+                assert wal_after_fault == wal_before
                 let pub_id = Engine.finish_checkpoint_rotate(mut eng, cpid, tmp_path, snap_path, tail_off, img_len)
                 assert pub_id == cpid
+                eng.checkpoint_in_progress = false
             }
             .None => { assert false }
         }

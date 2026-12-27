@@ -1534,7 +1534,9 @@ priv fn run_decoupled_checkpoint(
     // and append the WAL checkpoint marker frame.
     let now_ns = std.sys.Clock.now()
     let prep = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
-        if !force && !Engine.should_auto_checkpoint(eng) {
+        if eng.checkpoint_in_progress {
+            Option.None
+        } else if !force && !Engine.should_auto_checkpoint(eng) {
             Option.None
         } else if eng.in_flight_wal_commits > 0u64 {
             Option.None
@@ -1547,6 +1549,7 @@ priv fn run_decoupled_checkpoint(
                     // Refresh flusher valid_len so it includes the checkpoint marker frame
                     if !gc_sink.reopen_and_wait() {
                         Engine.unpin_checkpoint(mut eng, move pc)
+                        eng.checkpoint_in_progress = false
                         Option.None
                     } else {
                         Option.Some(move pc)
@@ -1559,8 +1562,8 @@ priv fn run_decoupled_checkpoint(
     match move prep {
         .Some(pc) => {
             // Phase 2 (OUTSIDE Engine mutex): serialize the frozen pinned snapshot
-            // and fsync snapshot.bdbs.tmp so concurrent readers & writers experience
-            // zero encode or disk-I/O stall.
+            // and fsync snapshot.bdbs.<cpid>.tmp so concurrent readers & writers
+            // experience zero encode or disk-I/O stall.
             let image = encode_pinned_checkpoint(pc)
             let image_len = image.len()
             let wrote = try {
@@ -1571,13 +1574,12 @@ priv fn run_decoupled_checkpoint(
             let tmp_path = pc.tmp_path.clone()
             let snap_path = pc.snap_path.clone()
             let wal_tail_offset = pc.wal_tail_offset
-            // Phase 3 (under Engine mutex): ALWAYS release the checkpoint pin first,
-            // then if Phase 2 succeeded, drain concurrent Phase-2 appends, publish
-            // snapshot.bdbs atomically, preserve WAL tail, and rotate wal.bdb.
+            // Phase 3 (under Engine mutex): ALWAYS release the checkpoint pin and
+            // clear checkpoint_in_progress on EVERY exit path.
             std.sync.Shared.with_mutex(eng_shared) { mut eng =>
                 Engine.unpin_checkpoint(mut eng, move pc)
-                if wrote && gc_sink.reopen_and_wait() {
-                    let res_cp = Engine.finish_checkpoint_rotate(
+                let res_cp = if wrote && gc_sink.reopen_and_wait() {
+                    let pub_cp = Engine.finish_checkpoint_rotate(
                         mut eng,
                         cpid,
                         tmp_path,
@@ -1585,11 +1587,16 @@ priv fn run_decoupled_checkpoint(
                         wal_tail_offset,
                         image_len,
                     )
-                    let _ = gc_sink.reopen_and_wait()
-                    res_cp
+                    if pub_cp > 0u64 && gc_sink.reopen_and_wait() {
+                        pub_cp
+                    } else {
+                        0u64
+                    }
                 } else {
                     0u64
                 }
+                eng.checkpoint_in_progress = false
+                res_cp
             }
         }
         .None => 0u64,
