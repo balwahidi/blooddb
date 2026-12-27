@@ -677,6 +677,10 @@ pub fn parse_handshake_response(payload: [u8]) -> ClientAuth {
 
 // ─── Multi-statement SQL splitter (respecting quotes & comments) ──────────────
 
+priv fn is_sql_ident_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
 pub fn split_sql_statements(sql: str) -> Vec<str> {
     let out: Vec<str> = []
     let b: [u8] = sql
@@ -685,6 +689,8 @@ pub fn split_sql_statements(sql: str) -> Vec<str> {
     let in_sq = false
     let in_dq = false
     let in_bt = false
+    let in_trigger = false
+    let begin_depth: u64 = 0u64
     while i < b.len {
         let c = b[i]
         if in_sq {
@@ -711,10 +717,35 @@ pub fn split_sql_statements(sql: str) -> Vec<str> {
             while i < b.len && b[i] != 10u8 { i = i + 1u64 }
             continue
         }
-        if c == 59u8 { // ';'
+        // Track CREATE TRIGGER ... BEGIN ... END blocks so semicolons inside
+        // compound trigger bodies do not fragment the statement on the wire.
+        if is_sql_ident_byte(c) && (i == 0u64 || !is_sql_ident_byte(b[i - 1u64])) {
+            let ws = i
+            while i < b.len && is_sql_ident_byte(b[i]) { i = i + 1u64 }
+            let word = ascii_to_upper(std.text.from_utf8_slice(b[ws..i]) ?? "")
+            if word == "TRIGGER" {
+                in_trigger = true
+            } else if word == "BEGIN" && in_trigger {
+                begin_depth = begin_depth + 1u64
+            } else if word == "END" && begin_depth > 0u64 {
+                // Do not close BEGIN on "END IF" / "END LOOP" / "END CASE"
+                let la = i
+                while la < b.len && (b[la] == 32u8 || b[la] == 9u8 || b[la] == 10u8 || b[la] == 13u8) { la = la + 1u64 }
+                let ns = la
+                while la < b.len && is_sql_ident_byte(b[la]) { la = la + 1u64 }
+                let next_w = ascii_to_upper(std.text.from_utf8_slice(b[ns..la]) ?? "")
+                if next_w != "IF" && next_w != "LOOP" && next_w != "CASE" && next_w != "WHILE" {
+                    begin_depth = begin_depth - 1u64
+                    if begin_depth == 0u64 { in_trigger = false }
+                }
+            }
+            continue
+        }
+        if c == 59u8 && begin_depth == 0u64 { // ';'
             let seg = (std.text.from_utf8_slice(b[start..i]) ?? "").trim()
             if !seg.is_empty() { out.push(move seg) }
             start = i + 1u64
+            in_trigger = false
         }
         i = i + 1u64
     }

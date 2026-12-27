@@ -2711,7 +2711,11 @@ priv fn eval_group_key(eng: Engine, sess: Session, e: Expr, row: EvalRow, params
             return v
         }
     }
-    eval_expr(eng, sess, e, row, params)
+    let v = eval_expr(eng, sess, e, row, params)
+    // Default MySQL collation for uncollated text GROUP BY / PARTITION BY keys is
+    // case-insensitive (while explicit *_bin COLLATE above stays byte-exact).
+    if v is .Text(txt) { return .Text(ascii_to_lower(txt)) }
+    v
 }
 
 priv fn encode_all_vals_key(vals: [Value]) -> Vec<u8> {
@@ -3207,6 +3211,7 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec
         let di: u64 = 0u64
         while di < db_names.len {
             let dname = db_names[di].clone()
+            if dname == "__blooddb_meta" { di = di + 1u64; continue }
             if eng.dbs.get_view(dname) is .Some(d) {
                 let tnames = d.tables.keys_view()
                 let ti: u64 = 0u64
@@ -3246,6 +3251,7 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec
         let di: u64 = 0u64
         while di < db_names.len {
             let dname = db_names[di].clone()
+            if dname == "__blooddb_meta" { di = di + 1u64; continue }
             if eng.dbs.get_view(dname) is .Some(d) {
                 let tnames = d.tables.keys_view()
                 let ti: u64 = 0u64
@@ -3293,6 +3299,7 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec
         let di: u64 = 0u64
         while di < db_names.len {
             let dname = db_names[di].clone()
+            if dname == "__blooddb_meta" { di = di + 1u64; continue }
             if eng.dbs.get_view(dname) is .Some(d) {
                 let tnames = d.tables.keys_view()
                 let ti: u64 = 0u64
@@ -3333,7 +3340,9 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec
         let db_names = eng.dbs.keys_view()
         let di: u64 = 0u64
         while di < db_names.len {
-            rows.push([.Text(db_names[di].clone())])
+            if db_names[di] != "__blooddb_meta" {
+                rows.push([.Text(db_names[di].clone())])
+            }
             di = di + 1u64
         }
         return build_joined_from_result(eff_alias, cols, rows)
@@ -3348,7 +3357,12 @@ priv fn exec_show(eng: Engine, sess: Session, what: str, target: str) -> ExecRes
         let rows: Vec<Vec<Value>> = []
         let keys = eng.dbs.keys_view()
         let i: u64 = 0u64
-        while i < keys.len { rows.push([.Text(keys[i].clone())]); i = i + 1u64 }
+        while i < keys.len {
+            if keys[i] != "__blooddb_meta" {
+                rows.push([.Text(keys[i].clone())])
+            }
+            i = i + 1u64
+        }
         return .Rows { cols: [ResultCol { name: "Database", table: "", col_type: .Varchar }], rows }
     }
     if what == "TABLES" {
