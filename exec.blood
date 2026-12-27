@@ -1006,6 +1006,8 @@ priv fn canonicalize_tx_ops_with_autoinc(eng: Engine, ops: [TxOp]) -> Vec<TxOp> 
                         if t.cols[ci].auto_increment && ci < op.vals.len() {
                             if Value.as_i64(op.vals[ci]) is .Some(v) {
                                 let nxt = v + 1
+                                if nxt > t.auto_inc { nxt = t.auto_inc }
+                                if nxt <= 1 { ci = ci + 1u64; continue }
                                 let k = "${db_k.len()}:${db_k}:${tbl_k.len()}:${tbl_k}"
                                 let found_idx: Option<u64> = .None
                                 let hi: u64 = 0u64
