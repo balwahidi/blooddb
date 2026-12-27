@@ -60,6 +60,226 @@ priv fn apply_committed_ops_direct(mut eng: Engine, ops: [TxOp]) {
     }
 }
 
+// ─── Trigger metadata (stored in a private catalog database) ─────────────────
+
+struct TriggerMeta {
+    db: str,
+    table: str,
+    timing: TriggerTiming,
+    event: TriggerEvent,
+    sqlstate: str,
+    message: str,
+    mysql_errno: u16,
+    name: str,
+    condition_col: str,
+    condition_negated: bool,
+}
+
+priv fn trigger_catalog_key(db: str, table: str, event: TriggerEvent, name: str) -> str {
+    let ev = match event {
+        .Insert => "insert",
+        .Update => "update",
+        .Delete => "delete",
+    }
+    "trg_${ascii_to_lower(db)}_${ascii_to_lower(table)}_${ev}_${ascii_to_lower(name)}"
+}
+
+priv fn trigger_meta_query(meta: TriggerMeta) -> SelectStmt {
+    let timing_s = match meta.timing {
+        .Before => "BEFORE",
+        .After => "AFTER",
+    }
+    let event_s = match meta.event {
+        .Insert => "INSERT",
+        .Update => "UPDATE",
+        .Delete => "DELETE",
+    }
+    SelectStmt {
+        ctes: [],
+        distinct: false,
+        items: [
+            SelectItem { expr: .Lit(.Text(meta.db.clone())), alias: "db" },
+            SelectItem { expr: .Lit(.Text(meta.table.clone())), alias: "table_name" },
+            SelectItem { expr: .Lit(.Text(timing_s)), alias: "timing" },
+            SelectItem { expr: .Lit(.Text(event_s)), alias: "event" },
+            SelectItem { expr: .Lit(.Text(meta.sqlstate.clone())), alias: "sqlstate" },
+            SelectItem { expr: .Lit(.Text(meta.message.clone())), alias: "message" },
+            SelectItem { expr: .Lit(.Int(meta.mysql_errno.to_i64())), alias: "mysql_errno" },
+            SelectItem { expr: .Lit(.Text(meta.name.clone())), alias: "trigger_name" },
+            SelectItem { expr: .Lit(.Text(meta.condition_col.clone())), alias: "condition_col" },
+            SelectItem { expr: .Lit(.Int(if meta.condition_negated { 1 } else { 0 })), alias: "condition_negated" },
+        ],
+        from: .None,
+        joins: [],
+        where_expr: .None,
+        group_by: [],
+        having: .None,
+        order_by: [],
+        limit: .None,
+        offset: .None,
+        lock_mode: .None,
+        union_all: false,
+        union_next: .None,
+    }
+}
+
+priv fn trigger_lit_text(q: SelectStmt, ix: u64) -> Option<str> {
+    if ix >= q.items.len() { return .None }
+    if q.items[ix].expr is .Lit(.Text(s)) { return .Some(s.clone()) }
+    .None
+}
+
+priv fn read_trigger_meta(q: SelectStmt) -> Option<TriggerMeta> {
+    if q.items.len() < 10u64 { return .None }
+    let db = trigger_lit_text(q, 0u64) ?? ""
+    let table = trigger_lit_text(q, 1u64) ?? ""
+    let timing_s = trigger_lit_text(q, 2u64) ?? ""
+    let event_s = trigger_lit_text(q, 3u64) ?? ""
+    let sqlstate = trigger_lit_text(q, 4u64) ?? ""
+    let message = trigger_lit_text(q, 5u64) ?? ""
+    let name = trigger_lit_text(q, 7u64) ?? ""
+    let condition_col = trigger_lit_text(q, 8u64) ?? ""
+    let condition_negated = if q.items[9].expr is .Lit(.Int(n)) { n != 0 } else { false }
+    if db.is_empty() || table.is_empty() || name.is_empty() { return .None }
+    let errno: u16 = if q.items[6].expr is .Lit(.Int(n)) {
+        if n >= 0 && n < 65536 { n.to_u16() } else { 0u16 }
+    } else { 0u16 }
+    let timing = if timing_s == "BEFORE" { TriggerTiming.Before } else { TriggerTiming.After }
+    let event = if event_s == "INSERT" {
+        TriggerEvent.Insert
+    } else if event_s == "UPDATE" {
+        TriggerEvent.Update
+    } else {
+        TriggerEvent.Delete
+    }
+    .Some(TriggerMeta { db, table, timing, event, sqlstate, message, mysql_errno: errno, name, condition_col, condition_negated })
+}
+
+priv fn store_trigger_meta(mut eng: Engine, meta: TriggerMeta) -> bool {
+    let _ = eng.ensure_db("__blooddb_meta")
+    let key = trigger_catalog_key(meta.db, meta.table, meta.event, meta.name)
+    if eng.dbs.remove("__blooddb_meta") is .Some(d) {
+        let existed = d.views.contains(key)
+        if !existed {
+            let q = trigger_meta_query(meta.clone())
+            d.views.insert(key, ViewDef { name: meta.name.clone(), query: q })
+        }
+        eng.dbs.insert("__blooddb_meta", move d)
+        return !existed
+    }
+    false
+}
+
+priv fn trigger_meta_matches(meta: TriggerMeta, db: str, table: str, event: TriggerEvent) -> bool {
+    meta.db == ascii_to_lower(db) && meta.table == ascii_to_lower(table) && meta.event == event && meta.timing == .Before
+}
+
+priv fn find_before_signal_trigger(eng: Engine, db: str, table: str, event: TriggerEvent) -> Option<TriggerMeta> {
+    if eng.dbs.get_view("__blooddb_meta") is .Some(d) {
+        let keys = d.views.keys_view()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if d.views.get_view(keys[i]) is .Some(vd) {
+                if read_trigger_meta(vd.query) is .Some(meta) {
+                    if trigger_meta_matches(meta, db, table, event) {
+                        return .Some(meta)
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+priv fn trigger_name_exists(eng: Engine, db: str, name: str) -> bool {
+    if eng.dbs.get_view("__blooddb_meta") is .Some(d) {
+        let keys = d.views.keys_view()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if d.views.get_view(keys[i]) is .Some(vd) {
+                if read_trigger_meta(vd.query) is .Some(meta) {
+                    if meta.db == ascii_to_lower(db) && meta.name == ascii_to_lower(name) { return true }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn drop_trigger_meta(mut eng: Engine, db: str, name: str) -> bool {
+    let remove_keys: Vec<str> = []
+    if eng.dbs.get_view("__blooddb_meta") is .Some(d) {
+        let keys = d.views.keys_view()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if d.views.get_view(keys[i]) is .Some(vd) {
+                if read_trigger_meta(vd.query) is .Some(meta) {
+                    if meta.db == ascii_to_lower(db) && meta.name == ascii_to_lower(name) {
+                        remove_keys.push(keys[i].clone())
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    if remove_keys.len() == 0u64 { return false }
+    if eng.dbs.remove("__blooddb_meta") is .Some(d) {
+        let i: u64 = 0u64
+        while i < remove_keys.len() {
+            let _ = d.views.remove(remove_keys[i])
+            i = i + 1u64
+        }
+        eng.dbs.insert("__blooddb_meta", move d)
+    }
+    true
+}
+
+priv fn before_trigger_error(eng: Engine, db: str, table: str, event: TriggerEvent, cols: [ColDef], vals: [Value]) -> Option<(u16, str, str)> {
+    if find_before_signal_trigger(eng, db, table, event) is .Some(meta) {
+        let fires = true
+        if !meta.condition_col.is_empty() {
+            let ci_opt: Option<u64> = .None
+            let ci: u64 = 0u64
+            while ci < cols.len() {
+                if ascii_to_lower(cols[ci].name) == meta.condition_col { ci_opt = .Some(ci); break }
+                ci = ci + 1u64
+            }
+            if ci_opt is .Some(cix) && cix < vals.len() {
+                let is_null = Value.is_null(vals[cix])
+                fires = if meta.condition_negated { !is_null } else { is_null }
+            } else {
+                fires = false
+            }
+        }
+        if fires {
+            let errno = if meta.mysql_errno == 0u16 { 1644u16 } else { meta.mysql_errno }
+            return .Some((errno, meta.sqlstate.clone(), meta.message.clone()))
+        }
+    }
+    .None
+}
+
+priv fn take_pending_text(mut sess: Session, key: str) -> Option<str> {
+    if sess.user_vars.remove(key) is .Some(v) {
+        return .Some(Value.to_text(v))
+    }
+    .None
+}
+
+priv fn trigger_event_sql_name(event: TriggerEvent) -> str {
+    match event {
+        .Insert => "INSERT",
+        .Update => "UPDATE",
+        .Delete => "DELETE",
+    }
+}
+
+priv fn sql_string_lit(s: str) -> str {
+    "'${s.replace("\\", "\\\\").replace("'", "\\'")}'"
+}
+
 // ─── Public entry point ───────────────────────────────────────────────────────
 
 pub fn execute_sql(
@@ -154,6 +374,144 @@ pub fn execute_stmt(
                 eng.dbs.insert(target_db.clone(), move d)
             }
             if log_wal { wal_log_ddl(mut eng, target_db, raw_sql) }
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .CreateTrigger { db, name, timing, event, table, action } => {
+            let target_db = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(table)
+            let trg_name = ascii_to_lower(name)
+            if target_db.is_empty() {
+                return .Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" }
+            }
+            let table_exists = false
+            if eng.dbs.get_view(target_db) is .Some(d) {
+                table_exists = d.tables.contains(tbl_k)
+            }
+            if !table_exists {
+                return .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" }
+            }
+            if timing != .Before {
+                return .Err { code: 0u16, sqlstate: "HY000", msg: "Only BEFORE triggers are supported" }
+            }
+            if trigger_name_exists(eng, target_db, trg_name) {
+                return .Err { code: 1359u16, sqlstate: "HY000", msg: "Trigger already exists" }
+            }
+            match action {
+                .Signal { sqlstate, message, mysql_errno } => {
+                    let meta = TriggerMeta {
+                        db: target_db.clone(),
+                        table: tbl_k.clone(),
+                        timing,
+                        event,
+                        sqlstate: sqlstate.clone(),
+                        message: message.clone(),
+                        mysql_errno,
+                        name: trg_name.clone(),
+                        condition_col: "",
+                        condition_negated: false,
+                    }
+                    if !store_trigger_meta(mut eng, meta) {
+                        return .Err { code: 1359u16, sqlstate: "HY000", msg: "Trigger already exists" }
+                    }
+                    if log_wal { wal_log_ddl(mut eng, sess.current_db, raw_sql) }
+                    .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+                }
+                .IfNewNullSignal { col, negated, sqlstate, message, mysql_errno } => {
+                    let meta = TriggerMeta {
+                        db: target_db.clone(),
+                        table: tbl_k.clone(),
+                        timing,
+                        event,
+                        sqlstate: sqlstate.clone(),
+                        message: message.clone(),
+                        mysql_errno,
+                        name: trg_name.clone(),
+                        condition_col: ascii_to_lower(col),
+                        condition_negated: negated,
+                    }
+                    if !store_trigger_meta(mut eng, meta) {
+                        return .Err { code: 1359u16, sqlstate: "HY000", msg: "Trigger already exists" }
+                    }
+                    if log_wal { wal_log_ddl(mut eng, sess.current_db, raw_sql) }
+                    .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+                }
+                .PartialIfNewNullSignal { col, negated, sqlstate, message, mysql_errno } => {
+                    let meta = TriggerMeta {
+                        db: target_db.clone(),
+                        table: tbl_k.clone(),
+                        timing,
+                        event,
+                        sqlstate: sqlstate.clone(),
+                        message: message.clone(),
+                        mysql_errno,
+                        name: trg_name.clone(),
+                        condition_col: ascii_to_lower(col),
+                        condition_negated: negated,
+                    }
+                    if !store_trigger_meta(mut eng, meta) {
+                        return .Err { code: 1359u16, sqlstate: "HY000", msg: "Trigger already exists" }
+                    }
+                    let null_sql = if negated { "IS NOT NULL" } else { "IS NULL" }
+                    let canonical = "CREATE TRIGGER $trg_name BEFORE ${trigger_event_sql_name(event)} ON $tbl_k FOR EACH ROW BEGIN IF NEW.$col $null_sql THEN SIGNAL SQLSTATE ${sql_string_lit(sqlstate)} SET MYSQL_ERRNO = $mysql_errno, MESSAGE_TEXT = ${sql_string_lit(message)}; END IF; END"
+                    if log_wal { wal_log_ddl(mut eng, sess.current_db, canonical) }
+                    .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+                }
+                .PartialNewNull { col, negated } => {
+                    let ev = trigger_event_sql_name(event)
+                    sess.user_vars.insert("__trg_pending_db", .Text(target_db.clone()))
+                    sess.user_vars.insert("__trg_pending_table", .Text(tbl_k.clone()))
+                    sess.user_vars.insert("__trg_pending_name", .Text(trg_name.clone()))
+                    sess.user_vars.insert("__trg_pending_event", .Text(ev))
+                    sess.user_vars.insert("__trg_pending_col", .Text(ascii_to_lower(col)))
+                    sess.user_vars.insert("__trg_pending_negated", .Int(if negated { 1 } else { 0 }))
+                    .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+                }
+            }
+        }
+
+        .TriggerSignalPart { sqlstate, message, mysql_errno } => {
+            let pdb = take_pending_text(mut sess, "__trg_pending_db")
+            let ptable = take_pending_text(mut sess, "__trg_pending_table")
+            let pname = take_pending_text(mut sess, "__trg_pending_name")
+            let pevent = take_pending_text(mut sess, "__trg_pending_event")
+            let pcol = take_pending_text(mut sess, "__trg_pending_col")
+            let pneg_v = sess.user_vars.remove("__trg_pending_negated")
+            if pdb is .Some(ev_db) && ptable is .Some(ev_table) && pname is .Some(ev_name) && pevent is .Some(ev_event) && pcol is .Some(ev_col) {
+                let ev_negated = if pneg_v is .Some(v) { Value.is_truthy(v) } else { false }
+                let event = if ascii_to_upper(ev_event) == "INSERT" {
+                    TriggerEvent.Insert
+                } else if ascii_to_upper(ev_event) == "UPDATE" {
+                    TriggerEvent.Update
+                } else {
+                    TriggerEvent.Delete
+                }
+                let null_sql = if ev_negated { "IS NOT NULL" } else { "IS NULL" }
+                let canonical = "CREATE TRIGGER $ev_name BEFORE ${trigger_event_sql_name(event)} ON $ev_table FOR EACH ROW BEGIN IF NEW.$ev_col $null_sql THEN SIGNAL SQLSTATE ${sql_string_lit(sqlstate)} SET MYSQL_ERRNO = $mysql_errno, MESSAGE_TEXT = ${sql_string_lit(message)}; END IF; END"
+                let created = Stmt.CreateTrigger {
+                    db: ev_db.clone(),
+                    name: ev_name.clone(),
+                    timing: .Before,
+                    event,
+                    table: ev_table.clone(),
+                    action: .IfNewNullSignal { col: ev_col.clone(), negated: ev_negated, sqlstate: sqlstate.clone(), message: message.clone(), mysql_errno },
+                }
+                return execute_stmt(mut eng, mut sess, created, canonical, params, log_wal)
+            }
+            .Err { code: 1064u16, sqlstate: "42000", msg: "SIGNAL outside a trigger body" }
+        }
+
+        .TriggerEndPart => {
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .DropTrigger { db, name, if_exists } => {
+            let target_db = resolve_db(db, sess)
+            let removed = drop_trigger_meta(mut eng, target_db, name)
+            if !removed && !if_exists {
+                return .Err { code: 1360u16, sqlstate: "HY000", msg: "Trigger does not exist" }
+            }
+            if removed && log_wal { wal_log_ddl(mut eng, sess.current_db, raw_sql) }
             .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
         }
 
@@ -385,6 +743,39 @@ pub fn execute_stmt(
         }
 
         .ReleaseSavepoint(_sp) => {
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .PrepareSql { name, expr } => {
+            let v = eval_expr(eng, sess, expr, EvalRow.empty(), params)
+            let sql_text = Value.to_text(v)
+            let _ = parse_sql(sql_text) catch { e => {
+                return .Err { code: 1064u16, sqlstate: "42000", msg: "SQL prepare parse error at ${e.pos}: ${e.msg}" }
+            } }
+            let key = "__sql_prepare_${ascii_to_lower(name)}"
+            sess.user_vars.insert(key, .Text(sql_text))
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .ExecuteSql { name, using } => {
+            let key = "__sql_prepare_${ascii_to_lower(name)}"
+            if sess.user_vars.get_view(key) is .Some(saved) {
+                let sql_text = Value.to_text(saved)
+                let exec_params: Vec<Value> = []
+                let ui: u64 = 0u64
+                while ui < using.len() {
+                    exec_params.push(eval_expr(eng, sess, using[ui], EvalRow.empty(), params))
+                    ui = ui + 1u64
+                }
+                execute_sql_internal(mut eng, mut sess, sql_text, exec_params, log_wal)
+            } else {
+                .Err { code: 1243u16, sqlstate: "HY000", msg: "Unknown prepared statement handler ($name)" }
+            }
+        }
+
+        .DeallocatePrepare { name } => {
+            let key = "__sql_prepare_${ascii_to_lower(name)}"
+            let _ = sess.user_vars.remove(key)
             .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
         }
 
@@ -668,7 +1059,8 @@ priv fn try_indexed_scan(
             if eng.dbs.get_view(db_k) is .Some(d) {
                 if d.tables.get_view(tbl_k) is .Some(t) {
                     if t.col_index(col_name) is .Some(ci) {
-                        if t.lookup_by_col(ci, val) is .Some(rids) {
+                        let lookup_val = coerce_value(val, t.cols[ci].ty)
+                        if t.lookup_by_col(ci, lookup_val) is .Some(rids) {
                             let out: Vec<LiveRow> = []
                             let i: u64 = 0u64
                             while i < rids.len() {
@@ -1048,6 +1440,742 @@ priv fn exec_select(
     .Rows { cols, rows: kept_rows }
 }
 
+
+// ─── Streaming single-table aggregation fast path ────────────────────────────
+
+@derive(Copy, Eq)
+enum FastAggKind {
+    CountStar,
+    CountCol,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+@derive(Copy, Eq)
+struct FastAggSpec {
+    kind: FastAggKind,
+    col_idx: Option<u64>,
+    item_ix: u64,
+}
+
+enum FastProjKind {
+    GroupCol(u64),
+    Agg(u64),
+    Const(Value),
+}
+
+struct FastProj {
+    kind: FastProjKind,
+    item_ix: u64,
+}
+
+struct FastGroupPlan {
+    group_cols: Vec<u64>,
+    aggs: Vec<FastAggSpec>,
+    projects: Vec<FastProj>,
+}
+
+struct FastAggState {
+    count: u64,
+    sum_val: Option<Value>,
+    sum_dec: Decimal,
+    best: Option<Value>,
+}
+
+struct FastGroupAcc {
+    key_vals: Vec<Value>,
+    states: Vec<FastAggState>,
+}
+
+priv fn fast_agg_state_new() -> FastAggState {
+    FastAggState { count: 0u64, sum_val: .None, sum_dec: Decimal.zero(4u8), best: .None }
+}
+
+priv fn fast_col_index(
+    e: Expr,
+    t: Table,
+    tbl_k: str,
+    alias: str,
+) -> Option<u64> {
+    if e is .Col { table, name } {
+        let tl = ascii_to_lower(table)
+        if !tl.is_empty() && tl != tbl_k && tl != alias { return .None }
+        return t.col_index(name)
+    }
+    .None
+}
+
+priv fn fast_group_plan(sel: SelectStmt, t: Table, tbl_k: str, alias: str) -> Option<FastGroupPlan> {
+    // Keep the conservative shape small and exact: anything richer uses the general executor.
+    if sel.distinct || sel.having is .Some(_) || sel.order_by.len() > 0u64 ||
+       sel.limit is .Some(_) || sel.offset is .Some(_) || sel.union_next is .Some(_) ||
+       sel.lock_mode != .None {
+        return .None
+    }
+    let group_cols: Vec<u64> = []
+    let gi: u64 = 0u64
+    while gi < sel.group_by.len() {
+        if fast_col_index(sel.group_by[gi], t, tbl_k, alias) is .Some(ci) {
+            group_cols.push(ci)
+        } else {
+            return .None
+        }
+        gi = gi + 1u64
+    }
+
+    let aggs: Vec<FastAggSpec> = []
+    let projects: Vec<FastProj> = []
+    let ii: u64 = 0u64
+    while ii < sel.items.len() {
+        let e = sel.items[ii].expr
+        if fast_col_index(e, t, tbl_k, alias) is .Some(ci) {
+            let found: Option<u64> = .None
+            let gi2: u64 = 0u64
+            while gi2 < group_cols.len() {
+                if group_cols[gi2] == ci { found = .Some(gi2); break }
+                gi2 = gi2 + 1u64
+            }
+            if found is .Some(gpos) {
+                projects.push(FastProj { kind: .GroupCol(gpos), item_ix: ii })
+            } else {
+                return .None
+            }
+        } else if e is .Func { name, args, distinct, .. } {
+            if distinct { return .None }
+            let kind_opt: Option<FastAggKind> = if name == "COUNT" {
+                if args.len() == 0u64 || (args.len() > 0u64 && args[0] is .Star { .. }) {
+                    .Some(.CountStar)
+                } else {
+                    .Some(.CountCol)
+                }
+            } else if name == "SUM" { .Some(.Sum) }
+            else if name == "AVG" { .Some(.Avg) }
+            else if name == "MIN" { .Some(.Min) }
+            else if name == "MAX" { .Some(.Max) }
+            else { .None }
+            if kind_opt is .Some(kind) {
+                let cidx: Option<u64> = .None
+                if kind != .CountStar {
+                    if args.len() != 1u64 { return .None }
+                    if fast_col_index(args[0], t, tbl_k, alias) is .Some(ci) {
+                        cidx = .Some(ci)
+                    } else {
+                        return .None
+                    }
+                }
+                let agg_ix = aggs.len()
+                aggs.push(FastAggSpec { kind, col_idx: cidx, item_ix: ii })
+                projects.push(FastProj { kind: .Agg(agg_ix), item_ix: ii })
+            } else {
+                return .None
+            }
+        } else if e is .Lit(v) {
+            projects.push(FastProj { kind: .Const(v.clone()), item_ix: ii })
+        } else {
+            return .None
+        }
+        ii = ii + 1u64
+    }
+    if aggs.len() == 0u64 { return .None }
+    .Some(FastGroupPlan { group_cols, aggs, projects })
+}
+
+// Evaluate the small deterministic predicate subset needed by reporting scans without
+// materializing a joined row. Unsupported expressions return None and use the general path.
+priv fn fast_eval_simple_expr(
+    e: Expr,
+    t: Table,
+    tbl_k: str,
+    alias: str,
+    vals: [Value],
+    sess: Session,
+    params: [Value],
+) -> Option<Value> needs { std.sys.Clock } {
+    match e {
+        .Lit(v) => .Some(v.clone()),
+        .Placeholder(ix) => if ix < params.len { .Some(params[ix].clone()) } else { .None },
+        .Col { .. } => {
+            if fast_col_index(e, t, tbl_k, alias) is .Some(ci) {
+                if ci < vals.len { .Some(vals[ci].clone()) } else { .Some(.Null) }
+            } else { .None }
+        }
+        .Unary { op, expr } => {
+            if fast_eval_simple_expr(expr, t, tbl_k, alias, vals, sess, params) is .Some(v) {
+                match op {
+                    .Not => .Some(if Value.is_null(v) { .Null } else { .Int(if Value.is_truthy(v) { 0 } else { 1 }) }),
+                    .Neg => match v {
+                        .Null => .Some(.Null),
+                        .Int(n) => .Some(.Int(0 - n)),
+                        .Dec(d) => .Some(.Dec(Decimal { val: 0 - d.val, scale: d.scale })),
+                        .Float(f) => .Some(.Float(0.0 - f)),
+                        _ => .None,
+                    },
+                    .BitNot => if Value.as_i64(v) is .Some(n) { .Some(.Int(-1 - n)) } else { .None },
+                }
+            } else { .None }
+        }
+        .Binary { op, left, right } => {
+            if fast_eval_simple_expr(left, t, tbl_k, alias, vals, sess, params) is .Some(lv) {
+                if fast_eval_simple_expr(right, t, tbl_k, alias, vals, sess, params) is .Some(rv) {
+                    match op {
+                        .NullSafeEq => .Some(.Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 })),
+                        .Eq => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) }),
+                        .Neq => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) }),
+                        .Lt => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) }),
+                        .Le => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) }),
+                        .Gt => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) }),
+                        .Ge => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) }),
+                        .And => .Some(.Int(if Value.is_truthy(lv) && Value.is_truthy(rv) { 1 } else { 0 })),
+                        .Or => .Some(.Int(if Value.is_truthy(lv) || Value.is_truthy(rv) { 1 } else { 0 })),
+                        .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor => .Some(eval_arith(op, lv, rv)),
+                        _ => .None,
+                    }
+                } else { .None }
+            } else { .None }
+        }
+        .IsNull { expr, negated } => {
+            if fast_eval_simple_expr(expr, t, tbl_k, alias, vals, sess, params) is .Some(v) {
+                let isn = Value.is_null(v)
+                .Some(.Int(if negated { if isn { 0 } else { 1 } } else { if isn { 1 } else { 0 } }))
+            } else { .None }
+        }
+        .Between { expr, lo, hi, negated } => {
+            if fast_eval_simple_expr(expr, t, tbl_k, alias, vals, sess, params) is .Some(v) {
+                if fast_eval_simple_expr(lo, t, tbl_k, alias, vals, sess, params) is .Some(lv) {
+                    if fast_eval_simple_expr(hi, t, tbl_k, alias, vals, sess, params) is .Some(hv) {
+                        if Value.is_null(v) || Value.is_null(lv) || Value.is_null(hv) { return .Some(.Null) }
+                        let inside = Value.cmp(v, lv) != Ordering.Less && Value.cmp(v, hv) != Ordering.Greater
+                        return .Some(.Int(if negated { if inside { 0 } else { 1 } } else { if inside { 1 } else { 0 } }))
+                    }
+                }
+            }
+            .None
+        }
+        .InList { expr, list, negated } => {
+            if fast_eval_simple_expr(expr, t, tbl_k, alias, vals, sess, params) is .Some(v) {
+                if Value.is_null(v) { return .Some(.Null) }
+                let matched = false
+                let saw_null = false
+                let i: u64 = 0u64
+                while i < list.len() {
+                    if fast_eval_simple_expr(list[i], t, tbl_k, alias, vals, sess, params) is .Some(lv) {
+                        if Value.is_null(lv) { saw_null = true }
+                        else if Value.cmp(v, lv) == Ordering.Equal { matched = true; break }
+                    } else {
+                        return .None
+                    }
+                    i = i + 1u64
+                }
+                if matched { return .Some(.Int(if negated { 0 } else { 1 })) }
+                if saw_null { return .Some(.Null) }
+                return .Some(.Int(if negated { 1 } else { 0 }))
+            }
+            .None
+        }
+        .Like { expr, pattern, negated } => {
+            if fast_eval_simple_expr(expr, t, tbl_k, alias, vals, sess, params) is .Some(v) {
+                if fast_eval_simple_expr(pattern, t, tbl_k, alias, vals, sess, params) is .Some(pv) {
+                    if Value.is_null(v) || Value.is_null(pv) { return .Some(.Null) }
+                    let m = sql_like_match(Value.to_text(v), Value.to_text(pv))
+                    return .Some(.Int(if negated { if m { 0 } else { 1 } } else { if m { 1 } else { 0 } }))
+                }
+            }
+            .None
+        }
+        .Cast { expr, target } => {
+            if fast_eval_simple_expr(expr, t, tbl_k, alias, vals, sess, params) is .Some(v) {
+                .Some(coerce_value(v, target))
+            } else { .None }
+        }
+        .Func { name, args, .. } => {
+            if is_agg_func(name) { return .None }
+            let evaled: Vec<Value> = []
+            let i: u64 = 0u64
+            while i < args.len() {
+                if fast_eval_simple_expr(args[i], t, tbl_k, alias, vals, sess, params) is .Some(av) {
+                    evaled.push(av)
+                } else {
+                    return .None
+                }
+                i = i + 1u64
+            }
+            .Some(eval_scalar_func(name, evaled, sess))
+        }
+        _ => .None,
+    }
+}
+
+priv fn fast_update_agg(st: FastAggState, spec: FastAggSpec, vals: [Value]) -> FastAggState {
+    let out = st.clone()
+    let col_idx: u64 = if spec.col_idx is .Some(ci) { ci } else { 18446744073709551615u64 }
+    let has_val = col_idx < vals.len
+    let v: Value = if has_val { vals[col_idx].clone() } else { .Null }
+    match spec.kind {
+        .CountStar => { out.count = out.count + 1u64 }
+        .CountCol => { if has_val && !Value.is_null(v) { out.count = out.count + 1u64 } }
+        .Sum => {
+            if has_val && !Value.is_null(v) {
+                let prev_opt = out.sum_val.clone()
+                out.sum_val = if prev_opt is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v) }
+            }
+        }
+        .Avg => {
+            if has_val && !Value.is_null(v) {
+                if Value.as_decimal(v) is .Some(d) {
+                    out.sum_dec = Decimal.add(out.sum_dec, d)
+                    out.count = out.count + 1u64
+                }
+            }
+        }
+        .Min | .Max => {
+            if has_val && !Value.is_null(v) {
+                let is_max = spec.kind == .Max
+                let prev_opt = out.best.clone()
+                out.best = if prev_opt is .Some(prev) {
+                    let c = Value.cmp(v, prev)
+                    if (is_max && c == Ordering.Greater) || (!is_max && c == Ordering.Less) { .Some(v) } else { .Some(prev) }
+                } else { .Some(v) }
+            }
+        }
+    }
+    out
+}
+
+priv fn fast_agg_result(spec: FastAggSpec, st: FastAggState) -> Value {
+    match spec.kind {
+        .CountStar | .CountCol => .Int(st.count.to_i64()),
+        .Sum => st.sum_val.clone() ?? .Null,
+        .Avg => {
+            if st.count == 0u64 { return .Null }
+            if Decimal.div(st.sum_dec, Decimal.from_i64(st.count.to_i64(), 0u8), 4u8) is .Some(q) { return .Dec(q) }
+            .Null
+        }
+        .Min | .Max => st.best.clone() ?? .Null,
+    }
+}
+
+priv fn fast_group_key_match(a: [Value], b: [Value]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if Value.cmp(a[i], b[i]) != Ordering.Equal { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn try_fast_group_select(
+    eng: Engine,
+    sess: Session,
+    sel: SelectStmt,
+    params: [Value],
+) -> Option<(Vec<ResultCol>, Vec<JoinedRow>)> needs { std.sys.Clock } {
+    if sel.ctes.len() > 0u64 || sel.joins.len() > 0u64 { return .None }
+    if !(sel.from is .Some(_)) { return .None }
+    let from_tf = if sel.from is .Some(tf) { tf } else { return .None }
+    if !(from_tf is .Base { .. }) { return .None }
+    let (db, name, alias_raw) = match from_tf {
+        .Base { db, name, alias } => (db.clone(), name.clone(), alias.clone()),
+        _ => return .None,
+    }
+    let db_k = resolve_db(db, sess)
+    let tbl_k = ascii_to_lower(name)
+    let alias = if alias_raw.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias_raw) }
+    if db_k == "information_schema" || tx_touches_table(sess.tx, db_k, tbl_k) { return .None }
+
+    if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(tbl_k) is .Some(t) {
+            if fast_group_plan(sel, t, tbl_k, alias) is .Some(plan) {
+                let accs: Vec<FastGroupAcc> = []
+                let key_to_g: Map<Vec<u8>, u64> = Map.new()
+                if plan.group_cols.len() == 0u64 {
+                    let states: Vec<FastAggState> = []
+                    let z: u64 = 0u64
+                    while z < plan.aggs.len() { states.push(fast_agg_state_new()); z = z + 1u64 }
+                    accs.push(FastGroupAcc { key_vals: [], states })
+                }
+
+                let ri: u64 = 0u64
+                while ri < t.rows.len() {
+                    if t.rows[ri].alive {
+                        let vals = t.rows[ri].vals.view_of()
+                        let row_ok = true
+                        if sel.where_expr is .Some(w) {
+                            if fast_eval_simple_expr(w, t, tbl_k, alias, vals, sess, params) is .Some(wv) {
+                                row_ok = Value.is_truthy(wv)
+                            } else {
+                                return .None
+                            }
+                        }
+                        if row_ok {
+                            let key_vals: Vec<Value> = []
+                            let gc: u64 = 0u64
+                            while gc < plan.group_cols.len() {
+                                let ci = plan.group_cols[gc]
+                                key_vals.push(if ci < vals.len { vals[ci].clone() } else { .Null })
+                                gc = gc + 1u64
+                            }
+                            let gidx: u64 = if plan.group_cols.len() == 0u64 {
+                                0u64
+                            } else {
+                                let found_g: Option<u64> = .None
+                                // Small reporting cardinalities dominate hot paths; compare them directly
+                                // rather than serializing and hashing a composite key for every input row.
+                                if accs.len() <= 16u64 {
+                                    let scan_g: u64 = 0u64
+                                    while scan_g < accs.len() {
+                                        if fast_group_key_match(accs[scan_g].key_vals, key_vals) {
+                                            found_g = .Some(scan_g)
+                                            break
+                                        }
+                                        scan_g = scan_g + 1u64
+                                    }
+                                } else {
+                                    let key = encode_all_vals_key(key_vals)
+                                    if key_to_g.lookup(key) is .Some(existing) {
+                                        found_g = .Some(existing)
+                                    }
+                                }
+                                if found_g is .Some(existing) {
+                                    existing
+                                } else {
+                                    let nidx = accs.len()
+                                    let key = encode_all_vals_key(key_vals)
+                                    key_to_g.insert(key, nidx)
+                                    let states: Vec<FastAggState> = []
+                                    let z: u64 = 0u64
+                                    while z < plan.aggs.len() { states.push(fast_agg_state_new()); z = z + 1u64 }
+                                    accs.push(FastGroupAcc { key_vals: key_vals.clone(), states })
+                                    nidx
+                                }
+                            }
+                            let ai: u64 = 0u64
+                            while ai < plan.aggs.len() {
+                                let spec = plan.aggs[ai]
+                                let col_idx: u64 = if spec.col_idx is .Some(cix) { cix } else { 18446744073709551615u64 }
+                                let has_val = col_idx < vals.len
+                                match spec.kind {
+                                    .CountStar => {
+                                        accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
+                                    }
+                                    .CountCol => {
+                                        if has_val && !Value.is_null(vals[col_idx]) {
+                                            accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
+                                        }
+                                    }
+                                    .Sum => {
+                                        if has_val && !Value.is_null(vals[col_idx]) {
+                                            let v = vals[col_idx].clone()
+                                            let prev_opt = accs[gidx].states[ai].sum_val.clone()
+                                            accs[gidx].states[ai].sum_val = if prev_opt is .Some(prev) {
+                                                .Some(eval_arith(.Add, prev, v))
+                                            } else { .Some(v) }
+                                        }
+                                    }
+                                    .Avg => {
+                                        if has_val && !Value.is_null(vals[col_idx]) {
+                                            if Value.as_decimal(vals[col_idx]) is .Some(dv) {
+                                                accs[gidx].states[ai].sum_dec = Decimal.add(accs[gidx].states[ai].sum_dec, dv)
+                                                accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
+                                            }
+                                        }
+                                    }
+                                    .Min | .Max => {
+                                        if has_val && !Value.is_null(vals[col_idx]) {
+                                            let v = vals[col_idx].clone()
+                                            let is_max = spec.kind == .Max
+                                            let prev_opt = accs[gidx].states[ai].best.clone()
+                                            accs[gidx].states[ai].best = if prev_opt is .Some(prev) {
+                                                let cmp_v = Value.cmp(v, prev)
+                                                if (is_max && cmp_v == Ordering.Greater) || (!is_max && cmp_v == Ordering.Less) { .Some(v) } else { .Some(prev) }
+                                            } else { .Some(v) }
+                                        }
+                                    }
+                                }
+                                ai = ai + 1u64
+                            }
+                        }
+                    }
+                    ri = ri + 1u64
+                }
+
+                let cols = build_select_headers(sel.items, EvalRow.empty())
+                let out: Vec<JoinedRow> = []
+                let gi: u64 = 0u64
+                while gi < accs.len() {
+                    let vals_out: Vec<Value> = []
+                    let names: Vec<str> = []
+                    let quals: Vec<str> = []
+                    let pi: u64 = 0u64
+                    while pi < plan.projects.len() {
+                        let pr = plan.projects[pi]
+                        let v: Value = match pr.kind {
+                            .GroupCol(gpos) => if gpos < accs[gi].key_vals.len() { accs[gi].key_vals[gpos].clone() } else { .Null },
+                            .Agg(ai) => fast_agg_result(plan.aggs[ai], accs[gi].states[ai]),
+                            .Const(cv) => cv.clone(),
+                        }
+                        vals_out.push(move v)
+                        let cname = select_item_name(sel.items[pr.item_ix], pr.item_ix)
+                        names.push(ascii_to_lower(cname))
+                        quals.push("")
+                        pi = pi + 1u64
+                    }
+                    let er = EvalRow { col_names: names, qual_names: quals, vals: vals_out }
+                    out.push(JoinedRow { eval_row: er, targets: [] })
+                    gi = gi + 1u64
+                }
+                return .Some((cols, out))
+            }
+        }
+    }
+    .None
+}
+
+// ─── Window function evaluation ─────────────────────────────────────────────
+
+priv fn window_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn window_frame_start(bound: WindowFrameBound, pos: i64, len: i64) -> i64 {
+    match bound {
+        .UnboundedPreceding => 0,
+        .Preceding(n) => pos - n.to_i64(),
+        .CurrentRow => pos,
+        .Following(n) => pos + n.to_i64(),
+        .UnboundedFollowing => len,
+    }
+}
+
+priv fn window_frame_end(bound: WindowFrameBound, pos: i64, len: i64) -> i64 {
+    match bound {
+        .UnboundedPreceding => -1,
+        .Preceding(n) => pos - n.to_i64(),
+        .CurrentRow => pos,
+        .Following(n) => pos + n.to_i64(),
+        .UnboundedFollowing => len - 1,
+    }
+}
+
+priv fn window_agg_values(
+    eng: Engine,
+    sess: Session,
+    name: str,
+    args: [Expr],
+    rows: [JoinedRow],
+    sorted: [u64],
+    start_pos: i64,
+    end_pos: i64,
+    params: [Value],
+) -> Value needs { std.sys.Clock } {
+    let len = sorted.len.to_i64()
+    if len == 0 || end_pos < 0 || start_pos >= len || start_pos > end_pos {
+        if name == "COUNT" { return .Int(0) }
+        return .Null
+    }
+    let sp = if start_pos < 0 { 0 } else { start_pos }
+    let ep = if end_pos >= len { len - 1 } else { end_pos }
+    if sp > ep {
+        if name == "COUNT" { return .Int(0) }
+        return .Null
+    }
+
+    if name == "COUNT" {
+        if args.len() == 0u64 || (args.len() > 0u64 && args[0] is .Star { .. }) {
+            return .Int((ep - sp + 1))
+        }
+        let cnt: i64 = 0
+        let pi = sp
+        while pi <= ep {
+            let rix = sorted[pi.to_u64()]
+            let v = eval_expr(eng, sess, args[0], rows[rix].eval_row, params)
+            if !Value.is_null(v) { cnt = cnt + 1 }
+            if pi == ep { break }
+            pi = pi + 1
+        }
+        return .Int(cnt)
+    }
+    if name == "SUM" {
+        if args.len() == 0u64 { return .Null }
+        let acc: Option<Value> = .None
+        let pi = sp
+        while pi <= ep {
+            let rix = sorted[pi.to_u64()]
+            let v = eval_expr(eng, sess, args[0], rows[rix].eval_row, params)
+            if !Value.is_null(v) {
+                acc = if acc is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v) }
+            }
+            if pi == ep { break }
+            pi = pi + 1
+        }
+        return acc ?? .Null
+    }
+    if name == "AVG" {
+        if args.len() == 0u64 { return .Null }
+        let sum_d = Decimal.zero(4u8)
+        let cnt: i64 = 0
+        let pi = sp
+        while pi <= ep {
+            let rix = sorted[pi.to_u64()]
+            let v = eval_expr(eng, sess, args[0], rows[rix].eval_row, params)
+            if !Value.is_null(v) {
+                if Value.as_decimal(v) is .Some(d) {
+                    sum_d = Decimal.add(sum_d, d)
+                    cnt = cnt + 1
+                }
+            }
+            if pi == ep { break }
+            pi = pi + 1
+        }
+        if cnt == 0 { return .Null }
+        if Decimal.div(sum_d, Decimal.from_i64(cnt, 0u8), 4u8) is .Some(q) { return .Dec(q) }
+        return .Null
+    }
+    if name == "MIN" || name == "MAX" {
+        if args.len() == 0u64 { return .Null }
+        let is_max = name == "MAX"
+        let best: Option<Value> = .None
+        let pi = sp
+        while pi <= ep {
+            let rix = sorted[pi.to_u64()]
+            let v = eval_expr(eng, sess, args[0], rows[rix].eval_row, params)
+            if !Value.is_null(v) {
+                best = if best is .Some(prev) {
+                    let c = Value.cmp(v, prev)
+                    if (is_max && c == Ordering.Greater) || (!is_max && c == Ordering.Less) { .Some(v) } else { .Some(prev) }
+                } else { .Some(v) }
+            }
+            if pi == ep { break }
+            pi = pi + 1
+        }
+        return best ?? .Null
+    }
+    .Null
+}
+
+priv fn eval_window_func(
+    eng: Engine,
+    sess: Session,
+    name: str,
+    args: [Expr],
+    spec: WindowSpec,
+    rows: [JoinedRow],
+    row_ix: u64,
+    params: [Value],
+) -> Value needs { std.sys.Clock } {
+    if row_ix >= rows.len() { return .Null }
+
+    // Partition rows by the evaluated PARTITION BY key.
+    let part_keys: Vec<Vec<u8>> = []
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        let vals: Vec<Value> = []
+        let pi: u64 = 0u64
+        while pi < spec.partition_by.len() {
+            vals.push(eval_expr(eng, sess, spec.partition_by[pi], rows[ri].eval_row, params))
+            pi = pi + 1u64
+        }
+        part_keys.push(encode_all_vals_key(vals))
+        ri = ri + 1u64
+    }
+    let part: Vec<u64> = []
+    let ri2: u64 = 0u64
+    while ri2 < rows.len() {
+        if window_bytes_eq(part_keys[row_ix], part_keys[ri2]) {
+            part.push(ri2)
+        }
+        ri2 = ri2 + 1u64
+    }
+    if part.len() == 0u64 { return .Null }
+
+    // Evaluate ORDER BY keys once per partition row, then insertion-sort row ids stably.
+    let order_keys: Vec<Vec<Value>> = []
+    let pi2: u64 = 0u64
+    while pi2 < part.len() {
+        let kv: Vec<Value> = []
+        let oi: u64 = 0u64
+        while oi < spec.order_by.len() {
+            kv.push(eval_expr(eng, sess, spec.order_by[oi].expr, rows[part[pi2]].eval_row, params))
+            oi = oi + 1u64
+        }
+        order_keys.push(move kv)
+        pi2 = pi2 + 1u64
+    }
+    if spec.order_by.len() > 0u64 && part.len() > 1u64 {
+        let si: u64 = 1u64
+        while si < part.len() {
+            let sj = si
+            while sj > 0u64 && compare_sort_keys(order_keys[sj - 1u64], order_keys[sj], spec.order_by) == Ordering.Greater {
+                let tmp_r = part[sj - 1u64]
+                part[sj - 1u64] = part[sj]
+                part[sj] = tmp_r
+                let tmp_k = order_keys[sj - 1u64].clone()
+                order_keys[sj - 1u64] = order_keys[sj].clone()
+                order_keys[sj] = tmp_k
+                sj = sj - 1u64
+            }
+            si = si + 1u64
+        }
+    }
+
+    let pos_u: u64 = 0u64
+    let found_pos = false
+    let fi: u64 = 0u64
+    while fi < part.len() {
+        if part[fi] == row_ix {
+            pos_u = fi
+            found_pos = true
+            break
+        }
+        fi = fi + 1u64
+    }
+    if !found_pos { return .Null }
+
+    if name == "ROW_NUMBER" {
+        return .Int((pos_u + 1u64).to_i64())
+    }
+    if !(name == "COUNT" || name == "SUM" || name == "AVG" || name == "MIN" || name == "MAX") {
+        return .Null
+    }
+
+    let len_i = part.len().to_i64()
+    let pos_i = pos_u.to_i64()
+    let start_pos: i64 = if spec.frame is .Some(fr) {
+        window_frame_start(fr.start, pos_i, len_i)
+    } else {
+        0
+    }
+    let end_pos: i64 = if spec.frame is .Some(fr) {
+        window_frame_end(fr.end, pos_i, len_i)
+    } else if spec.order_by.len() > 0u64 {
+        pos_i
+    } else {
+        len_i - 1
+    }
+    window_agg_values(eng, sess, name, args, rows, part, start_pos, end_pos, params)
+}
+
+priv fn clone_cte_map(src: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>) -> Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)> {
+    let out: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)> = Map.new()
+    let keys = src.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if src.get_view(keys[i]) is .Some(pair) {
+            out.insert(keys[i].clone(), (pair.0.clone(), pair.1.clone()))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
 priv fn run_select_readonly(
     eng: Engine,
     sess: Session,
@@ -1055,7 +2183,18 @@ priv fn run_select_readonly(
     outer_row: EvalRow,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<Vec<Value>>) needs { std.sys.Clock } {
-    let (cols, jrows) = run_select_joined(eng, sess, sel, outer_row, params)
+    run_select_readonly_scoped(eng, sess, sel, outer_row, Map.new(), params)
+}
+
+priv fn run_select_readonly_scoped(
+    eng: Engine,
+    sess: Session,
+    sel: SelectStmt,
+    outer_row: EvalRow,
+    inherited_ctes: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
+    params: [Value],
+) -> (Vec<ResultCol>, Vec<Vec<Value>>) needs { std.sys.Clock } {
+    let (cols, jrows) = run_select_joined_scoped(eng, sess, sel, outer_row, inherited_ctes, params)
     let out: Vec<Vec<Value>> = []
     let i: u64 = 0u64
     while i < jrows.len() {
@@ -1072,12 +2211,27 @@ priv fn run_select_joined(
     outer_row: EvalRow,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<JoinedRow>) needs { std.sys.Clock } {
+    run_select_joined_scoped(eng, sess, sel, outer_row, Map.new(), params)
+}
+
+priv fn run_select_joined_scoped(
+    eng: Engine,
+    sess: Session,
+    sel: SelectStmt,
+    outer_row: EvalRow,
+    inherited_ctes: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
+    params: [Value],
+) -> (Vec<ResultCol>, Vec<JoinedRow>) needs { std.sys.Clock } {
+    if try_fast_group_select(eng, sess, sel, params) is .Some(fast_result) {
+        return fast_result
+    }
+
     // 1. Evaluate CTEs into a local map
-    let cte_map: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)> = Map.new()
+    let cte_map: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)> = clone_cte_map(inherited_ctes)
     let ci: u64 = 0u64
     while ci < sel.ctes.len() {
         let cname = ascii_to_lower(sel.ctes[ci].name)
-        let (ccols, crows) = run_select_readonly(eng, sess, sel.ctes[ci].query, outer_row, params)
+        let (ccols, crows) = run_select_readonly_scoped(eng, sess, sel.ctes[ci].query, outer_row, clone_cte_map(cte_map), params)
         cte_map.insert(cname, (ccols, crows))
         ci = ci + 1u64
     }
@@ -1153,7 +2307,7 @@ priv fn run_select_joined(
             let gvals: Vec<Value> = []
             let gi: u64 = 0u64
             while gi < sel.group_by.len() {
-                gvals.push(eval_expr(eng, sess, sel.group_by[gi], filtered[ri].eval_row, params))
+                gvals.push(eval_group_key(eng, sess, sel.group_by[gi], filtered[ri].eval_row, params))
                 gi = gi + 1u64
             }
             let gkey = encode_all_vals_key(gvals)
@@ -1233,7 +2387,16 @@ priv fn run_select_joined(
                         }
                     }
                     _ => {
-                        let v = eval_expr(eng, sess, sel.items[ii].expr, src, params)
+                        let v: Value = match sel.items[ii].expr {
+                            .Func { name, args, over, .. } => {
+                                if over is .Some(wspec) {
+                                    eval_window_func(eng, sess, name, args, wspec, filtered, ri, params)
+                                } else {
+                                    eval_expr(eng, sess, sel.items[ii].expr, src, params)
+                                }
+                            }
+                            _ => eval_expr(eng, sess, sel.items[ii].expr, src, params),
+                        }
                         let cname = select_item_name(sel.items[ii], ii)
                         out_vals.push(move v)
                         out_names.push(ascii_to_lower(cname))
@@ -1299,7 +2462,7 @@ priv fn run_select_joined(
 
     // 7. UNION / UNION ALL
     if sel.union_next is .Some(next_sel) {
-        let (_, next_rows) = run_select_joined(eng, sess, next_sel, outer_row, params)
+        let (_, next_rows) = run_select_joined_scoped(eng, sess, next_sel, outer_row, clone_cte_map(cte_map), params)
         let ni: u64 = 0u64
         while ni < next_rows.len() {
             proj_rows.push(next_rows[ni].clone())
@@ -1380,8 +2543,63 @@ priv fn compare_sort_keys(a: [Value], b: [Value], order_by: [OrderItem]) -> Orde
     Ordering.Equal
 }
 
+priv fn eval_group_key(eng: Engine, sess: Session, e: Expr, row: EvalRow, params: [Value]) -> Value needs { std.sys.Clock } {
+    if e is .Func { name, args, .. } {
+        if name == "__COLLATE" && args.len() >= 2u64 {
+            let coll = ascii_to_lower(Value.to_text(eval_expr(eng, sess, args[0], row, params)))
+            let v = eval_expr(eng, sess, args[1], row, params)
+            if !coll.ends_with("_bin") && v is .Text(txt) { return .Text(ascii_to_lower(txt)) }
+            return v
+        }
+    }
+    eval_expr(eng, sess, e, row, params)
+}
+
 priv fn encode_all_vals_key(vals: [Value]) -> Vec<u8> {
-    encode_index_key(vals)
+    // Case-sensitive encoding: binary-collated text groups by exact spelling, and ci-collated
+    // text arrives pre-folded by __COLLATE, so byte equality matches the requested collation.
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < vals.len {
+        match vals[i] {
+            .Null => out.push_byte(0u8),
+            .Int(n) => {
+                out.push_byte(1u8)
+                out.push_u64_be(n.to_u64() ^ 0x8000_0000_0000_0000u64)
+            }
+            .Dec(d) => {
+                let norm = Decimal.rescale(d, 6u8)
+                out.push_byte(2u8)
+                out.push_u64_be(norm.val.to_u64() ^ 0x8000_0000_0000_0000u64)
+            }
+            .Float(f) => {
+                out.push_byte(3u8)
+                out.push_str(std.text.show(f))
+                out.push_byte(0u8)
+            }
+            .Text(txt) => {
+                out.push_byte(4u8)
+                let b: [u8] = txt
+                let j: u64 = 0u64
+                while j < b.len {
+                    let c = b[j]
+                    if c == 0u8 { out.push_byte(1u8); out.push_byte(1u8) }
+                    else if c == 1u8 { out.push_byte(1u8); out.push_byte(2u8) }
+                    else { out.push_byte(c) }
+                    j = j + 1u64
+                }
+                out.push_byte(0u8)
+            }
+            .Blob(b) => {
+                out.push_byte(5u8)
+                out.push_u32_be(b.len().to_u32())
+                let j: u64 = 0u64
+                while j < b.len() { out.push_byte(b[j]); j = j + 1u64 }
+            }
+        }
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn build_select_headers(items: [SelectItem], sample: EvalRow) -> Vec<ResultCol> {
@@ -1665,7 +2883,7 @@ priv fn eval_table_factor(
             []
         }
         .Subquery { query, alias } => {
-            let (scols, srows) = run_select_readonly(eng, sess, query, outer_row, params)
+            let (scols, srows) = run_select_readonly_scoped(eng, sess, query, outer_row, clone_cte_map(cte_map), params)
             let eff_alias = ascii_to_lower(alias)
             build_joined_from_result(eff_alias, scols, srows)
         }
@@ -2094,6 +3312,10 @@ priv fn exec_insert(
     let ri: u64 = 0u64
     while ri < raw_rows.len() {
         let full_vals = build_full_insert_row(eng, sess, tcols, cols, raw_rows[ri], mut next_ai, params)
+        if before_trigger_error(eng, db_k, tbl_k, .Insert, tcols, full_vals) is .Some((trg_code, trg_state, trg_msg)) {
+            if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+            return .Err { code: trg_code, sqlstate: trg_state, msg: trg_msg }
+        }
         // Find auto_inc value for last_insert_id
         let ci: u64 = 0u64
         while ci < tcols.len() {
@@ -2540,6 +3762,10 @@ priv fn exec_update(
                 ai = ai + 1u64
             }
             recompute_generated_cols(eng, sess, tcols, mut new_vals, params)
+            if before_trigger_error(eng, db_k, tbl_k, .Update, tcols, new_vals) is .Some((trg_code, trg_state, trg_msg)) {
+                if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                return .Err { code: trg_code, sqlstate: trg_state, msg: trg_msg }
+            }
             sess.tx.ops.push(TxOp {
                 kind: .Update,
                 db: db_k.clone(),
@@ -2696,5 +3922,137 @@ test "exec end-to-end oltp order rollback fulltext and wal recovery" {
         assert execute_sql(mut eng2, mut sess2, "USE app_test", []) is .Ok { .. }
         let rec_res = execute_sql(mut eng2, mut sess2, "SELECT stock FROM products WHERE id = 1", [])
         assert rec_res is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(8)
+    }
+}
+
+test "streaming aggregate fast path plan and exact totals" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memagg", true)
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE aggdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE aggdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess,
+            "CREATE TABLE sales (id INT AUTO_INCREMENT PRIMARY KEY, region VARCHAR(32), amount DECIMAL(12,3), tax DECIMAL(12,3))",
+            []) is .Ok { .. }
+        let stmt = parse_sql("SELECT region, COUNT(*) AS cnt, SUM(amount) AS amount_sum, SUM(tax) AS tax_sum FROM sales GROUP BY region") catch { e => { assert false; Stmt.Noop } }
+        if stmt is .Select(sel) {
+            if eng.dbs.get_view("aggdb") is .Some(d) {
+                if d.tables.get_view("sales") is .Some(t) {
+                    assert fast_group_plan(sel, t, "sales", "sales") is .Some(_)
+                    assert try_fast_group_select(eng, sess, sel, []) is .Some(_)
+                } else { assert false }
+            } else { assert false }
+        } else { assert false }
+        assert execute_sql(mut eng, mut sess,
+            "INSERT INTO sales (region, amount, tax) VALUES ('north', '0.100', '0.010'), ('north', '0.200', '0.020'), ('south', '3.750', '0.600')",
+            []) is .Ok { affected_rows: 3u64, .. }
+        let res = execute_sql(mut eng, mut sess,
+            "SELECT region, COUNT(*) AS cnt, SUM(amount) AS amount_sum, SUM(tax) AS tax_sum FROM sales GROUP BY region",
+            [])
+        assert res is .Rows { rows, .. } && rows.len() == 2u64
+        assert res is .Rows { rows, .. } && rows[0][0] == .Text("north") && rows[0][1] == .Int(2)
+        assert res is .Rows { rows, .. } && Value.to_text(rows[0][2]) == "0.300" && Value.to_text(rows[0][3]) == "0.030"
+    }
+}
+
+test "window row number count and framed sum" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memwin", true)
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE windb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE windb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess,
+            "CREATE TABLE ledger_lines (id INT AUTO_INCREMENT PRIMARY KEY, batch_id INT, amount DECIMAL(12,2))",
+            []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess,
+            "INSERT INTO ledger_lines (batch_id, amount) VALUES (1, '10.00'), (1, '20.00'), (1, '30.00'), (2, '5.00'), (2, '7.00')",
+            []) is .Ok { affected_rows: 5u64, .. }
+        let res = execute_sql(mut eng, mut sess,
+            "SELECT id, batch_id, ROW_NUMBER() OVER (PARTITION BY batch_id ORDER BY id) AS rn, COUNT(*) OVER (PARTITION BY batch_id) AS cnt, SUM(amount) OVER (PARTITION BY batch_id ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS batch_sum, SUM(amount) OVER (PARTITION BY batch_id ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rolling_sum FROM ledger_lines ORDER BY id",
+            [])
+        assert res is .Rows { rows, .. } && rows.len() == 5u64
+        assert res is .Rows { rows, .. } && rows[0][2] == .Int(1) && rows[1][2] == .Int(2) && rows[3][2] == .Int(1)
+        assert res is .Rows { rows, .. } && rows[0][3] == .Int(3) && rows[3][3] == .Int(2)
+        assert res is .Rows { rows, .. } && Value.to_text(rows[2][4]) == "60.00" && Value.to_text(rows[4][4]) == "12.00"
+        assert res is .Rows { rows, .. } && Value.to_text(rows[0][5]) == "10.00" && Value.to_text(rows[1][5]) == "30.00" && Value.to_text(rows[2][5]) == "50.00"
+    }
+}
+
+test "sql prepare execute deallocate" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memprep", true)
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE predb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE predb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE items (id INT PRIMARY KEY, label VARCHAR(32))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO items (id, label) VALUES (1, 'one'), (2, 'two')", []) is .Ok { affected_rows: 2u64, .. }
+        assert execute_sql(mut eng, mut sess, "SET @q = 'SELECT label FROM items WHERE id = ?'", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "PREPARE stmt FROM @q", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "SET @wanted = 2", []) is .Ok { .. }
+        let got = execute_sql(mut eng, mut sess, "EXECUTE stmt USING @wanted", [])
+        assert got is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Text("two")
+        assert execute_sql(mut eng, mut sess, "DEALLOCATE PREPARE stmt", []) is .Ok { .. }
+        let missing = execute_sql(mut eng, mut sess, "EXECUTE stmt", [])
+        assert missing is .Err { code: 1243u16, .. }
+    }
+}
+
+test "before insert and update signal triggers execute" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memtrg", true)
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE trgdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE trgdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE outbox (id INT AUTO_INCREMENT PRIMARY KEY, status VARCHAR(20))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess,
+            "CREATE TRIGGER reject_outbox_insert BEFORE INSERT ON outbox FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'forced outbox failure'",
+            []) is .Ok { .. }
+        let blocked = execute_sql(mut eng, mut sess, "INSERT INTO outbox (status) VALUES ('pending')", [])
+        assert blocked is .Err { code: 1644u16, sqlstate: "45000", msg: "forced outbox failure" }
+        let cnt = execute_sql(mut eng, mut sess, "SELECT COUNT(*) FROM outbox", [])
+        assert cnt is .Rows { rows, .. } && rows[0][0] == .Int(0)
+        assert execute_sql(mut eng, mut sess, "DROP TRIGGER IF EXISTS reject_outbox_insert", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO outbox (status) VALUES ('pending')", []) is .Ok { affected_rows: 1u64, .. }
+        assert execute_sql(mut eng, mut sess,
+            "CREATE TRIGGER reject_outbox_update BEFORE UPDATE ON outbox FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'forced update failure'",
+            []) is .Ok { .. }
+        let upd = execute_sql(mut eng, mut sess, "UPDATE outbox SET status = 'done' WHERE id = 1", [])
+        assert upd is .Err { code: 1644u16, sqlstate: "45000", msg: "forced update failure" }
+        let still = execute_sql(mut eng, mut sess, "SELECT status FROM outbox WHERE id = 1", [])
+        assert still is .Rows { rows, .. } && rows[0][0] == .Text("pending")
+    }
+}
+
+test "cte derived star projection keeps columns" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memcte", true)
+        let sess = Session.new(1u64, "")
+        let res = execute_sql(mut eng, mut sess, "WITH x AS (SELECT 1 AS a) SELECT * FROM (SELECT a FROM x) t", [])
+        if res is .Rows { cols, rows, .. } {
+            assert cols.len() == 1u64
+            assert rows.len() == 1u64
+            assert rows[0][0] == .Int(1)
+        } else { assert false }
+    }
+}
+
+test "conditional before update signal trigger survives fragmented body" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memtrgcond", true)
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE trgdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE trgdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE documents (id INT AUTO_INCREMENT PRIMARY KEY, request_xml TEXT, status VARCHAR(20))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO documents (request_xml, status) VALUES (NULL, 'new')", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TRIGGER block_document_xml BEFORE UPDATE ON documents FOR EACH ROW BEGIN IF NEW.request_xml IS NOT NULL THEN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "SIGNAL SQLSTATE 'HY000' SET MYSQL_ERRNO = 1205, MESSAGE_TEXT = 'Lock wait timeout'", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "END IF", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "END", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "UPDATE documents SET status = 'ok' WHERE id = 1", []) is .Ok { affected_rows: 1u64, .. }
+        let blocked = execute_sql(mut eng, mut sess, "UPDATE documents SET request_xml = '<x/>' WHERE id = 1", [])
+        assert blocked is .Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout" }
+        let still = execute_sql(mut eng, mut sess, "SELECT request_xml, status FROM documents WHERE id = 1", [])
+        assert still is .Rows { rows, .. } && Value.is_null(rows[0][0]) && rows[0][1] == .Text("ok")
+        assert execute_sql(mut eng, mut sess, "DROP TRIGGER IF EXISTS block_document_xml", []) is .Ok { .. }
     }
 }
