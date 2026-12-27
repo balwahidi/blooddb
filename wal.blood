@@ -339,6 +339,7 @@ priv struct RawWalRead {
     records: Vec<WalRecord>,
     marks: Vec<WalCheckpointMark>,
     repair_failed: bool,
+    was_empty: bool,
 }
 
 priv fn decode_commit_body(body: [u8]) -> Option<Vec<TxOp>> {
@@ -423,17 +424,17 @@ priv fn migrate_legacy_wal(wal_path: str) needs { std.sys.Fs } {
 priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
     let out: Vec<WalRecord> = []
     let marks: Vec<WalCheckpointMark> = []
-    if wal_path.is_empty() { return RawWalRead { records: out, marks, repair_failed: false } }
+    if wal_path.is_empty() { return RawWalRead { records: out, marks, repair_failed: false, was_empty: true } }
     migrate_legacy_wal(wal_path)
     let exists = std.sys.Fs.exists(wal_path) catch { _ => false }
-    if !exists { return RawWalRead { records: out, marks, repair_failed: false } }
-    let raw = std.sys.Fs.read(wal_path) catch { _ => { return RawWalRead { records: out, marks, repair_failed: false } } }
+    if !exists { return RawWalRead { records: out, marks, repair_failed: false, was_empty: true } }
+    let raw = std.sys.Fs.read(wal_path) catch { _ => { return RawWalRead { records: out, marks, repair_failed: true, was_empty: false } } }
     let buf = raw.view_of()
     let pos: u64 = 0u64
     if buf.len >= 8u64 && read_u32_le(buf, 0u64) == WAL_FILE_MAGIC {
         let version = read_u16_le(buf, 4u64)
         if version != WAL_FILE_VERSION {
-            return RawWalRead { records: out, marks, repair_failed: false }
+            return RawWalRead { records: out, marks, repair_failed: true, was_empty: false }
         }
         pos = 8u64
     }
@@ -486,7 +487,7 @@ priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
         } catch { _ => false }
         if !ok { repair_failed = true }
     }
-    RawWalRead { records: out, marks, repair_failed }
+    RawWalRead { records: out, marks, repair_failed, was_empty: buf.len == 0u64 }
 }
 
 priv struct SnapRow {
@@ -1224,7 +1225,7 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
         if !found {
             if raw.records.len() > 0u64 {
                 start = raw.records.len()
-            } else if !eng.wal_path.is_empty() && !raw.repair_failed {
+            } else if !eng.wal_path.is_empty() && !raw.repair_failed && raw.was_empty {
                 // Snapshot-only startup (missing or empty WAL): seed WAL with the
                 // snapshot's checkpoint marker so subsequent commits survive restart.
                 let payload = checkpoint_payload(snap_cpid)
@@ -1925,5 +1926,32 @@ test "snapshot-only startup seeds WAL marker so subsequent writes survive restar
         let s3 = Session.new(3u64, "sdb")
         let q = execute_sql(mut eng3, mut s3, "SELECT COUNT(*), SUM(v) FROM t", [])
         assert q is .Rows { rows, .. } && rows[0][0] == .Int(2) && rows[0][1] == .Int(30)
+    }
+}
+
+test "unsupported-version WAL is never overwritten during snapshot recovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let dir = "/badwalverdb"
+        let eng1 = Engine.new(dir, true)
+        let s1 = Session.new(1u64, "")
+        assert execute_sql(mut eng1, mut s1, "CREATE DATABASE vdb", []) is .Ok { .. }
+        assert execute_sql(mut eng1, mut s1, "USE vdb", []) is .Ok { .. }
+        assert execute_sql(mut eng1, mut s1, "CREATE TABLE t (id INT PRIMARY KEY)", []) is .Ok { .. }
+        assert execute_sql(mut eng1, mut s1, "INSERT INTO t VALUES (1)", []) is .Ok { .. }
+        assert Engine.checkpoint(mut eng1) > 0u64
+
+        // Write a future/unsupported WAL version header + sentinel payload
+        let future_wal = std.bytes.Bytes.with_capacity(16u64)
+        future_wal.push_u32_le(WAL_FILE_MAGIC)
+        future_wal.push_u16_le(99u16)
+        future_wal.push_u16_le(0u16)
+        future_wal.push_str("KEEPME!!")
+        std.sys.Fs.write_durable(eng1.wal_path, future_wal.view_of(), std.os.SyncMode.Ordered)?
+
+        let eng2 = Engine.new(dir, true)
+        let _ = recover_snapshot_and_wal(mut eng2)
+        assert eng2.wal_repair_failed == true
+        let after = std.sys.Fs.read(eng1.wal_path)?
+        assert after.len() == 16u64 && read_u16_le(after.view_of(), 4u64) == 99u16
     }
 }

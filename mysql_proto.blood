@@ -275,6 +275,7 @@ pub struct ConnBuf {
     pub scratch: std.bytes.Bytes,
     pub query_cache: Map<str, Stmt>,
     pub deprecate_eof: bool,
+    pub autocommit: bool,
 }
 
 pub fn ConnBuf.new() -> ConnBuf {
@@ -285,6 +286,7 @@ pub fn ConnBuf.new() -> ConnBuf {
         scratch: std.bytes.Bytes.with_capacity(512u64),
         query_cache: Map.new(),
         deprecate_eof: false,
+        autocommit: true,
     }
 }
 
@@ -391,10 +393,10 @@ pub fn build_handshake_v10(conn_id: u32) -> std.bytes.Bytes {
         0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
         0x49u8, 0x4au8, 0x4bu8, 0x4cu8,
     ]
-    build_handshake_v10_with_scramble(conn_id, default_scramble)
+    build_handshake_v10_with_scramble(conn_id, default_scramble, true)
 }
 
-pub fn build_handshake_v10_with_scramble(conn_id: u32, scramble: [u8]) -> std.bytes.Bytes {
+pub fn build_handshake_v10_with_scramble(conn_id: u32, scramble: [u8], autocommit: bool) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(96u64)
     b.push_byte(10u8) // protocol version 10
     b.push_str("10.6.23-MariaDB-BloodDB")
@@ -409,7 +411,7 @@ pub fn build_handshake_v10_with_scramble(conn_id: u32, scramble: [u8]) -> std.by
         | CAP_PLUGIN_AUTH | CAP_DEPRECATE_EOF
     b.push_u16_le((caps & 0xffffu32).to_u16()) // capability flags lower 2 bytes
     b.push_byte(45u8) // utf8mb4_general_ci (charset 45)
-    b.push_u16_le(0x0002u16) // SERVER_STATUS_AUTOCOMMIT
+    b.push_u16_le(if autocommit { 0x0002u16 } else { 0u16 }) // SERVER_STATUS_AUTOCOMMIT
     b.push_u16_le(((caps >> 16u32) & 0xffffu32).to_u16()) // capability flags upper 2 bytes
     b.push_byte(21u8) // auth_plugin_data_len (8 + 12 + 1)
     // 10 reserved zero bytes
@@ -423,12 +425,12 @@ pub fn build_handshake_v10_with_scramble(conn_id: u32, scramble: [u8]) -> std.by
     b
 }
 
-pub fn build_ok_packet(affected: u64, last_id: u64, in_tx: bool, more_results: bool, is_eof_ok: bool) -> std.bytes.Bytes {
+pub fn build_ok_packet(affected: u64, last_id: u64, in_tx: bool, more_results: bool, is_eof_ok: bool, autocommit: bool) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(24u64)
     b.push_byte(if is_eof_ok { 0xfeu8 } else { 0x00u8 })
     push_lenenc_int(mut b, affected)
     push_lenenc_int(mut b, last_id)
-    let status: u16 = 0x0002u16
+    let status: u16 = (if autocommit { 0x0002u16 } else { 0u16 })
         | (if in_tx { 0x0001u16 } else { 0u16 })
         | (if more_results { 0x0008u16 } else { 0u16 })
     b.push_u16_le(status)
@@ -436,11 +438,11 @@ pub fn build_ok_packet(affected: u64, last_id: u64, in_tx: bool, more_results: b
     b
 }
 
-pub fn build_eof_packet(in_tx: bool, more_results: bool) -> std.bytes.Bytes {
+pub fn build_eof_packet(in_tx: bool, more_results: bool, autocommit: bool) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(8u64)
     b.push_byte(0xfeu8)
     b.push_u16_le(0u16) // warnings
-    let status: u16 = 0x0002u16
+    let status: u16 = (if autocommit { 0x0002u16 } else { 0u16 })
         | (if in_tx { 0x0001u16 } else { 0u16 })
         | (if more_results { 0x0008u16 } else { 0u16 })
     b.push_u16_le(status)
@@ -539,7 +541,7 @@ pub fn queue_text_resultset(
 
     // 3. Intermediate EOF (only if CLIENT_DEPRECATE_EOF not set)
     if !cb.deprecate_eof {
-        let eof = build_eof_packet(in_tx, more_results)
+        let eof = build_eof_packet(in_tx, more_results, cb.autocommit)
         queue_packet(mut cb, seq, eof.view_of())
         seq = next_seq(seq)
     }
@@ -568,10 +570,10 @@ pub fn queue_text_resultset(
 
     // 5. Final EOF / OK-with-0xFE
     if cb.deprecate_eof {
-        let fin = build_ok_packet(0u64, 0u64, in_tx, more_results, true)
+        let fin = build_ok_packet(0u64, 0u64, in_tx, more_results, true, cb.autocommit)
         queue_packet(mut cb, seq, fin.view_of())
     } else {
-        let fin = build_eof_packet(in_tx, more_results)
+        let fin = build_eof_packet(in_tx, more_results, cb.autocommit)
         queue_packet(mut cb, seq, fin.view_of())
     }
     next_seq(seq)
@@ -603,7 +605,7 @@ pub fn queue_binary_resultset(
     }
 
     if !cb.deprecate_eof {
-        let eof = build_eof_packet(in_tx, false)
+        let eof = build_eof_packet(in_tx, false, cb.autocommit)
         queue_packet(mut cb, seq, eof.view_of())
         seq = next_seq(seq)
     }
@@ -655,10 +657,10 @@ pub fn queue_binary_resultset(
     }
 
     if cb.deprecate_eof {
-        let fin = build_ok_packet(0u64, 0u64, in_tx, false, true)
+        let fin = build_ok_packet(0u64, 0u64, in_tx, false, true, cb.autocommit)
         queue_packet(mut cb, seq, fin.view_of())
     } else {
-        let fin = build_eof_packet(in_tx, false)
+        let fin = build_eof_packet(in_tx, false, cb.autocommit)
         queue_packet(mut cb, seq, fin.view_of())
     }
     next_seq(seq)
@@ -910,8 +912,9 @@ pub fn handle_mysql_client(
     let cb = ConnBuf.new()
 
     // 1. Send HandshakeV10 with per-connection 20-byte scramble
+    let init_ac = std.sync.Shared.with_mutex(eng_shared) { mut eng => eng.default_autocommit }
     let scramble = generate_scramble(conn_id, std.sys.Clock.now())
-    let hs = build_handshake_v10_with_scramble(conn_id.to_u32(), scramble.view_of())
+    let hs = build_handshake_v10_with_scramble(conn_id.to_u32(), scramble.view_of(), init_ac)
     queue_packet(mut cb, 0u8, hs.view_of())
     if !flush_tx(fd, mut cb) { return }
 
@@ -932,6 +935,7 @@ pub fn handle_mysql_client(
 
     let sess = Session.new(conn_id, ascii_to_lower(auth.db))
     sess.autocommit = std.sync.Shared.with_mutex(eng_shared) { mut eng => eng.default_autocommit }
+    cb.autocommit = sess.autocommit
     if !sess.current_db.is_empty() {
         let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
             let _ = eng.ensure_db(sess.current_db)
@@ -939,7 +943,7 @@ pub fn handle_mysql_client(
     }
 
     // 3. Send initial OK packet
-    let ok0 = build_ok_packet(0u64, 0u64, false, false, false)
+    let ok0 = build_ok_packet(0u64, 0u64, false, false, false, cb.autocommit)
     queue_packet(mut cb, next_seq(auth_seq), ok0.view_of())
     if !flush_tx(fd, mut cb) { return }
 
@@ -960,7 +964,7 @@ pub fn handle_mysql_client(
                 }
                 sess.tx.reset()
             }
-            let ok = build_ok_packet(0u64, 0u64, sess.tx.active, false, false)
+            let ok = build_ok_packet(0u64, 0u64, sess.tx.active, false, false, sess.autocommit)
             queue_packet(mut cb, next_seq(seq), ok.view_of())
             if !flush_tx(fd, mut cb) { break }
         } else if cmd == COM_INIT_DB {
@@ -968,13 +972,14 @@ pub fn handle_mysql_client(
             let res = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
                 execute_sql(mut eng, mut sess, "USE `$db_name`", [])
             }
+            cb.autocommit = sess.autocommit
             let _ = queue_exec_result(mut cb, next_seq(seq), sess.current_db, res, sess.tx.active, false, false)
             if !flush_tx(fd, mut cb) { break }
         } else if cmd == COM_QUERY {
             let sql_raw = std.text.from_utf8_slice(payload.view_of()[1u64..payload.len()]) ?? ""
             let stmts = split_sql_statements(sql_raw)
             if stmts.len() == 0u64 {
-                let ok = build_ok_packet(0u64, 0u64, sess.tx.active, false, false)
+                let ok = build_ok_packet(0u64, 0u64, sess.tx.active, false, false, sess.autocommit)
                 queue_packet(mut cb, next_seq(seq), ok.view_of())
             } else {
                 let cur_seq = next_seq(seq)
@@ -983,6 +988,7 @@ pub fn handle_mysql_client(
                     let more = si + 1u64 < stmts.len()
                     let res = exec_with_lock_retry(eng_shared, gc_sink, mut cb, mut sess, stmts[si], [])
                     let is_err = res is .Err { .. }
+                    cb.autocommit = sess.autocommit
                     cur_seq = queue_exec_result(mut cb, cur_seq, sess.current_db, res, sess.tx.active, more && !is_err, false)
                     if is_err { break }
                     si = si + 1u64
@@ -1017,7 +1023,7 @@ pub fn handle_mysql_client(
                         pi = pi + 1u64
                     }
                     if !cb.deprecate_eof {
-                        let eof = build_eof_packet(sess.tx.active, false)
+                        let eof = build_eof_packet(sess.tx.active, false, sess.autocommit)
                         queue_packet(mut cb, out_seq, eof.view_of())
                     }
                 }
@@ -1038,6 +1044,7 @@ pub fn handle_mysql_client(
                     let ps_stmt = ps.stmt.clone()
                     let params = decode_binary_params(payload.view_of(), pcount)
                     let res = exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, ps_stmt, ps_sql, params.view_of())
+                    cb.autocommit = sess.autocommit
                     let _ = queue_exec_result(mut cb, next_seq(seq), sess.current_db, res, sess.tx.active, false, true)
                 } else {
                     let err = build_err_packet(1243u16, "HY000", "Unknown prepared statement handler ($sid)")
@@ -1055,11 +1062,11 @@ pub fn handle_mysql_client(
             }
             // COM_STMT_CLOSE sends no response packet per MySQL spec
         } else if cmd == COM_STMT_RESET {
-            let ok = build_ok_packet(0u64, 0u64, sess.tx.active, false, false)
+            let ok = build_ok_packet(0u64, 0u64, sess.tx.active, false, false, sess.autocommit)
             queue_packet(mut cb, next_seq(seq), ok.view_of())
             if !flush_tx(fd, mut cb) { break }
         } else {
-            let ok = build_ok_packet(0u64, 0u64, sess.tx.active, false, false)
+            let ok = build_ok_packet(0u64, 0u64, sess.tx.active, false, false, sess.autocommit)
             queue_packet(mut cb, next_seq(seq), ok.view_of())
             if !flush_tx(fd, mut cb) { break }
         }
@@ -1292,7 +1299,7 @@ priv fn queue_exec_result(
 ) -> u8 {
     match res {
         .Ok { affected_rows, last_insert_id, .. } => {
-            let ok = build_ok_packet(affected_rows, last_insert_id, in_tx, more_results, false)
+            let ok = build_ok_packet(affected_rows, last_insert_id, in_tx, more_results, false, cb.autocommit)
             queue_packet(mut cb, seq, ok.view_of())
             next_seq(seq)
         }
