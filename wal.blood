@@ -184,18 +184,22 @@ priv fn append_wal_frame(mut eng: Engine, kind: u8, payload: [u8]) -> u64 needs 
         let ok = try {
             pre_len = std.sys.Fs.size(fd)?
             have_pre = true
-            let hdr_len: u64 = 0u64
-            if pre_len == 0u64 {
-                let hdr = wal_file_header()
-                std.sys.Fs.write_all(fd, hdr.view_of())?
-                hdr_len = hdr.len()
+            if pre_len == 0u64 && !eng.no_fsync && !wal_sync_parent_dir_checked(eng.wal_path) {
+                false
+            } else {
+                let hdr_len: u64 = 0u64
+                if pre_len == 0u64 {
+                    let hdr = wal_file_header()
+                    std.sys.Fs.write_all(fd, hdr.view_of())?
+                    hdr_len = hdr.len()
+                }
+                std.sys.Fs.write_all(fd, frame_vec.view_of())?
+                if !eng.no_fsync {
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+                }
+                written = hdr_len + frame_vec.len()
+                true
             }
-            std.sys.Fs.write_all(fd, frame_vec.view_of())?
-            if !eng.no_fsync {
-                std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
-            }
-            written = hdr_len + frame_vec.len()
-            true
         } catch { _ => false }
         if !ok && have_pre {
             let _ = try {
@@ -425,34 +429,44 @@ priv fn decode_commit_body(body: [u8]) -> Option<Vec<TxOp>> {
     .Some(ops)
 }
 
-priv fn migrate_legacy_wal(wal_path: str) needs { std.sys.Fs } {
-    if wal_path.is_empty() || !wal_path.ends_with("wal.bdb") { return }
+priv fn migrate_legacy_wal(wal_path: str) -> bool needs { std.sys.Fs } {
+    if wal_path.is_empty() || !wal_path.ends_with("wal.bdb") { return true }
     let cur_exists = std.sys.Fs.exists(wal_path) catch { _ => false }
-    if cur_exists { return }
+    if cur_exists { return true }
     let parent = std.path.parent(wal_path) catch { _ => "" }
-    if parent.is_empty() { return }
+    if parent.is_empty() { return false }
     let legacy = std.path.join(parent, "blooddb.wal")
     let legacy_exists = std.sys.Fs.exists(legacy) catch { _ => false }
-    if !legacy_exists { return }
-    let legacy_bytes = std.sys.Fs.read(legacy) catch { _ => { return } }
+    if !legacy_exists { return true }
+    let legacy_bytes = match try std.sys.Fs.read(legacy) {
+        .Ok(bytes) => bytes,
+        .Err(_) => return false,
+    }
     let upgraded = std.bytes.Bytes.with_capacity(legacy_bytes.len() + 8u64)
     let hdr = wal_file_header()
     upgraded.push_bytes(hdr.view_of())
     upgraded.push_bytes(legacy_bytes.view_of())
     let ok = try {
-        std.sys.Fs.write_atomic(wal_path, upgraded.view_of())?
-        true
+        std.sys.Fs.write_durable(wal_path, upgraded.view_of(), std.os.SyncMode.Ordered)?
+        if !wal_sync_parent_dir_checked(wal_path) {
+            false
+        } else {
+            true
+        }
     } catch { _ => false }
     if ok {
         let _ = try { std.sys.Fs.remove(legacy)? } catch { _ => () }
     }
+    ok
 }
 
 priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
     let out: Vec<WalRecord> = []
     let marks: Vec<WalCheckpointMark> = []
     if wal_path.is_empty() { return RawWalRead { records: out, marks, repair_failed: false, was_empty: true } }
-    migrate_legacy_wal(wal_path)
+    if !migrate_legacy_wal(wal_path) {
+        return RawWalRead { records: out, marks, repair_failed: true, was_empty: false }
+    }
     let exists = std.sys.Fs.exists(wal_path) catch { _ => false }
     if !exists { return RawWalRead { records: out, marks, repair_failed: false, was_empty: true } }
     let raw = std.sys.Fs.read(wal_path) catch { _ => { return RawWalRead { records: out, marks, repair_failed: true, was_empty: false } } }
@@ -508,9 +522,11 @@ priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
         let ok = try {
             std.sys.Fs.write_durable(tmp_wal, clean, std.os.SyncMode.Ordered)?
             std.sys.Fs.rename(tmp_wal, wal_path)?
-            let parent = std.path.parent(wal_path) catch { _ => "" }
-            if !parent.is_empty() { let _ = sync_dir_checked(parent) }
-            true
+            if !wal_sync_parent_dir_checked(wal_path) {
+                false
+            } else {
+                true
+            }
         } catch { _ => false }
         if !ok { repair_failed = true }
     }
@@ -1293,9 +1309,11 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
                 seed.push_bytes(marker.view_of())
                 let seeded = try {
                     std.sys.Fs.write_durable(eng.wal_path, seed.view_of(), std.os.SyncMode.Ordered)?
-                    let parent = std.path.parent(eng.wal_path) catch { _ => "" }
-                    if !parent.is_empty() { let _ = sync_dir_checked(parent) }
-                    true
+                    if !wal_sync_parent_dir_checked(eng.wal_path) {
+                        false
+                    } else {
+                        true
+                    }
                 } catch { _ => false }
                 if !seeded { eng.wal_repair_failed = true }
             }
@@ -1459,6 +1477,12 @@ priv fn sync_dir_checked(path: str) -> bool needs { std.sys.Fs } {
     } catch { _ => false }
 }
 
+pub fn wal_sync_parent_dir_checked(wal_path: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(wal_path) catch { _ => "" }
+    if parent.is_empty() { return false }
+    sync_dir_checked(parent)
+}
+
 // Writes a consistent checksummed snapshot, records its checkpoint in the WAL,
 // then rotates the WAL down to a versioned header plus that marker. Ordering is:
 // checkpoint marker+fsync -> atomic snapshot rename+fsync -> compacted WAL.
@@ -1512,7 +1536,11 @@ pub fn Engine.checkpoint(mut eng: Engine) -> u64 needs { std.sys.Fs } {
     compact.push_bytes(marker.view_of())
     let rotated = try {
         std.sys.Fs.write_durable(eng.wal_path, compact.view_of(), std.os.SyncMode.Ordered)?
-        true
+        if !eng.no_fsync && !wal_sync_parent_dir_checked(eng.wal_path) {
+            false
+        } else {
+            true
+        }
     } catch { _ => false }
     if !rotated { eng.checkpoint_in_progress = false; return 0u64 }
 
@@ -2039,7 +2067,11 @@ pub fn Engine.finish_checkpoint_rotate(
     }
     let rotated = try {
         std.sys.Fs.write_durable(eng.wal_path, compact.view_of(), std.os.SyncMode.Ordered)?
-        true
+        if !eng.no_fsync && !wal_sync_parent_dir_checked(eng.wal_path) {
+            false
+        } else {
+            true
+        }
     } catch { _ => false }
     if !rotated { return 0u64 }
 
