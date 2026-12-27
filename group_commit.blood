@@ -33,9 +33,10 @@ priv fn consume_cmd_fail(move cmd: WalFlusherCmd) {
     }
 }
 
-// Submit pre-encoded WAL frame bytes and block until the group-commit batch
-// containing them has been written and fsynced to disk.
-pub fn GroupCommitSink.submit_and_wait(s: GroupCommitSink, move frame: Vec<u8>) -> bool {
+// Enqueue pre-encoded WAL frame bytes into the flusher's FIFO channel without blocking
+// for fsync. Calling this while holding the Engine mutex guarantees WAL append order
+// matches in-memory commit order; callers then wait on the returned channel outside the mutex.
+pub fn GroupCommitSink.enqueue(s: GroupCommitSink, move frame: Vec<u8>) -> Option<std.sync.Channel<bool>> {
     let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
     let r_sink = reply.sink()
     let send_ok = match s.sink.send(.Append { bytes: move frame, done: move r_sink }) {
@@ -50,11 +51,25 @@ pub fn GroupCommitSink.submit_and_wait(s: GroupCommitSink, move frame: Vec<u8>) 
     }
     if !send_ok {
         std.sync.Channel.release(move reply)
-        return false
+        return .None
     }
+    .Some(move reply)
+}
+
+// Block until a previously enqueued WAL frame has been written and fsynced to disk.
+pub fn GroupCommitSink.wait_reply(move reply: std.sync.Channel<bool>) -> bool {
     let ok = reply.recv() catch { _ => false }
     std.sync.Channel.release(move reply)
     ok
+}
+
+// Submit pre-encoded WAL frame bytes and block until the group-commit batch
+// containing them has been written and fsynced to disk.
+pub fn GroupCommitSink.submit_and_wait(s: GroupCommitSink, move frame: Vec<u8>) -> bool {
+    match s.enqueue(move frame) {
+        .Some(reply) => GroupCommitSink.wait_reply(move reply)
+        .None => false
+    }
 }
 
 // Signal the flusher to close & reopen the WAL fd (e.g. after checkpoint compaction).

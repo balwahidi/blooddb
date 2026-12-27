@@ -840,7 +840,9 @@ pub fn execute_stmt(
                             eng.default_autocommit = new_ac
                         } else {
                             if new_ac && !sess.autocommit && sess.tx.active {
-                                let _ = commit_tx(mut eng, mut sess, log_wal)
+                                if commit_tx(mut eng, mut sess, log_wal) is .Err { code, sqlstate, msg } {
+                                    return .Err { code, sqlstate, msg }
+                                }
                             }
                             sess.autocommit = new_ac
                         }
@@ -1498,18 +1500,30 @@ priv fn try_indexed_scan(
             if eng.dbs.get_view(db_k) is .Some(d) {
                 if d.tables.get_view(tbl_k) is .Some(t) {
                     if t.col_index(col_name) is .Some(ci) {
-                        let lookup_val = coerce_value(val, t.cols[ci].ty)
-                        if t.lookup_by_col(ci, lookup_val) is .Some(rids) {
-                            let out: Vec<LiveRow> = []
-                            let i: u64 = 0u64
-                            while i < rids.len() {
-                                let rid = rids[i]
-                                if rid < t.rows.len() && t.rows[rid].alive {
-                                    out.push(LiveRow { row_id: rid, vals: t.rows[rid].vals.clone() })
+                        // Do not use string-equality index lookup when comparing a text column
+                        // against a numeric value (e.g. '001' = 1); fall back to full evaluation.
+                        let is_text_col = match t.cols[ci].ty {
+                            .Varchar | .Text | .Enum => true,
+                            _ => false,
+                        }
+                        let is_num_val = match val {
+                            .Int(_) | .Float(_) | .Dec(_) => true,
+                            _ => false,
+                        }
+                        if !(is_text_col && is_num_val) {
+                            let lookup_val = coerce_value(val, t.cols[ci].ty)
+                            if t.lookup_by_col(ci, lookup_val) is .Some(rids) {
+                                let out: Vec<LiveRow> = []
+                                let i: u64 = 0u64
+                                while i < rids.len() {
+                                    let rid = rids[i]
+                                    if rid < t.rows.len() && t.rows[rid].alive {
+                                        out.push(LiveRow { row_id: rid, vals: t.rows[rid].vals.clone() })
+                                    }
+                                    i = i + 1u64
                                 }
-                                i = i + 1u64
+                                return .Some((t.cols.clone(), out))
                             }
-                            return .Some((t.cols.clone(), out))
                         }
                     }
                 }
@@ -5237,5 +5251,41 @@ test "review fixes: BIGINT bounds, correlated range, truncate savepoints, window
         assert eng.locks.has_other_tx_lock_on_table("rdb", "wt", 99u64) == true
         eng.locks.release_all(42u64)
         assert eng.locks.has_other_tx_lock_on_table("rdb", "wt", 99u64) == false
+
+        // 9. SET autocommit = 1 propagates commit_tx unique-key error (1062)
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE uq (id INT PRIMARY KEY, k VARCHAR(16) UNIQUE)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO uq VALUES (1, 'dup'), (2, 'ok')", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "SET autocommit = 0", []) is .Ok { .. }
+        let s2 = Session.new(2u64, "rdb")
+        // Buffer a valid update in s1, then let s2 commit the conflicting key, then s1 enables autocommit
+        assert execute_sql(mut eng, mut s1, "UPDATE uq SET k = 'race' WHERE id = 2", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s2, "INSERT INTO uq VALUES (3, 'race')", []) is .Ok { .. }
+        let ac_err = execute_sql(mut eng, mut s1, "SET autocommit = 1", [])
+        assert ac_err is .Err { code: 1062u16, .. }
+        assert execute_sql(mut eng, mut s1, "SET autocommit = 1", []) is .Ok { .. }
+
+        // 10. Autocommit INSERT cannot bypass UK: lock reserved by in-flight explicit COMMIT
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO uq VALUES (4, 'reserved')", []) is .Ok { .. }
+        let prep_res = prepare_commit_wal(mut eng, s1)
+        assert prep_res is .Ok(_)
+        // While s1 holds UK: lock across async fsync, autocommit s2 inserting 'reserved' must block (1205)
+        let s2_blocked = execute_sql(mut eng, mut s2, "INSERT INTO uq VALUES (5, 'reserved')", [])
+        assert s2_blocked is .Err { code: 1205u16, .. }
+        assert finalize_commit_apply(mut eng, mut s1, true, 0u64) is .Ok { .. }
+        // After s1 finalizes, s2 gets 1062 duplicate key (never two rows with 'reserved')
+        let s2_dup = execute_sql(mut eng, mut s2, "INSERT INTO uq VALUES (5, 'reserved')", [])
+        assert s2_dup is .Err { code: 1062u16, .. }
+
+        // 11. Numeric filter on indexed VARCHAR column still matches '001' (>256 rows)
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE codes (id INT PRIMARY KEY, code VARCHAR(16), KEY idx_code (code))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO codes VALUES (1, '001')", []) is .Ok { .. }
+        let ci: i64 = 2
+        while ci <= 270 {
+            assert execute_sql(mut eng, mut s1, "INSERT INTO codes VALUES (?, ?)", [.Int(ci), .Text("x${ci}")]) is .Ok { .. }
+            ci = ci + 1
+        }
+        let num_txt = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM codes WHERE code = 1", [])
+        assert num_txt is .Rows { rows, .. } && rows[0][0] == .Int(1)
     }
 }
