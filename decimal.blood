@@ -1,4 +1,4 @@
-// Exact fixed-point decimal arithmetic for money and POS calculations.
+// Exact fixed-point decimal arithmetic for financial and accounting calculations.
 // Stores `val * 10^(-scale)` in a 16-byte Copy struct (zero heap allocations).
 // Intermediate multiplication and division use 128-bit unsigned arithmetic with
 // HALF_UP rounding so money math never suffers floating-point drift or i64 overflow.
@@ -10,14 +10,30 @@ pub struct Decimal {
     pub scale: u8,
 }
 
+@inline
 pub fn pow10_u64(exp: u8) -> u64 {
-    let r: u64 = 1u64
-    let i: u8 = 0u8
-    while i < exp {
-        r = r * 10u64
-        i = i + 1u8
+    match exp {
+        0u8 => 1u64,
+        1u8 => 10u64,
+        2u8 => 100u64,
+        3u8 => 1_000u64,
+        4u8 => 10_000u64,
+        5u8 => 100_000u64,
+        6u8 => 1_000_000u64,
+        7u8 => 10_000_000u64,
+        8u8 => 100_000_000u64,
+        9u8 => 1_000_000_000u64,
+        10u8 => 10_000_000_000u64,
+        11u8 => 100_000_000_000u64,
+        12u8 => 1_000_000_000_000u64,
+        13u8 => 10_000_000_000_000u64,
+        14u8 => 100_000_000_000_000u64,
+        15u8 => 1_000_000_000_000_000u64,
+        16u8 => 10_000_000_000_000_000u64,
+        17u8 => 100_000_000_000_000_000u64,
+        18u8 => 1_000_000_000_000_000_000u64,
+        _ => 1_000_000_000_000_000_000u64,
     }
-    r
 }
 
 pub fn pow10_i64(exp: u8) -> i64 {

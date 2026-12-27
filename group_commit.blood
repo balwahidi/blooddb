@@ -1,0 +1,198 @@
+// Asynchronous Group-Commit WAL Flusher for BloodDB.
+// Decouples disk write + fsync from the in-memory Engine mutex while preserving
+// strict commit durability (no client receives OK until its WAL bytes are fsynced).
+namespace blooddb;
+
+pub enum WalFlusherCmd {
+    Append { bytes: Vec<u8>, done: std.sync.Sink<bool> },
+    Reopen { done: std.sync.Sink<bool> },
+}
+
+pub struct GroupCommitSink {
+    pub sink: std.sync.Sink<WalFlusherCmd>,
+}
+
+pub fn GroupCommitSink.share(s: GroupCommitSink) -> GroupCommitSink {
+    GroupCommitSink { sink: std.sync.Sink.share(s.sink) }
+}
+
+pub fn GroupCommitSink.release(move s: GroupCommitSink) {
+    std.sync.Sink.release(move s.sink)
+}
+
+priv fn consume_cmd_fail(move cmd: WalFlusherCmd) {
+    match cmd {
+        .Append { done, .. } => {
+            let _ = done.try_send(false)
+            std.sync.Sink.release(move done)
+        }
+        .Reopen { done } => {
+            let _ = done.try_send(false)
+            std.sync.Sink.release(move done)
+        }
+    }
+}
+
+// Submit pre-encoded WAL frame bytes and block until the group-commit batch
+// containing them has been written and fsynced to disk.
+pub fn GroupCommitSink.submit_and_wait(s: GroupCommitSink, move frame: Vec<u8>) -> bool {
+    let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+    let r_sink = reply.sink()
+    let send_ok = match s.sink.send(.Append { bytes: move frame, done: move r_sink }) {
+        .Ok(()) => true
+        .Err(err) => {
+            match err {
+                .Closed { item } => consume_cmd_fail(move item)
+                .Full { item } => consume_cmd_fail(move item)
+            }
+            false
+        }
+    }
+    if !send_ok {
+        std.sync.Channel.release(move reply)
+        return false
+    }
+    let ok = reply.recv() catch { _ => false }
+    std.sync.Channel.release(move reply)
+    ok
+}
+
+// Signal the flusher to close & reopen the WAL fd (e.g. after checkpoint compaction).
+pub fn GroupCommitSink.reopen_and_wait(s: GroupCommitSink) -> bool {
+    let reply: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+    let r_sink = reply.sink()
+    let send_ok = match s.sink.send(.Reopen { done: move r_sink }) {
+        .Ok(()) => true
+        .Err(err) => {
+            match err {
+                .Closed { item } => consume_cmd_fail(move item)
+                .Full { item } => consume_cmd_fail(move item)
+            }
+            false
+        }
+    }
+    if !send_ok {
+        std.sync.Channel.release(move reply)
+        return false
+    }
+    let ok = reply.recv() catch { _ => false }
+    std.sync.Channel.release(move reply)
+    ok
+}
+
+// Dedicated flusher task: keeps wal_path open, drains all queued frames into one
+// contiguous write buffer, calls write_all + fsync ONCE per batch, and wakes all
+// waiting worker tasks.
+pub fn run_group_commit_flusher(
+    wal_path: str,
+    no_fsync: bool,
+    rx: std.sync.Channel<WalFlusherCmd>,
+) needs { std.sys.Fs } {
+    let batch_buf = std.bytes.Bytes.with_capacity(65536u64)
+    let fd = std.sys.Fs.open(wal_path, std.sys.OpenHow.Append) catch { _ => return }
+
+    while true {
+        let first = rx.recv() catch { _ => break }
+        let waiters: Vec<std.sync.Sink<bool>> = []
+        let need_reopen = false
+        batch_buf.clear()
+
+        match first {
+            .Append { bytes, done } => {
+                batch_buf.push_bytes(bytes.view_of())
+                waiters.push(move done)
+            }
+            .Reopen { done } => {
+                need_reopen = true
+                waiters.push(move done)
+            }
+        }
+
+        // Non-blocking drain of up to 63 more already-queued commits into this single fsync batch
+        let drained: u64 = 0u64
+        while !need_reopen && drained < 63u64 {
+            match rx.try_recv() {
+                .Ok(cmd) => {
+                    match cmd {
+                        .Append { bytes, done } => {
+                            batch_buf.push_bytes(bytes.view_of())
+                            waiters.push(move done)
+                            drained = drained + 1u64
+                        }
+                        .Reopen { done } => {
+                            need_reopen = true
+                            waiters.push(move done)
+                        }
+                    }
+                }
+                .Err(_) => break,
+            }
+        }
+
+        let batch_ok = true
+        if batch_buf.len() > 0u64 {
+            batch_ok = try {
+                std.sys.Fs.write_all(fd, batch_buf.view_of())?
+                if !no_fsync {
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                }
+                true
+            } catch { _ => false }
+        }
+
+        if need_reopen {
+            let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+            fd = std.sys.Fs.open(wal_path, std.sys.OpenHow.Append) catch { _ => {
+                for w in move waiters {
+                    let _ = w.try_send(false)
+                    std.sync.Sink.release(move w)
+                }
+                return
+            } }
+        }
+
+        for w in move waiters {
+            let _ = w.try_send(batch_ok)
+            std.sync.Sink.release(move w)
+        }
+    }
+
+    let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+}
+
+pub fn drain_group_commit_channel(move ch: std.sync.Channel<WalFlusherCmd>) {
+    std.sync.Channel.close_drain(move ch) { move cmd => consume_cmd_fail(move cmd) }
+}
+
+test "group_commit batches concurrent appends durably" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let path = "/memgc/wal.bdb"
+        let _ = try { std.sys.Fs.make_dir_all("/memgc")? } catch { _ => () }
+        let ch: std.sync.Channel<WalFlusherCmd> = std.sync.Channel.new(64u64)
+        let sink = GroupCommitSink { sink: ch.sink() }
+        scope {
+            let flusher = fork {
+                run_group_commit_flusher(path, false, ch)
+            }
+            let t1 = fork {
+                let s1 = sink.share()
+                let ok = s1.submit_and_wait([1u8, 2u8, 3u8, 4u8])
+                GroupCommitSink.release(move s1)
+                ok
+            }
+            let t2 = fork {
+                let s2 = sink.share()
+                let ok = s2.submit_and_wait([5u8, 6u8, 7u8, 8u8])
+                GroupCommitSink.release(move s2)
+                ok
+            }
+            assert std.tasks.Task.join_ok(move t1)
+            assert std.tasks.Task.join_ok(move t2)
+            GroupCommitSink.release(move sink)
+            std.tasks.Task.join_ok(move flusher)
+        }
+        drain_group_commit_channel(move ch)
+        let data = std.sys.Fs.read(path)?
+        assert data.len() == 8u64
+    }
+}

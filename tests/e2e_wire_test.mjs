@@ -210,7 +210,33 @@ async function run() {
     assert.equal(recFt.length, 1);
     assert.equal(recFt[0].sku, 'SKU-3', 'FULLTEXT index rebuilt on WAL recovery');
     await c2.end();
-    console.log('ALL 7/7 E2E WIRE + CRASH RECOVERY CHECKS PASSED! (recovered orders=41, sum_total=' + recOrders.sum_t + ')');
+
+    // 8. mysql_native_password authentication enforcement
+    srv.proc.kill('SIGTERM');
+    await new Promise((r) => setTimeout(r, 200));
+    srv = await startServer(['--user', 'admin', '--password', 'test-secret-42']);
+    let badPwErr = null;
+    try {
+      const cBad = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'admin', password: 'wrong' });
+      await cBad.end();
+    } catch (e) {
+      badPwErr = e;
+    }
+    assert.ok(badPwErr && badPwErr.errno === 1045, 'wrong password must fail with ER_ACCESS_DENIED_ERROR (1045)');
+    let badUserErr = null;
+    try {
+      const cBadU = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'root', password: 'test-secret-42' });
+      await cBadU.end();
+    } catch (e) {
+      badUserErr = e;
+    }
+    assert.ok(badUserErr && badUserErr.errno === 1045, 'wrong username must fail with ER_ACCESS_DENIED_ERROR (1045)');
+    const cAuth = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'admin', password: 'test-secret-42' });
+    const [[authRow]] = await cAuth.query('SELECT 1 + 1 AS s');
+    assert.equal(Number(authRow.s), 2);
+    await cAuth.end();
+    console.log('[8/8] mysql_native_password authentication passed (1045 on bad creds, OK on valid creds)');
+    console.log('ALL 8/8 E2E WIRE + AUTH + CRASH RECOVERY CHECKS PASSED! (recovered orders=41, sum_total=' + recOrders.sum_t + ')');
   } finally {
     try { srv.proc.kill('SIGTERM'); } catch {}
   }
