@@ -139,6 +139,7 @@ pub struct PageStore {
     pub retained_bytes: u64,
     pub reserved_bytes: u64,
     pub queued_growth_bytes: u64,
+    pub queued_growth_by_table: Map<u64, u64>,
     pub peak_retained_bytes: u64,
     pub cow_copies: u64,
     pub cow_bytes_copied: u64,
@@ -189,6 +190,7 @@ pub fn PageStore.new(policy: RetentionPolicy) -> PageStore {
         retained_bytes: 0u64,
         reserved_bytes: 0u64,
         queued_growth_bytes: 0u64,
+        queued_growth_by_table: Map.new(),
         peak_retained_bytes: 0u64,
         cow_copies: 0u64,
         cow_bytes_copied: 0u64,
@@ -543,6 +545,32 @@ pub fn PageStore.release_reservation(mut store: PageStore, reserved: u64) {
     } else {
         store.reserved_bytes = 0u64
     }
+}
+
+pub fn PageStore.add_table_queued_growth(mut store: PageStore, table_id: u64, bytes: u64) {
+    if bytes == 0u64 { return }
+    store.queued_growth_bytes = store.queued_growth_bytes + bytes
+    let cur = store.queued_growth_by_table.lookup(table_id) ?? 0u64
+    store.queued_growth_by_table.insert(table_id, cur + bytes)
+}
+
+pub fn PageStore.release_table_queued_growth(mut store: PageStore, table_id: u64, bytes: u64) {
+    if bytes == 0u64 { return }
+    if store.queued_growth_bytes >= bytes {
+        store.queued_growth_bytes = store.queued_growth_bytes - bytes
+    } else {
+        store.queued_growth_bytes = 0u64
+    }
+    let cur = store.queued_growth_by_table.lookup(table_id) ?? 0u64
+    if cur > bytes {
+        store.queued_growth_by_table.insert(table_id, cur - bytes)
+    } else {
+        let _ = store.queued_growth_by_table.remove(table_id)
+    }
+}
+
+pub fn PageStore.table_queued_growth(store: PageStore, table_id: u64) -> u64 {
+    store.queued_growth_by_table.lookup(table_id) ?? 0u64
 }
 
 pub fn PageStore.add_queued_growth(mut store: PageStore, bytes: u64) {

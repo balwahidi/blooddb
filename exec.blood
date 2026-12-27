@@ -1787,8 +1787,12 @@ pub fn prepare_ddl_wal(
 // inserts, accounting for earlier queued WAL commits that may shift freelist
 // targets or grow page sizes before this commit applies, and deduplicating
 // touched (page_table_id, page_idx) pairs.
-pub fn estimate_tx_retention_bytes(eng: Engine, canon: [TxOp]) -> u64 {
+priv fn estimate_tx_retention_bytes_mode(eng: Engine, canon: [TxOp], shared_only: bool) -> u64 {
     let seen_pages: Set<str> = Set.new()
+    let scanned_free_tables: Set<u64> = Set.new()
+    let touched_tables: Vec<u64> = []
+    let touched_set: Set<u64> = Set.new()
+    let tx_freed: Map<str, Vec<u64>> = Map.new()
     let popped_free: Map<str, u64> = Map.new()
     let appended_rows: Map<str, u64> = Map.new()
     let total: u64 = 0u64
@@ -1800,126 +1804,92 @@ pub fn estimate_tx_retention_bytes(eng: Engine, canon: [TxOp]) -> u64 {
                 if d.tables.get_view(op.table) is .Some(t) {
                     let ptid = t.page_table_id
                     let tkey = "${ptid}"
-                    match op.kind {
-                        .Update | .Delete => {
-                            let (p_idx, p_bytes) = eng.page_store.estimate_row_page_bytes(ptid, op.row_id)
-                            if p_bytes > 0u64 {
-                                let pkey = "${ptid}:${p_idx}"
-                                if seen_pages.insert(move pkey) {
-                                    total = total + p_bytes
-                                }
-                            }
-                        }
-                        .Insert => {
-                            let used_free = popped_free.lookup(tkey) ?? 0u64
-                            let target_rid: u64 = if used_free < t.free_slots.len() {
-                                let idx = t.free_slots.len() - 1u64 - used_free
-                                popped_free.insert(tkey.clone(), used_free + 1u64)
-                                t.free_slots[idx]
-                            } else {
-                                let app = appended_rows.lookup(tkey) ?? 0u64
-                                appended_rows.insert(tkey.clone(), app + 1u64)
-                                eng.page_store.row_count(ptid) + app
-                            }
-                            let (p_idx, p_bytes) = eng.page_store.estimate_row_page_bytes(ptid, target_rid)
-                            if p_bytes > 0u64 {
-                                let pkey = "${ptid}:${p_idx}"
-                                if seen_pages.insert(move pkey) {
-                                    total = total + p_bytes
-                                }
-                            }
-                            // If earlier WAL commits are already queued for this engine, they may
-                            // consume earlier free_slots before we apply; conservatively include
-                            // all pages holding free slots in this table.
-                            if eng.in_flight_wal_commits > 0u64 {
-                                let fi: u64 = 0u64
-                                while fi < t.free_slots.len() {
-                                    let (fp_idx, fp_bytes) = eng.page_store.estimate_row_page_bytes(ptid, t.free_slots[fi])
-                                    if fp_bytes > 0u64 {
-                                        let fpkey = "${ptid}:${fp_idx}"
-                                        if seen_pages.insert(move fpkey) {
-                                            total = total + fp_bytes
-                                        }
-                                    }
-                                    fi = fi + 1u64
-                                }
-                            }
-                        }
-                        .AutoInc => {}
+                    if touched_set.insert(ptid) {
+                        touched_tables.push(ptid)
                     }
-                }
-            }
-        }
-        i = i + 1u64
-    }
-    // Include any page byte growth from earlier queued WAL commits that could
-    // enlarge pages we COW-copy when we apply after them.
-    if total > 0u64 {
-        total = total + eng.page_store.queued_growth_bytes
-    }
-    total
-}
-
-priv fn estimate_tx_growth_bytes(canon: [TxOp]) -> u64 {
-    let g: u64 = 0u64
-    let i: u64 = 0u64
-    while i < canon.len {
-        let op = canon[i]
-        if op.kind == .Insert || op.kind == .Update {
-            g = g + row_slot_approx_bytes(RowSlot { alive: true, vals: op.vals.clone() })
-        }
-        i = i + 1u64
-    }
-    g
-}
-
-priv fn estimate_tx_shared_retention_bytes(eng: Engine, canon: [TxOp]) -> u64 {
-    let seen_pages: Set<str> = Set.new()
-    let popped_free: Map<str, u64> = Map.new()
-    let appended_rows: Map<str, u64> = Map.new()
-    let total: u64 = 0u64
-    let i: u64 = 0u64
-    while i < canon.len {
-        let op = canon[i]
-        if op.kind != .AutoInc {
-            if eng.dbs.get_view(op.db) is .Some(d) {
-                if d.tables.get_view(op.table) is .Some(t) {
-                    let ptid = t.page_table_id
-                    let tkey = "${ptid}"
                     match op.kind {
-                        .Update | .Delete => {
-                            let (p_idx, p_bytes) = eng.page_store.estimate_row_page_shared_bytes(ptid, op.row_id)
+                        .Update => {
+                            let (p_idx, p_bytes) = if shared_only {
+                                eng.page_store.estimate_row_page_shared_bytes(ptid, op.row_id)
+                            } else {
+                                eng.page_store.estimate_row_page_bytes(ptid, op.row_id)
+                            }
                             if p_bytes > 0u64 {
                                 let pkey = "${ptid}:${p_idx}"
                                 if seen_pages.insert(move pkey) { total = total + p_bytes }
                             }
                         }
-                        .Insert => {
-                            let used_free = popped_free.lookup(tkey) ?? 0u64
-                            let target_rid: u64 = if used_free < t.free_slots.len() {
-                                let idx = t.free_slots.len() - 1u64 - used_free
-                                popped_free.insert(tkey.clone(), used_free + 1u64)
-                                t.free_slots[idx]
+                        .Delete => {
+                            let (p_idx, p_bytes) = if shared_only {
+                                eng.page_store.estimate_row_page_shared_bytes(ptid, op.row_id)
                             } else {
-                                let app = appended_rows.lookup(tkey) ?? 0u64
-                                appended_rows.insert(tkey.clone(), app + 1u64)
-                                eng.page_store.row_count(ptid) + app
+                                eng.page_store.estimate_row_page_bytes(ptid, op.row_id)
                             }
-                            let (p_idx, p_bytes) = eng.page_store.estimate_row_page_shared_bytes(ptid, target_rid)
                             if p_bytes > 0u64 {
                                 let pkey = "${ptid}:${p_idx}"
                                 if seen_pages.insert(move pkey) { total = total + p_bytes }
                             }
-                            if eng.in_flight_wal_commits > 0u64 {
+                            let fvec: Vec<u64> = tx_freed.remove(tkey) ?? []
+                            fvec.push(op.row_id)
+                            tx_freed.insert(tkey.clone(), move fvec)
+                        }
+                        .Insert => {
+                            let target_rid: u64 = 0u64
+                            let reused_tx_free = false
+                            if tx_freed.remove(tkey) is .Some(fvec) {
+                                if fvec.len() > 0u64 {
+                                    target_rid = fvec.pop() ?? 0u64
+                                    reused_tx_free = true
+                                }
+                                if fvec.len() > 0u64 {
+                                    tx_freed.insert(tkey.clone(), move fvec)
+                                }
+                            }
+                            if !reused_tx_free {
+                                let used_free = popped_free.lookup(tkey) ?? 0u64
+                                if used_free < t.free_slots.len() {
+                                    let idx = t.free_slots.len() - 1u64 - used_free
+                                    popped_free.insert(tkey.clone(), used_free + 1u64)
+                                    target_rid = t.free_slots[idx]
+                                } else {
+                                    let app = appended_rows.lookup(tkey) ?? 0u64
+                                    appended_rows.insert(tkey.clone(), app + 1u64)
+                                    target_rid = eng.page_store.row_count(ptid) + app
+                                }
+                            }
+                            let (p_idx, p_bytes) = if shared_only {
+                                eng.page_store.estimate_row_page_shared_bytes(ptid, target_rid)
+                            } else {
+                                eng.page_store.estimate_row_page_bytes(ptid, target_rid)
+                            }
+                            if p_bytes > 0u64 {
+                                let pkey = "${ptid}:${p_idx}"
+                                if seen_pages.insert(move pkey) { total = total + p_bytes }
+                            }
+                            if eng.in_flight_wal_commits > 0u64 && scanned_free_tables.insert(ptid) {
                                 let fi: u64 = 0u64
                                 while fi < t.free_slots.len() {
-                                    let (fp_idx, fp_bytes) = eng.page_store.estimate_row_page_shared_bytes(ptid, t.free_slots[fi])
+                                    let (fp_idx, fp_bytes) = if shared_only {
+                                        eng.page_store.estimate_row_page_shared_bytes(ptid, t.free_slots[fi])
+                                    } else {
+                                        eng.page_store.estimate_row_page_bytes(ptid, t.free_slots[fi])
+                                    }
                                     if fp_bytes > 0u64 {
                                         let fpkey = "${ptid}:${fp_idx}"
                                         if seen_pages.insert(move fpkey) { total = total + fp_bytes }
                                     }
                                     fi = fi + 1u64
                                 }
+                                let rc = eng.page_store.row_count(ptid)
+                                let (tp_idx, tp_bytes) = if shared_only {
+                                    eng.page_store.estimate_row_page_shared_bytes(ptid, rc)
+                                } else {
+                                    eng.page_store.estimate_row_page_bytes(ptid, rc)
+                                }
+                                if tp_bytes > 0u64 {
+                                    let tpkey = "${ptid}:${tp_idx}"
+                                    if seen_pages.insert(move tpkey) { total = total + tp_bytes }
+                                }
                             }
                         }
                         .AutoInc => {}
@@ -1929,8 +1899,54 @@ priv fn estimate_tx_shared_retention_bytes(eng: Engine, canon: [TxOp]) -> u64 {
         }
         i = i + 1u64
     }
-    if total > 0u64 { total = total + eng.page_store.queued_growth_bytes }
+    if total > 0u64 {
+        let ti: u64 = 0u64
+        while ti < touched_tables.len() {
+            total = total + eng.page_store.table_queued_growth(touched_tables[ti])
+            ti = ti + 1u64
+        }
+    }
     total
+}
+
+pub fn estimate_tx_retention_bytes(eng: Engine, canon: [TxOp]) -> u64 {
+    estimate_tx_retention_bytes_mode(eng, canon, false)
+}
+
+priv fn estimate_tx_table_growth(eng: Engine, canon: [TxOp]) -> Vec<(u64, u64)> {
+    let by_tbl: Map<u64, u64> = Map.new()
+    let order: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < canon.len {
+        let op = canon[i]
+        if op.kind == .Insert || op.kind == .Update {
+            if eng.dbs.get_view(op.db) is .Some(d) {
+                if d.tables.get_view(op.table) is .Some(t) {
+                    let ptid = t.page_table_id
+                    let row_b = row_slot_approx_bytes(RowSlot { alive: true, vals: op.vals.clone() })
+                    if by_tbl.lookup(ptid) is .Some(prev) {
+                        by_tbl.insert(ptid, prev + row_b)
+                    } else {
+                        by_tbl.insert(ptid, row_b)
+                        order.push(ptid)
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let out: Vec<(u64, u64)> = []
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let ptid = order[oi]
+        out.push((ptid, by_tbl.lookup(ptid) ?? 0u64))
+        oi = oi + 1u64
+    }
+    out
+}
+
+priv fn estimate_tx_shared_retention_bytes(eng: Engine, canon: [TxOp]) -> u64 {
+    estimate_tx_retention_bytes_mode(eng, canon, true)
 }
 
 pub fn prepare_commit_wal(mut eng: Engine, mut sess: Session) -> Result<Vec<u8>, ExecResult> needs { std.sys.Clock } {
@@ -1943,13 +1959,17 @@ pub fn prepare_commit_wal(mut eng: Engine, mut sess: Session) -> Result<Vec<u8>,
     let now_ns = std.sys.Clock.now()
     let canon = canonicalize_tx_ops_with_autoinc(eng, sess.tx.ops.view_of())
     let est_ret = estimate_tx_retention_bytes(eng, canon.view_of())
-    let est_growth = estimate_tx_growth_bytes(canon.view_of())
+    let tbl_growth = estimate_tx_table_growth(eng, canon.view_of())
     match eng.page_store.reserve_retention(est_ret, now_ns) {
         .Ok(reserved) => {
             sess.pending_retention_bytes = reserved
-            sess.pending_growth_bytes = est_growth
             sess.pending_pin_gate = false
-            eng.page_store.add_queued_growth(est_growth)
+            let gi: u64 = 0u64
+            while gi < tbl_growth.len() {
+                eng.page_store.add_table_queued_growth(tbl_growth[gi].0, tbl_growth[gi].1)
+                gi = gi + 1u64
+            }
+            sess.pending_table_growth = move tbl_growth
         }
         .Err(_) => {
             // High-budget write exceeding max_retained_bytes (e.g. idle >64 MiB bulk update):
@@ -1960,10 +1980,14 @@ pub fn prepare_commit_wal(mut eng: Engine, mut sess: Session) -> Result<Vec<u8>,
                 let shared_ret = estimate_tx_shared_retention_bytes(eng, canon.view_of())
                 if eng.page_store.reserve_retention(shared_ret, now_ns) is .Ok(reserved) {
                     sess.pending_retention_bytes = reserved
-                    sess.pending_growth_bytes = est_growth
                     sess.pending_pin_gate = true
                     eng.page_store.pin_gate_count = eng.page_store.pin_gate_count + 1u64
-                    eng.page_store.add_queued_growth(est_growth)
+                    let gi: u64 = 0u64
+                    while gi < tbl_growth.len() {
+                        eng.page_store.add_table_queued_growth(tbl_growth[gi].0, tbl_growth[gi].1)
+                        gi = gi + 1u64
+                    }
+                    sess.pending_table_growth = move tbl_growth
                     gated_ok = true
                 }
             }
@@ -1991,9 +2015,13 @@ pub fn finalize_commit_apply(mut eng: Engine, mut sess: Session, flush_ok: bool,
         eng.page_store.release_reservation(sess.pending_retention_bytes)
         sess.pending_retention_bytes = 0u64
     }
-    if sess.pending_growth_bytes > 0u64 {
-        eng.page_store.release_queued_growth(sess.pending_growth_bytes)
-        sess.pending_growth_bytes = 0u64
+    if sess.pending_table_growth.len() > 0u64 {
+        let gi: u64 = 0u64
+        while gi < sess.pending_table_growth.len() {
+            eng.page_store.release_table_queued_growth(sess.pending_table_growth[gi].0, sess.pending_table_growth[gi].1)
+            gi = gi + 1u64
+        }
+        sess.pending_table_growth = []
     }
     if sess.pending_pin_gate {
         if eng.page_store.pin_gate_count > 0u64 {

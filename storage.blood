@@ -849,6 +849,7 @@ pub struct Session {
     pub next_stmt_id: u32,
     pub pending_retention_bytes: u64,
     pub pending_growth_bytes: u64,
+    pub pending_table_growth: Vec<(u64, u64)>,
     pub pending_pin_gate: bool,
 }
 
@@ -869,6 +870,7 @@ pub fn Session.new(conn_id: u64, default_db: str) -> Session {
         next_stmt_id: 1u32,
         pending_retention_bytes: 0u64,
         pending_growth_bytes: 0u64,
+        pending_table_growth: [],
         pending_pin_gate: false,
     }
 }
