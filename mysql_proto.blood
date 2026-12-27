@@ -1470,7 +1470,7 @@ priv fn exec_stmt_with_lock_retry(
 
     // 4a-2. Explicit SQL CHECKPOINT: runs the same 3-phase pinned outside-mutex
     // durable checkpoint with contiguous WAL-prefix guard (in_flight_wal_commits == 0).
-    if stmt is .Checkpoint {
+    if eff_stmt is .Checkpoint {
         if sess.tx.active {
             return .Err { code: 1399u16, sqlstate: "XAE07", msg: "CHECKPOINT is not allowed inside an active transaction" }
         }

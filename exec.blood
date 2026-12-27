@@ -880,6 +880,9 @@ pub fn execute_stmt(
         }
 
         .Checkpoint => {
+            if sess.tx.active {
+                return .Err { code: 1399u16, sqlstate: "XAE07", msg: "CHECKPOINT is not allowed inside an active transaction" }
+            }
             if eng.in_flight_wal_commits > 0u64 {
                 return .Err { code: 1205u16, sqlstate: "HY000", msg: "Cannot checkpoint while WAL commits are in flight; retry" }
             }
