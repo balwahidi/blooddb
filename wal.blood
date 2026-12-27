@@ -1216,7 +1216,7 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
                         }
                         t.live_count = t.live_count + 1u64
                     }
-                    let _ = eng.page_store.write_slot(t.page_table_id, ai, new_rows[ai], 0u64)
+                    eng.page_store.write_slot_committed(t.page_table_id, ai, new_rows[ai], 0u64)
                     ai = ai + 1u64
                 }
                 d.tables.insert(tbl_k, move t)

@@ -596,18 +596,24 @@ pub fn execute_stmt(
         }
         .DropTable { db, names, if_exists } => {
             let target_db = resolve_db(db, sess)
+            let now_ns = std.sys.Clock.now()
             let ni: u64 = 0u64
             while ni < names.len() {
                 let tbl_k = ascii_to_lower(names[ni])
                 let removed = false
                 if eng.dbs.remove(target_db) is .Some(d) {
                     if d.tables.remove(tbl_k) is .Some(t) {
-                        match eng.page_store.drop_table(t.page_table_id, 0u64) {
-                            .Ok(_) => { removed = true }
-                            .Err(_) => {
-                                d.tables.insert(tbl_k, move t)
-                                eng.dbs.insert(target_db.clone(), move d)
-                                return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded during DROP TABLE" }
+                        if !log_wal {
+                            eng.page_store.drop_table_committed(t.page_table_id, now_ns)
+                            removed = true
+                        } else {
+                            match eng.page_store.drop_table(t.page_table_id, now_ns) {
+                                .Ok(_) => { removed = true }
+                                .Err(_) => {
+                                    d.tables.insert(tbl_k, move t)
+                                    eng.dbs.insert(target_db.clone(), move d)
+                                    return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded during DROP TABLE" }
+                                }
                             }
                         }
                     }
@@ -665,13 +671,16 @@ pub fn execute_stmt(
                 sess.tx.ops = move kept
             }
             let found = false
+            let now_ns = std.sys.Clock.now()
             if eng.dbs.remove(target_db) is .Some(d) {
                 if d.tables.remove(tbl_k) is .Some(t) {
-                    let extra = eng.page_store.estimate_truncate_retained_bytes(t.page_table_id)
-                    if eng.page_store.preflight_retention(extra, 0u64) is .Err(_) {
-                        d.tables.insert(tbl_k, move t)
-                        eng.dbs.insert(target_db.clone(), move d)
-                        return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded during TRUNCATE TABLE" }
+                    if log_wal {
+                        let extra = eng.page_store.estimate_truncate_retained_bytes(t.page_table_id)
+                        if eng.page_store.preflight_retention(extra, now_ns) is .Err(_) {
+                            d.tables.insert(tbl_k, move t)
+                            eng.dbs.insert(target_db.clone(), move d)
+                            return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded during TRUNCATE TABLE" }
+                        }
                     }
                     t.truncate(mut eng.page_store)
                     d.tables.insert(tbl_k, move t)
@@ -713,8 +722,29 @@ pub fn execute_stmt(
             let target_db = resolve_db(db, sess)
             let tbl_k = ascii_to_lower(name)
             let found = false
+            let now_ns = std.sys.Clock.now()
             if eng.dbs.remove(target_db) is .Some(d) {
                 if d.tables.remove(tbl_k) is .Some(t) {
+                    if log_wal {
+                        let has_add_col = false
+                        let ci_chk: u64 = 0u64
+                        while ci_chk < ops.len() {
+                            if ops[ci_chk] is .AddColumn(cdef) {
+                                if !t.col_map.contains(ascii_to_lower(cdef.name)) {
+                                    has_add_col = true
+                                }
+                            }
+                            ci_chk = ci_chk + 1u64
+                        }
+                        if has_add_col {
+                            let extra = eng.page_store.estimate_truncate_retained_bytes(t.page_table_id)
+                            if eng.page_store.preflight_retention(extra, now_ns) is .Err(_) {
+                                d.tables.insert(tbl_k, move t)
+                                eng.dbs.insert(target_db.clone(), move d)
+                                return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded during ALTER TABLE" }
+                            }
+                        }
+                    }
                     let oi: u64 = 0u64
                     while oi < ops.len() {
                         match ops[oi] {
@@ -731,7 +761,7 @@ pub fn execute_stmt(
                                             if rs.alive {
                                                 let nv = rs.vals.clone()
                                                 nv.push(.Null)
-                                                let _ = eng.page_store.write_slot(t.page_table_id, ri, RowSlot { alive: true, vals: move nv }, 0u64)
+                                                eng.page_store.write_slot_committed(t.page_table_id, ri, RowSlot { alive: true, vals: move nv }, now_ns)
                                             }
                                         }
                                         ri = ri + 1u64
@@ -1446,8 +1476,9 @@ pub fn prepare_ddl_wal(
     sess: Session,
     stmt: Stmt,
     raw_sql: str,
-) -> Result<Option<PreparedDdl>, ExecResult> {
+) -> Result<Option<PreparedDdl>, ExecResult> needs { std.sys.Clock } {
     if eng.wal_path.is_empty() { return .Ok(.None) }
+    let now_ns = std.sys.Clock.now()
     match stmt {
         .CreateDb { name, if_not_exists } => {
             let k = ascii_to_lower(name)
@@ -1517,7 +1548,7 @@ pub fn prepare_ddl_wal(
                 if eng.dbs.get_view(target_db) is .Some(d) {
                     if d.tables.get_view(tbl_k) is .Some(t) {
                         exists = true
-                        total_extra = total_extra + eng.page_store.estimate_truncate_retained_bytes(t.page_table_id)
+                        total_extra = total_extra + eng.page_store.estimate_table_all_pages_bytes(t.page_table_id)
                     } else if d.views.contains(tbl_k) {
                         exists = true
                     }
@@ -1527,7 +1558,7 @@ pub fn prepare_ddl_wal(
                 }
                 ni = ni + 1u64
             }
-            if eng.page_store.preflight_retention(total_extra, 0u64) is .Err(_) {
+            if eng.page_store.preflight_retention(total_extra, now_ns) is .Err(_) {
                 return .Err(.Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded during DROP TABLE" })
             }
             let frame = wal_encode_ddl_frame(target_db, raw_sql)
@@ -1545,13 +1576,13 @@ pub fn prepare_ddl_wal(
             if eng.dbs.get_view(target_db) is .Some(d) {
                 if d.tables.get_view(tbl_k) is .Some(t) {
                     found = true
-                    extra = eng.page_store.estimate_truncate_retained_bytes(t.page_table_id)
+                    extra = eng.page_store.estimate_table_all_pages_bytes(t.page_table_id)
                 }
             }
             if !found {
                 return .Err(.Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$name' doesn't exist" })
             }
-            if eng.page_store.preflight_retention(extra, 0u64) is .Err(_) {
+            if eng.page_store.preflight_retention(extra, now_ns) is .Err(_) {
                 return .Err(.Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded during TRUNCATE TABLE" })
             }
             let frame = wal_encode_ddl_frame(target_db, raw_sql)
@@ -1570,15 +1601,32 @@ pub fn prepare_ddl_wal(
             let frame = wal_encode_ddl_frame(target_db, raw_sql)
             .Ok(.Some(PreparedDdl { db: target_db, sql: raw_sql.clone(), frame: move frame }))
         }
-        .AlterTable { db, name, .. } => {
+        .AlterTable { db, name, ops } => {
             let target_db = resolve_db(db, sess)
             let tbl_k = ascii_to_lower(name)
             let found = false
+            let extra: u64 = 0u64
             if eng.dbs.get_view(target_db) is .Some(d) {
-                if d.tables.contains(tbl_k) { found = true }
+                if d.tables.get_view(tbl_k) is .Some(t) {
+                    found = true
+                    let oi: u64 = 0u64
+                    while oi < ops.len() {
+                        if ops[oi] is .AddColumn(cdef) {
+                            if !t.col_map.contains(ascii_to_lower(cdef.name)) {
+                                extra = eng.page_store.estimate_table_all_pages_bytes(t.page_table_id)
+                            }
+                        }
+                        oi = oi + 1u64
+                    }
+                }
             }
             if !found {
                 return .Err(.Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$name' doesn't exist" })
+            }
+            if extra > 0u64 {
+                if eng.page_store.preflight_retention(extra, now_ns) is .Err(_) {
+                    return .Err(.Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded during ALTER TABLE" })
+                }
             }
             let frame = wal_encode_ddl_frame(target_db, raw_sql)
             .Ok(.Some(PreparedDdl { db: target_db, sql: raw_sql.clone(), frame: move frame }))
@@ -1657,9 +1705,15 @@ pub fn prepare_ddl_wal(
 
 // Estimate worst-case COW retained bytes for a transaction's canonical ops,
 // assuming a new reader pin may arrive during the unlocked WAL sync window.
-// Deduplicates touched (page_table_id, page_idx) pairs.
+// Estimate worst-case COW retained bytes for a transaction's canonical ops,
+// simulating per-table freelist pops and row_count appends across multiple
+// inserts, accounting for earlier queued WAL commits that may shift freelist
+// targets or grow page sizes before this commit applies, and deduplicating
+// touched (page_table_id, page_idx) pairs.
 pub fn estimate_tx_retention_bytes(eng: Engine, canon: [TxOp]) -> u64 {
     let seen_pages: Set<str> = Set.new()
+    let popped_free: Map<str, u64> = Map.new()
+    let appended_rows: Map<str, u64> = Map.new()
     let total: u64 = 0u64
     let i: u64 = 0u64
     while i < canon.len {
@@ -1668,44 +1722,96 @@ pub fn estimate_tx_retention_bytes(eng: Engine, canon: [TxOp]) -> u64 {
             if eng.dbs.get_view(op.db) is .Some(d) {
                 if d.tables.get_view(op.table) is .Some(t) {
                     let ptid = t.page_table_id
-                    let target_rid: u64 = match op.kind {
-                        .Update | .Delete => op.row_id,
-                        .Insert => {
-                            if t.free_slots.len() > 0u64 {
-                                t.free_slots[t.free_slots.len() - 1u64]
-                            } else {
-                                eng.page_store.row_count(ptid)
+                    let tkey = "${ptid}"
+                    match op.kind {
+                        .Update | .Delete => {
+                            let (p_idx, p_bytes) = eng.page_store.estimate_row_page_bytes(ptid, op.row_id)
+                            if p_bytes > 0u64 {
+                                let pkey = "${ptid}:${p_idx}"
+                                if seen_pages.insert(move pkey) {
+                                    total = total + p_bytes
+                                }
                             }
                         }
-                        .AutoInc => 0u64,
-                    }
-                    let (p_idx, p_bytes) = eng.page_store.estimate_row_page_bytes(ptid, target_rid)
-                    if p_bytes > 0u64 {
-                        let pkey = "${ptid}:${p_idx}"
-                        if seen_pages.insert(move pkey) {
-                            total = total + p_bytes
+                        .Insert => {
+                            let used_free = popped_free.lookup(tkey) ?? 0u64
+                            let target_rid: u64 = if used_free < t.free_slots.len() {
+                                let idx = t.free_slots.len() - 1u64 - used_free
+                                popped_free.insert(tkey.clone(), used_free + 1u64)
+                                t.free_slots[idx]
+                            } else {
+                                let app = appended_rows.lookup(tkey) ?? 0u64
+                                appended_rows.insert(tkey.clone(), app + 1u64)
+                                eng.page_store.row_count(ptid) + app
+                            }
+                            let (p_idx, p_bytes) = eng.page_store.estimate_row_page_bytes(ptid, target_rid)
+                            if p_bytes > 0u64 {
+                                let pkey = "${ptid}:${p_idx}"
+                                if seen_pages.insert(move pkey) {
+                                    total = total + p_bytes
+                                }
+                            }
+                            // If earlier WAL commits are already queued for this engine, they may
+                            // consume earlier free_slots before we apply; conservatively include
+                            // all pages holding free slots in this table.
+                            if eng.in_flight_wal_commits > 0u64 {
+                                let fi: u64 = 0u64
+                                while fi < t.free_slots.len() {
+                                    let (fp_idx, fp_bytes) = eng.page_store.estimate_row_page_bytes(ptid, t.free_slots[fi])
+                                    if fp_bytes > 0u64 {
+                                        let fpkey = "${ptid}:${fp_idx}"
+                                        if seen_pages.insert(move fpkey) {
+                                            total = total + fp_bytes
+                                        }
+                                    }
+                                    fi = fi + 1u64
+                                }
+                            }
                         }
+                        .AutoInc => {}
                     }
                 }
             }
         }
         i = i + 1u64
     }
+    // Include any page byte growth from earlier queued WAL commits that could
+    // enlarge pages we COW-copy when we apply after them.
+    if total > 0u64 {
+        total = total + eng.page_store.queued_growth_bytes
+    }
     total
 }
 
-pub fn prepare_commit_wal(mut eng: Engine, mut sess: Session) -> Result<Vec<u8>, ExecResult> {
+priv fn estimate_tx_growth_bytes(canon: [TxOp]) -> u64 {
+    let g: u64 = 0u64
+    let i: u64 = 0u64
+    while i < canon.len {
+        let op = canon[i]
+        if op.kind == .Insert || op.kind == .Update {
+            g = g + row_slot_approx_bytes(RowSlot { alive: true, vals: op.vals.clone() })
+        }
+        i = i + 1u64
+    }
+    g
+}
+
+pub fn prepare_commit_wal(mut eng: Engine, mut sess: Session) -> Result<Vec<u8>, ExecResult> needs { std.sys.Clock } {
     if !sess.tx.active || sess.tx.ops.len() == 0u64 {
         return .Ok([])
     }
     if preflight_validate_and_lock(mut eng, sess) is .Some(err) {
         return .Err(err)
     }
+    let now_ns = std.sys.Clock.now()
     let canon = canonicalize_tx_ops_with_autoinc(eng, sess.tx.ops.view_of())
     let est_ret = estimate_tx_retention_bytes(eng, canon.view_of())
-    match eng.page_store.reserve_retention(est_ret, 0u64) {
+    let est_growth = estimate_tx_growth_bytes(canon.view_of())
+    match eng.page_store.reserve_retention(est_ret, now_ns) {
         .Ok(reserved) => {
             sess.pending_retention_bytes = reserved
+            sess.pending_growth_bytes = est_growth
+            eng.page_store.add_queued_growth(est_growth)
         }
         .Err(_) => {
             eng.locks.release_all(sess.tx.tx_id)
@@ -1729,6 +1835,10 @@ pub fn finalize_commit_apply(mut eng: Engine, mut sess: Session, flush_ok: bool,
     if sess.pending_retention_bytes > 0u64 {
         eng.page_store.release_reservation(sess.pending_retention_bytes)
         sess.pending_retention_bytes = 0u64
+    }
+    if sess.pending_growth_bytes > 0u64 {
+        eng.page_store.release_queued_growth(sess.pending_growth_bytes)
+        sess.pending_growth_bytes = 0u64
     }
     if flushed_bytes > 0u64 && eng.in_flight_wal_commits > 0u64 {
         eng.in_flight_wal_commits = eng.in_flight_wal_commits - 1u64
@@ -5285,6 +5395,10 @@ pub fn try_pin_select_snapshot(
         }
         match eng.page_store.pin_table(ptid, now_ns, "select_ro") {
             .Ok(pinned) => {
+                let dl = eng.page_store.pin_deadline_ns(pinned.pin_id)
+                if dl > 0u64 && (snap_eng.snap_deadline_ns == 0u64 || dl < snap_eng.snap_deadline_ns) {
+                    snap_eng.snap_deadline_ns = dl
+                }
                 let snap_ptid = snap_eng.page_store.attach_pinned_pages(pinned)
                 snap_eng.ensure_db(db_k)
                 if snap_eng.dbs.remove(db_k) is .Some(sd) {
@@ -5324,6 +5438,9 @@ pub fn exec_select_on_snapshot(
     sel: SelectStmt,
     params: [Value],
 ) -> ExecResult needs { std.sys.Clock } {
+    if snap.snap_eng.snap_deadline_ns > 0u64 && std.sys.Clock.now() > snap.snap_eng.snap_deadline_ns {
+        return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot expired under max_snapshot_age_ms" }
+    }
     exec_select(mut snap.snap_eng, mut sess, sel, params)
 }
 
@@ -5333,6 +5450,32 @@ pub fn release_select_snapshot(mut eng: Engine, move snap: PinnedSelectSnapshot)
     let PinnedSelectSnapshot { snap_eng, pins } = snap
     snap_eng.release()
     for p in move pins { eng.page_store.unpin_table(move p) }
+}
+
+// Validate every pin via check_pin_valid(now_ns) BEFORE unpinning & reaping,
+// so cancelled or age-expired outside-mutex reports fail explicitly (1021)
+// while still guaranteeing full retired-page cleanup.
+pub fn release_select_snapshot_checked(
+    mut eng: Engine,
+    move snap: PinnedSelectSnapshot,
+    now_ns: u64,
+) -> Result<(), ExecResult> {
+    let PinnedSelectSnapshot { snap_eng, pins } = snap
+    let invalid = false
+    let pv = pins.view_linear()
+    let i: u64 = 0u64
+    while i < pv.len {
+        if eng.page_store.check_pin_valid(pv[i].pin_id, now_ns) is .Err(_) {
+            invalid = true
+        }
+        i = i + 1u64
+    }
+    snap_eng.release()
+    for p in move pins { eng.page_store.unpin_table(move p) }
+    if invalid {
+        return .Err(.Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" })
+    }
+    .Ok(())
 }
 
 // ─── End-to-end Engine Test (OLTP order, rollback, FULLTEXT, WAL recovery) ──
@@ -6015,7 +6158,7 @@ test "retention reservation blocks competing preflight and survives new pin duri
             .Select(s) => s,
             _ => { assert false; return }
         }
-        let pin_res = try_pin_select_snapshot(mut eng, sr, sel, [], 100u64)
+        let pin_res = try_pin_select_snapshot(mut eng, sr, sel, [], std.sys.Clock.now())
         let snap_opt = match move pin_res {
             .Ok(o) => o,
             .Err(_) => { assert false; return }
@@ -6082,7 +6225,7 @@ test "outside-mutex pinned select snapshot stays consistent across concurrent UP
             .Select(s) => s,
             _ => { assert false; return }
         }
-        let pin_res = try_pin_select_snapshot(mut eng, sr, sel, [], 200u64)
+        let pin_res = try_pin_select_snapshot(mut eng, sr, sel, [], std.sys.Clock.now())
         let snap_opt = match move pin_res {
             .Ok(o) => o,
             .Err(_) => { assert false; return }
@@ -6107,6 +6250,172 @@ test "outside-mutex pinned select snapshot stays consistent across concurrent UP
         }
 
         release_select_snapshot(mut eng, move snap)
+        assert eng.page_store.active_pins.len() == 0u64
+        assert eng.page_store.retained_bytes == 0u64
+    }
+}
+
+test "multi-page freelist holes, queued growing updates, ALTER ADD COLUMN preflight, and live/index vs WAL restart parity" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_ret_parity", true)
+        defer eng.release()
+        let s1 = Session.new(1u64, "default")
+        let s2 = Session.new(2u64, "default")
+        let sr = Session.new(3u64, "default")
+
+        // Wide TEXT -> 16 rows/page; 40 rows span 3 distinct pages (0, 1, 2).
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE t (id INT PRIMARY KEY, body TEXT)", []) is .Ok { .. }
+        let i: i64 = 1
+        while i <= 40 {
+            assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (?, ?)", [.Int(i), .Text("seed")]) is .Ok { .. }
+            i = i + 1
+        }
+        // Create 3 freelist holes across all 3 pages (page 0: id=2, page 1: id=20, page 2: id=35).
+        assert execute_sql(mut eng, mut s1, "DELETE FROM t WHERE id = 2", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "DELETE FROM t WHERE id = 20", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "DELETE FROM t WHERE id = 35", []) is .Ok { .. }
+
+        let ptid: u64 = 0u64
+        if eng.dbs.get_view("default") is .Some(d) {
+            if d.tables.get_view("t") is .Some(t) { ptid = t.page_table_id }
+        }
+        let (p0_idx, p0_b) = eng.page_store.estimate_row_page_bytes(ptid, 1u64)
+        let (p1_idx, p1_b) = eng.page_store.estimate_row_page_bytes(ptid, 19u64)
+        let (p2_idx, p2_b) = eng.page_store.estimate_row_page_bytes(ptid, 34u64)
+        assert p0_idx == 0u64 && p1_idx == 1u64 && p2_idx == 2u64
+        assert p0_b > 0u64 && p1_b > 0u64 && p2_b > 0u64
+
+        // Pin all 3 pages with a live reader.
+        let sel_stmt = parse_sql("SELECT COUNT(*) FROM t") catch { _ => Stmt.Noop }
+        let sel = match sel_stmt { .Select(s) => s, _ => { assert false; return } }
+        let pin_res = try_pin_select_snapshot(mut eng, sr, sel, [], std.sys.Clock.now())
+        let snap_opt = match move pin_res { .Ok(o) => o, .Err(_) => { assert false; return } }
+        let snap = match move snap_opt { .Some(sp) => sp, .None => { assert false; return } }
+
+        // Case A: Tight cap fits 2 pages (p0 + p1) but NOT 3 pages (p0 + p1 + p2).
+        // Multi-insert reusing all 3 hole pages must NOT undercount to 1 page!
+        eng.page_store.policy.max_retained_bytes = p0_b + p1_b
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (101, 'a')", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (102, 'b')", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (103, 'c')", []) is .Ok { .. }
+        let prep_multi = prepare_commit_wal(mut eng, mut s1)
+        assert prep_multi is .Err(.Err { code: 1021u16, .. })
+        assert execute_sql(mut eng, mut s1, "ROLLBACK", []) is .Ok { .. }
+
+        // Case B: Growing queued update on page 0 + competing update on page 1.
+        // Cap fits p0 + p1 + 512 bytes, NOT p0 + p1 + 2048-byte queued growth!
+        eng.page_store.policy.max_retained_bytes = p0_b + p1_b + 512u64
+        let big_body = ""
+        let bi: u64 = 0u64
+        while bi < 64u64 {
+            big_body = "${big_body}0123456789abcdef0123456789abcdef"
+            bi = bi + 1u64
+        }
+        assert big_body.len() == 2048u64
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "UPDATE t SET body = ? WHERE id = 1", [.Text(big_body.clone())]) is .Ok { .. }
+        let prep1 = prepare_commit_wal(mut eng, mut s1)
+        assert prep1 is .Ok(_)
+        assert eng.page_store.queued_growth_bytes >= 2048u64
+
+        // Competing TX2 on page 1 must see queued_growth_bytes and reject BEFORE WAL!
+        assert execute_sql(mut eng, mut s2, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s2, "UPDATE t SET body = 'small' WHERE id = 17", []) is .Ok { .. }
+        let prep2 = prepare_commit_wal(mut eng, mut s2)
+        assert prep2 is .Err(.Err { code: 1021u16, .. })
+        assert execute_sql(mut eng, mut s2, "ROLLBACK", []) is .Ok { .. }
+
+        // Flush TX1's WAL frame and finalize infallibly.
+        let frame1 = match prep1 { .Ok(f) => f, .Err(_) => [] }
+        let wrote_ok = try {
+            let wf = std.sys.Fs.open(eng.wal_path, .Append)?
+            defer std.sys.Fs.close_quiet(move wf)
+            std.sys.Fs.write_all(wf, frame1.view_of())?
+            true
+        } catch { _ => false }
+        assert wrote_ok
+        assert finalize_commit_apply(mut eng, mut s1, true, frame1.len()) is .Ok { .. }
+        assert eng.page_store.reserved_bytes == 0u64
+        assert eng.page_store.queued_growth_bytes == 0u64
+
+        // Case C: ALTER TABLE ADD COLUMN under tight cap must reject pre-WAL with zero partial divergence.
+        let trunc_b = eng.page_store.estimate_truncate_retained_bytes(ptid)
+        let tight_alt_cap = eng.page_store.retained_bytes + trunc_b
+        eng.page_store.policy.max_retained_bytes = if tight_alt_cap > 1u64 { tight_alt_cap - 1u64 } else { 1u64 }
+        let alt_sql = "ALTER TABLE t ADD COLUMN extra INT"
+        let alt_stmt = parse_sql(alt_sql) catch { _ => Stmt.Noop }
+        assert prepare_ddl_wal(mut eng, s1, alt_stmt, alt_sql) is .Err(.Err { code: 1021u16, .. })
+        assert execute_sql(mut eng, mut s1, alt_sql, []) is .Err { code: 1021u16, .. }
+        // Schema must remain unchanged (2 columns, not 3).
+        if eng.dbs.get_view("default") is .Some(d) {
+            if d.tables.get_view("t") is .Some(t) { assert t.cols.len() == 2u64 }
+        }
+
+        // Release pinned reader -> all retired bytes reclaimed; now ALTER succeeds!
+        let _ = release_select_snapshot_checked(mut eng, move snap, std.sys.Clock.now())
+        assert eng.page_store.active_pins.len() == 0u64
+        assert eng.page_store.retained_bytes == 0u64
+        eng.page_store.policy.max_retained_bytes = DEFAULT_MAX_RETAINED_BYTES
+        assert execute_sql(mut eng, mut s1, alt_sql, []) is .Ok { .. }
+
+        // Case D: Reconcile live full scan + PK index lookup vs fresh WAL restart!
+        let live_cnt = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM t", [])
+        assert live_cnt is .Rows { rows, .. } && rows[0][0] == .Int(37)
+        let live_pk = execute_sql(mut eng, mut s1, "SELECT body, extra FROM t WHERE id = 1", [])
+        assert live_pk is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Text(big_body.clone()) && rows[0][1] == .Null
+
+        let eng2 = Engine.new("/memdb_ret_parity", true)
+        defer eng2.release()
+        let _ = recover_from_wal(mut eng2)
+        let sr2 = Session.new(4u64, "default")
+        let rec_cnt = execute_sql(mut eng2, mut sr2, "SELECT COUNT(*) FROM t", [])
+        assert rec_cnt is .Rows { rows, .. } && rows[0][0] == .Int(37)
+        let rec_pk = execute_sql(mut eng2, mut sr2, "SELECT body, extra FROM t WHERE id = 1", [])
+        assert rec_pk is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Text(big_body) && rows[0][1] == .Null
+    }
+}
+
+test "outside-mutex snapshot observes cancellation and age expiry via release_select_snapshot_checked with full cleanup" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_pin_cancel", true)
+        defer eng.release()
+        let sw = Session.new(1u64, "default")
+        let sr = Session.new(2u64, "default")
+
+        assert execute_sql(mut eng, mut sw, "CREATE TABLE t (id INT PRIMARY KEY, n INT)", []) is .Ok { .. }
+        let i: i64 = 1
+        while i <= 20 {
+            assert execute_sql(mut eng, mut sw, "INSERT INTO t VALUES (?, ?)", [.Int(i), .Int(i)]) is .Ok { .. }
+            i = i + 1
+        }
+        let sel_stmt = parse_sql("SELECT COUNT(*) FROM t") catch { _ => Stmt.Noop }
+        let sel = match sel_stmt { .Select(s) => s, _ => { assert false; return } }
+
+        // 1. Pressure cancellation observed by release_select_snapshot_checked + full cleanup.
+        let t0 = std.sys.Clock.now()
+        let p1_res = try_pin_select_snapshot(mut eng, sr, sel, [], t0)
+        let p1_opt = match move p1_res { .Ok(o) => o, .Err(_) => { assert false; return } }
+        let snap1 = match move p1_opt { .Some(sp) => sp, .None => { assert false; return } }
+        assert execute_sql(mut eng, mut sw, "UPDATE t SET n = 999 WHERE id = 1", []) is .Ok { .. }
+        assert eng.page_store.retained_bytes > 0u64
+        eng.page_store.mark_oldest_pin_cancelled()
+        let chk1 = release_select_snapshot_checked(mut eng, move snap1, std.sys.Clock.now())
+        assert chk1 is .Err(.Err { code: 1021u16, .. })
+        assert eng.page_store.active_pins.len() == 0u64
+        assert eng.page_store.retained_bytes == 0u64
+
+        // 2. Age expiry observed cooperatively in exec_select_on_snapshot AND in release_select_snapshot_checked.
+        eng.page_store.policy.max_snapshot_age_ms = 1u64
+        let p2_res = try_pin_select_snapshot(mut eng, sr, sel, [], t0)
+        let p2_opt = match move p2_res { .Ok(o) => o, .Err(_) => { assert false; return } }
+        let snap2 = match move p2_opt { .Some(sp) => sp, .None => { assert false; return } }
+        // Cooperative mid-flight deadline check aborts with 1021 when deadline is in the past.
+        snap2.snap_eng.snap_deadline_ns = 1u64
+        let r2 = exec_select_on_snapshot(mut snap2, mut sr, sel, [])
+        assert r2 is .Err { code: 1021u16, .. }
+        let chk2 = release_select_snapshot_checked(mut eng, move snap2, t0 + 10_000_000u64)
+        assert chk2 is .Err(.Err { code: 1021u16, .. })
         assert eng.page_store.active_pins.len() == 0u64
         assert eng.page_store.retained_bytes == 0u64
     }

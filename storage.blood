@@ -554,7 +554,7 @@ pub fn Table.insert_row_direct(mut t: Table, mut ps: PageStore, move vals: Vec<V
         cur_len
     }
     t.index_row_add(row_id, vals.view_of())
-    let _ = ps.write_slot(t.page_table_id, row_id, RowSlot { alive: true, vals }, 0u64)
+    ps.write_slot_committed(t.page_table_id, row_id, RowSlot { alive: true, vals }, 0u64)
     t.live_count = t.live_count + 1u64
     row_id
 }
@@ -568,7 +568,7 @@ pub fn Table.update_row_direct(mut t: Table, mut ps: PageStore, row_id: u64, mov
     let new_vals = repack_values_exact(move new_vals)
     t.index_row_remove(row_id, old_slot.vals.view_of())
     t.index_row_add(row_id, new_vals.view_of())
-    let _ = ps.write_slot(t.page_table_id, row_id, RowSlot { alive: true, vals: move new_vals }, 0u64)
+    ps.write_slot_committed(t.page_table_id, row_id, RowSlot { alive: true, vals: move new_vals }, 0u64)
 }
 
 pub fn Table.delete_row_direct(mut t: Table, mut ps: PageStore, row_id: u64) {
@@ -578,7 +578,7 @@ pub fn Table.delete_row_direct(mut t: Table, mut ps: PageStore, row_id: u64) {
     }
     if !old_slot.alive { return }
     t.index_row_remove(row_id, old_slot.vals.view_of())
-    let _ = ps.write_slot(t.page_table_id, row_id, RowSlot { alive: false, vals: [] }, 0u64)
+    ps.write_slot_committed(t.page_table_id, row_id, RowSlot { alive: false, vals: [] }, 0u64)
     t.free_slots.push(row_id)
     if t.live_count > 0u64 { t.live_count = t.live_count - 1u64 }
 }
@@ -601,7 +601,7 @@ pub fn Table.compact_slots(mut t: Table, mut ps: PageStore) {
 }
 
 pub fn Table.truncate(mut t: Table, mut ps: PageStore) {
-    let _ = ps.truncate_table(t.page_table_id, 0u64)
+    ps.truncate_table_committed(t.page_table_id, 0u64)
     t.free_slots.clear()
     t.live_count = 0u64
     t.auto_inc = 1
@@ -848,6 +848,7 @@ pub struct Session {
     pub prepared: Map<u32, PreparedStmt>,
     pub next_stmt_id: u32,
     pub pending_retention_bytes: u64,
+    pub pending_growth_bytes: u64,
 }
 
 pub fn Session.new(conn_id: u64, default_db: str) -> Session {
@@ -866,6 +867,7 @@ pub fn Session.new(conn_id: u64, default_db: str) -> Session {
         prepared: Map.new(),
         next_stmt_id: 1u32,
         pending_retention_bytes: 0u64,
+        pending_growth_bytes: 0u64,
     }
 }
 
@@ -900,6 +902,7 @@ pub struct Engine {
     pub default_autocommit: bool,
     pub wal_repair_failed: bool,
     pub page_store: PageStore,
+    pub snap_deadline_ns: u64,
 }
 
 pub fn Engine.release(move eng: Engine) {
@@ -942,6 +945,7 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         default_autocommit: true,
         wal_repair_failed: false,
         page_store: PageStore.new(RetentionPolicy.default()),
+        snap_deadline_ns: 0u64,
     }
 }
 
