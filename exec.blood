@@ -3642,6 +3642,9 @@ priv fn try_fast_group_select(
                 if plan.order_keys.len() > 0u64 && out.len() > 1u64 {
                     let si2: u64 = 1u64
                     while si2 < out.len() {
+                        if (si2 & 127u64) == 0u64 && eng.is_snapshot_aborted() {
+                            return .Some((cols, []))
+                        }
                         let j = si2
                         while j > 0u64 {
                             let cmp_ord = Ordering.Equal
@@ -3985,8 +3988,10 @@ priv fn run_select_joined_scoped(
     inherited_ctes: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<JoinedRow>) needs { std.sys.Clock } {
-    if try_fast_group_select(eng, sess, sel, params) is .Some(fast_result) {
-        return fast_result
+    if inherited_ctes.len() == 0u64 && outer_row.col_names.len() == 0u64 {
+        if try_fast_group_select(eng, sess, sel, params) is .Some(fast_result) {
+            return fast_result
+        }
     }
 
     // 1. Evaluate CTEs into a local map
