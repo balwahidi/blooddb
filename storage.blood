@@ -500,7 +500,11 @@ pub fn Table.index_row_remove(mut t: Table, row_id: u64, vals: [Value]) {
     if t.pk_int_col is .Some(pk_ci) {
         if pk_ci < vals.len {
             if Value.as_i64(vals[pk_ci]) is .Some(pk_val) {
-                let _ = t.pk_int_idx.remove(pk_val)
+                if t.pk_int_idx.lookup(pk_val) is .Some(mapped_rid) {
+                    if mapped_rid == row_id {
+                        let _ = t.pk_int_idx.remove(pk_val)
+                    }
+                }
             }
         }
     }
@@ -704,6 +708,23 @@ pub fn LockManager.try_acquire(mut lm: LockManager, tx_id: u64, key: str) -> Loc
 
 pub fn LockManager.clear_wait(mut lm: LockManager, tx_id: u64) {
     let _ = lm.wait_for.remove(tx_id)
+}
+
+pub fn LockManager.has_other_tx_lock_on_table(lm: LockManager, db: str, table: str, except_tx: u64) -> bool {
+    let p_row = "${ascii_to_lower(db)}.${ascii_to_lower(table)}:"
+    let p_uniq = "u:${p_row}"
+    let keys = lm.row_locks.keys()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        if k.starts_with(p_row) || k.starts_with(p_uniq) {
+            if lm.row_locks.lookup(k) is .Some(holder) {
+                if holder != except_tx { return true }
+            }
+        }
+        i = i + 1u64
+    }
+    false
 }
 
 pub fn LockManager.release_all(mut lm: LockManager, tx_id: u64) {

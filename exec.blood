@@ -611,6 +611,12 @@ pub fn execute_stmt(
         .TruncateTable { db, name } => {
             let target_db = resolve_db(db, sess)
             let tbl_k = ascii_to_lower(name)
+            // Refuse TRUNCATE while another active transaction (or in-flight WAL flush)
+            // holds row/unique locks on this table, preventing slot-reuse races.
+            let my_tx: u64 = if sess.tx.active { sess.tx.tx_id } else { 0u64 }
+            if eng.locks.has_other_tx_lock_on_table(target_db, tbl_k, my_tx) {
+                return .Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout exceeded; table is locked by an active transaction" }
+            }
             // TRUNCATE TABLE is DDL: discard any buffered uncommitted ops for this table
             if sess.tx.active {
                 let kept: Vec<TxOp> = []
@@ -909,7 +915,7 @@ priv fn canonicalize_tx_ops(ops: [TxOp]) -> Vec<TxOp> {
     let i: u64 = 0u64
     while i < ops.len {
         let op = ops[i]
-        let ident = "${op.db}.${op.table}:${op.row_id}"
+        let ident = "${op.db.len()}:${op.db}:${op.table.len()}:${op.table}:${op.row_id}"
         match op.kind {
             .Insert => {
                 pos_of.insert(ident, canon.len())
@@ -917,7 +923,15 @@ priv fn canonicalize_tx_ops(ops: [TxOp]) -> Vec<TxOp> {
             }
             .Update => {
                 if pos_of.lookup(ident) is .Some(pos) {
-                    canon[pos].vals = op.vals.clone()
+                    if canon[pos].kind == .Insert {
+                        canon[pos].vals = op.vals.clone()
+                    } else {
+                        // Emit updated image at its latest commit-order position so PK/UNIQUE swaps
+                        // through a spare key apply after intermediate frees.
+                        elided.insert(pos, true)
+                        pos_of.insert(ident, canon.len())
+                        canon.push(TxOp { kind: .Update, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, vals: op.vals.clone() })
+                    }
                 } else {
                     pos_of.insert(ident, canon.len())
                     canon.push(TxOp { kind: .Update, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, vals: op.vals.clone() })

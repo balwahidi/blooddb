@@ -43,7 +43,7 @@ Connect with any standard MySQL / `mysql2` client (`host: 127.0.0.1`, `port: 330
 
 ## Reproducible Tests & Benchmarks
 
-1. **Blood unit & engine integration tests (9 tests):**
+1. **Blood unit & engine integration tests:**
    ```bash
    blood test
    ```
@@ -53,7 +53,8 @@ Connect with any standard MySQL / `mysql2` client (`host: 127.0.0.1`, `port: 330
    ```
 3. **Synthetic OLTP workload benchmark (run against BloodDB or MariaDB on loopback TCP):**
    ```bash
-   BENCH_TARGET=blooddb BENCH_PORT=3307 BENCH_DATA_DIR=./blooddb-data \
+   BLOODDB_USER=root BLOODDB_PASSWORD='your-strong-secret' \
+     BENCH_TARGET=blooddb BENCH_PORT=3307 BENCH_DATA_DIR=./blooddb-data \
      NODE_PATH=/path/to/node_modules node bench/oltp_bench.mjs
    ```
 

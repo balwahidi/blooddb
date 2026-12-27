@@ -57,7 +57,15 @@ function dirSizeKb(dir) {
 
 async function run() {
   const user = process.env.BLOODDB_USER || 'root';
-  const password = process.env.BLOODDB_PASSWORD || 'blooddb-bench-secret';
+  let password;
+  if (TARGET === 'mariadb') {
+    password = process.env.MARIADB_PASSWORD ?? process.env.BLOODDB_PASSWORD ?? '';
+  } else {
+    password = process.env.BLOODDB_PASSWORD || '';
+    if (!password) {
+      throw new Error('BLOODDB_PASSWORD is required when running oltp_bench against BloodDB (fail-closed auth)');
+    }
+  }
   const admin = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user, password });
   await admin.query(`DROP DATABASE IF EXISTS ${DB}`);
   await admin.query(`CREATE DATABASE ${DB}`);
