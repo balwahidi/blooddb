@@ -979,19 +979,25 @@ pub fn execute_stmt(
                         let s = Value.as_f64(v) ?? 0.0
                         sess.max_statement_time_ms = (if s < 0.0 { 0.0 } else { s * 1000.0 }).to_u64()
                     } else if low == "transaction_isolation" || low == "tx_isolation" {
-                        let raw = Value.to_text(v)
-                        let norm = ascii_to_upper(raw.trim())
-                        if norm == "REPEATABLE READ" || norm == "REPEATABLE-READ" {
+                        let is_def = it.expr is .Col { name: kw, .. } && ascii_to_upper(kw) == "DEFAULT"
+                        if is_def {
                             if it.is_global { eng.default_isolation_level = "REPEATABLE READ" }
-                            else { sess.isolation_level = "REPEATABLE READ" }
-                        } else if norm == "READ COMMITTED" || norm == "READ-COMMITTED" {
-                            if it.is_global { eng.default_isolation_level = "READ COMMITTED" }
-                            else { sess.isolation_level = "READ COMMITTED" }
+                            else { sess.isolation_level = eng.default_isolation_level.clone() }
                         } else {
-                            return .Err {
-                                code: 1235u16,
-                                sqlstate: "42000",
-                                msg: "Unsupported transaction isolation level '$raw'; BloodDB supports REPEATABLE READ and READ COMMITTED",
+                            let raw = Value.to_text(v)
+                            let norm = ascii_to_upper(raw.trim())
+                            if norm == "REPEATABLE READ" || norm == "REPEATABLE-READ" {
+                                if it.is_global { eng.default_isolation_level = "REPEATABLE READ" }
+                                else { sess.isolation_level = "REPEATABLE READ" }
+                            } else if norm == "READ COMMITTED" || norm == "READ-COMMITTED" {
+                                if it.is_global { eng.default_isolation_level = "READ COMMITTED" }
+                                else { sess.isolation_level = "READ COMMITTED" }
+                            } else {
+                                return .Err {
+                                    code: 1235u16,
+                                    sqlstate: "42000",
+                                    msg: "Unsupported transaction isolation level '$raw'; BloodDB supports REPEATABLE READ and READ COMMITTED",
+                                }
                             }
                         }
                     }
@@ -1614,20 +1620,26 @@ pub fn apply_single_set_var(
         let s = Value.as_f64(v) ?? 0.0
         sess.max_statement_time_ms = (if s < 0.0 { 0.0 } else { s * 1000.0 }).to_u64()
     } else if low == "transaction_isolation" || low == "tx_isolation" {
-        let raw = Value.to_text(v)
-        let norm = ascii_to_upper(raw.trim())
-        if norm == "REPEATABLE READ" || norm == "REPEATABLE-READ" {
+        let is_def = it.expr is .Col { name: kw, .. } && ascii_to_upper(kw) == "DEFAULT"
+        if is_def {
             if it.is_global { eng.default_isolation_level = "REPEATABLE READ" }
-            else { sess.isolation_level = "REPEATABLE READ" }
-        } else if norm == "READ COMMITTED" || norm == "READ-COMMITTED" {
-            if it.is_global { eng.default_isolation_level = "READ COMMITTED" }
-            else { sess.isolation_level = "READ COMMITTED" }
+            else { sess.isolation_level = eng.default_isolation_level.clone() }
         } else {
-            return .Err(.Err {
-                code: 1235u16,
-                sqlstate: "42000",
-                msg: "Unsupported transaction isolation level '$raw'; BloodDB supports REPEATABLE READ and READ COMMITTED",
-            })
+            let raw = Value.to_text(v)
+            let norm = ascii_to_upper(raw.trim())
+            if norm == "REPEATABLE READ" || norm == "REPEATABLE-READ" {
+                if it.is_global { eng.default_isolation_level = "REPEATABLE READ" }
+                else { sess.isolation_level = "REPEATABLE READ" }
+            } else if norm == "READ COMMITTED" || norm == "READ-COMMITTED" {
+                if it.is_global { eng.default_isolation_level = "READ COMMITTED" }
+                else { sess.isolation_level = "READ COMMITTED" }
+            } else {
+                return .Err(.Err {
+                    code: 1235u16,
+                    sqlstate: "42000",
+                    msg: "Unsupported transaction isolation level '$raw'; BloodDB supports REPEATABLE READ and READ COMMITTED",
+                })
+            }
         }
     }
     .Ok(false)
@@ -5862,6 +5874,7 @@ pub fn try_pin_select_snapshot(
     }
 
     let snap_eng = Engine.new("", true)
+    snap_eng.default_isolation_level = eng.default_isolation_level.clone()
     let pins: Vec<PinnedTable> = []
     let ti: u64 = 0u64
     while ti < tbls.len() {
