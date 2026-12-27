@@ -1,0 +1,289 @@
+// Durable binary Write-Ahead Log (WAL) with FNV-1a checksums and crash recovery.
+// Format of each WAL frame:
+//   [magic: 4B "BDBW"] [frame_len: u32 LE] [checksum: u64 LE] [kind: u8] [payload: frame_len - 1 bytes]
+// Frame kinds:
+//   1 = DDL (raw SQL text + current_db)
+//   2 = COMMIT_OPS (batch of committed Insert/Update/Delete row mutations)
+// On recovery, any torn or checksum-mismatched tail frame is truncated/ignored,
+// guaranteeing atomic durability of committed transactions and zero partial commits.
+namespace blooddb;
+
+priv const WAL_MAGIC: u32 = 0x5742_4442u32; // "BDBW" LE
+priv const WAL_KIND_DDL: u8 = 1u8;
+priv const WAL_KIND_COMMIT: u8 = 2u8;
+
+@overflow(wrap)
+priv fn fnv1a_64(data: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let i: u64 = 0u64
+    while i < data.len {
+        h = h ^ data[i].to_u64()
+        h = h * 0x100000001b3u64
+        i = i + 1u64
+    }
+    h
+}
+
+priv fn encode_str(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_u32_le(b.len.to_u32())
+    out.push_bytes(b)
+}
+
+priv fn encode_value(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Null => out.push_byte(0u8),
+        .Int(n) => {
+            out.push_byte(1u8)
+            out.push_u64_le(n.to_u64())
+        }
+        .Float(f) => {
+            out.push_byte(2u8)
+            encode_str(mut out, std.text.show(f))
+        }
+        .Dec(d) => {
+            out.push_byte(3u8)
+            out.push_u64_le(d.val.to_u64())
+            out.push_byte(d.scale)
+        }
+        .Text(s) => {
+            out.push_byte(4u8)
+            encode_str(mut out, s)
+        }
+        .Blob(b) => {
+            out.push_byte(5u8)
+            out.push_u32_le(b.len().to_u32())
+            out.push_bytes(b.view_of())
+        }
+    }
+}
+
+priv fn read_u32_le(buf: [u8], pos: u64) -> u32 {
+    buf[pos].to_u32() |
+    (buf[pos + 1u64].to_u32() << 8u32) |
+    (buf[pos + 2u64].to_u32() << 16u32) |
+    (buf[pos + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(buf: [u8], pos: u64) -> u64 {
+    read_u32_le(buf, pos).to_u64() | (read_u32_le(buf, pos + 4u64).to_u64() << 32u64)
+}
+
+priv fn decode_str(buf: [u8], mut pos: u64) -> Option<str> {
+    if pos + 4u64 > buf.len { return .None }
+    let n = read_u32_le(buf, pos).to_u64()
+    pos = pos + 4u64
+    if pos + n > buf.len { return .None }
+    let s = std.text.from_utf8_slice(buf[pos..pos + n]) catch { _ => { return .None } }
+    pos = pos + n
+    .Some(s)
+}
+
+priv fn decode_value(buf: [u8], mut pos: u64) -> Option<Value> {
+    if pos >= buf.len { return .None }
+    let tag = buf[pos]
+    pos = pos + 1u64
+    if tag == 0u8 { return .Some(.Null) }
+    if tag == 1u8 {
+        if pos + 8u64 > buf.len { return .None }
+        let n = read_u64_le(buf, pos).to_i64()
+        pos = pos + 8u64
+        return .Some(.Int(n))
+    }
+    if tag == 2u8 {
+        if decode_str(buf, mut pos) is .Some(s) {
+            let f = std.num.parse_f64(s) catch { _ => 0.0 }
+            return .Some(.Float(f))
+        }
+        return .None
+    }
+    if tag == 3u8 {
+        if pos + 9u64 > buf.len { return .None }
+        let v = read_u64_le(buf, pos).to_i64()
+        let sc = buf[pos + 8u64]
+        pos = pos + 9u64
+        return .Some(.Dec(Decimal { val: v, scale: sc }))
+    }
+    if tag == 4u8 {
+        if decode_str(buf, mut pos) is .Some(s) {
+            return .Some(.Text(s))
+        }
+        return .None
+    }
+    if tag == 5u8 {
+        if pos + 4u64 > buf.len { return .None }
+        let n = read_u32_le(buf, pos).to_u64()
+        pos = pos + 4u64
+        if pos + n > buf.len { return .None }
+        let v: Vec<u8> = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            v.push(buf[pos + i])
+            i = i + 1u64
+        }
+        pos = pos + n
+        return .Some(.Blob(v))
+    }
+    .None
+}
+
+priv fn append_wal_frame(eng: Engine, kind: u8, payload: [u8]) needs { std.sys.Fs } {
+    if eng.wal_path.is_empty() { return }
+    let body = std.bytes.Bytes.with_capacity(payload.len + 1u64)
+    body.push_byte(kind)
+    body.push_bytes(payload)
+    let csum = fnv1a_64(body.view_of())
+
+    let frame = std.bytes.Bytes.with_capacity(16u64 + body.len())
+    frame.push_u32_le(WAL_MAGIC)
+    frame.push_u32_le(body.len().to_u32())
+    frame.push_u64_le(csum)
+    frame.push_bytes(body.view_of())
+
+    let _ = try {
+        if !eng.data_dir.is_empty() {
+            std.sys.Fs.make_dir_all(eng.data_dir)?
+        }
+        let fd = std.sys.Fs.open(eng.wal_path, std.sys.OpenHow.Append)?
+        let _ = try {
+            std.sys.Fs.write_all(fd, frame.view_of())?
+            if !eng.no_fsync {
+                std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+            }
+        } catch { _ => () }
+        std.sys.Fs.close(move fd)?
+    } catch { _ => () }
+}
+
+pub fn wal_log_ddl(mut eng: Engine, db: str, sql: str) needs { std.sys.Fs } {
+    if eng.wal_path.is_empty() { return }
+    let buf = std.bytes.Bytes.with_capacity(sql.len() + db.len() + 16u64)
+    encode_str(mut buf, db)
+    encode_str(mut buf, sql)
+    append_wal_frame(eng, WAL_KIND_DDL, buf.view_of())
+    eng.wal_writes = eng.wal_writes + 1u64
+}
+
+pub fn wal_log_commit(mut eng: Engine, ops: [TxOp]) needs { std.sys.Fs } {
+    if eng.wal_path.is_empty() || ops.len == 0u64 { return }
+    let buf = std.bytes.Bytes.with_capacity(ops.len * 64u64 + 8u64)
+    buf.push_u32_le(ops.len.to_u32())
+    let i: u64 = 0u64
+    while i < ops.len {
+        let op = ops[i]
+        let k: u8 = match op.kind {
+            .Insert => 1u8,
+            .Update => 2u8,
+            .Delete => 3u8,
+        }
+        buf.push_byte(k)
+        encode_str(mut buf, op.db)
+        encode_str(mut buf, op.table)
+        buf.push_u64_le(op.row_id)
+        buf.push_u32_le(op.vals.len().to_u32())
+        let vi: u64 = 0u64
+        while vi < op.vals.len() {
+            encode_value(mut buf, op.vals[vi])
+            vi = vi + 1u64
+        }
+        i = i + 1u64
+    }
+    append_wal_frame(eng, WAL_KIND_COMMIT, buf.view_of())
+    eng.wal_writes = eng.wal_writes + 1u64
+}
+
+pub enum WalRecord {
+    Ddl { db: str, sql: str },
+    Commit(Vec<TxOp>),
+}
+
+// Read and verify all valid WAL frames from disk; stops cleanly at any torn/corrupt tail frame.
+pub fn wal_read_all(wal_path: str) -> Vec<WalRecord> needs { std.sys.Fs } {
+    let out: Vec<WalRecord> = []
+    if wal_path.is_empty() { return out }
+    let exists = std.sys.Fs.exists(wal_path) catch { _ => false }
+    if !exists { return out }
+    let raw = std.sys.Fs.read(wal_path) catch { _ => { return out } }
+    let buf = raw.view_of()
+    let pos: u64 = 0u64
+    while pos + 16u64 <= buf.len {
+        let magic = read_u32_le(buf, pos)
+        if magic != WAL_MAGIC { break }
+        let body_len = read_u32_le(buf, pos + 4u64).to_u64()
+        let expected_csum = read_u64_le(buf, pos + 8u64)
+        pos = pos + 16u64
+        if body_len == 0u64 || pos + body_len > buf.len { break }
+        let body = buf[pos..pos + body_len]
+        if fnv1a_64(body) != expected_csum { break }
+        pos = pos + body_len
+
+        let kind = body[0]
+        let p: u64 = 1u64
+        if kind == WAL_KIND_DDL {
+            if decode_str(body, mut p) is .Some(db) {
+                if decode_str(body, mut p) is .Some(sql) {
+                    out.push(.Ddl { db, sql })
+                }
+            }
+        } else if kind == WAL_KIND_COMMIT {
+            if p + 4u64 > body.len { continue }
+            let count = read_u32_le(body, p).to_u64()
+            p = p + 4u64
+            let ops: Vec<TxOp> = Vec.with_capacity(count)
+            let ok = true
+            let oi: u64 = 0u64
+            while oi < count {
+                if p >= body.len { ok = false; break }
+                let okind_b = body[p]
+                p = p + 1u64
+                let okind: TxOpKind = if okind_b == 1u8 { .Insert } else if okind_b == 2u8 { .Update } else { .Delete }
+                let db = decode_str(body, mut p) ?? ""
+                let tbl = decode_str(body, mut p) ?? ""
+                if p + 12u64 > body.len { ok = false; break }
+                let rid = read_u64_le(body, p)
+                p = p + 8u64
+                let vcnt = read_u32_le(body, p).to_u64()
+                p = p + 4u64
+                let vals: Vec<Value> = Vec.with_capacity(vcnt)
+                let vi: u64 = 0u64
+                while vi < vcnt {
+                    if decode_value(body, mut p) is .Some(v) {
+                        vals.push(v)
+                    } else {
+                        ok = false
+                        break
+                    }
+                    vi = vi + 1u64
+                }
+                if !ok { break }
+                ops.push(TxOp { kind: okind, db, table: tbl, row_id: rid, vals })
+                oi = oi + 1u64
+            }
+            if ok {
+                out.push(.Commit(ops))
+            }
+        }
+    }
+    out
+}
+
+test "wal roundtrip and torn-frame resilience" {
+    provide { std.sys.MemFs } {
+        let eng = Engine.new("/memdb", true)
+        wal_log_ddl(mut eng, "app_db", "CREATE TABLE t (id INT PRIMARY KEY)")
+        wal_log_commit(mut eng, [
+            TxOp { kind: .Insert, db: "app_db", table: "t", row_id: 0u64, vals: [.Int(1), .Dec(Decimal.parse("12.50") ?? Decimal.zero(2u8))] }
+        ])
+        // Append torn garbage bytes at tail
+        let fd = std.sys.Fs.open(eng.wal_path, std.sys.OpenHow.Append)?
+        let _ = try {
+            std.sys.Fs.write_all(fd, [66u8, 68u8, 66u8, 87u8, 99u8, 0u8])?
+        } catch { _ => () }
+        std.sys.Fs.close(move fd)?
+
+        let recs = wal_read_all(eng.wal_path)
+        assert recs.len() == 2u64
+        assert recs[0] is .Ddl { .. }
+        assert recs[1] is .Commit(_)
+    }
+}

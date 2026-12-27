@@ -1,0 +1,5 @@
+Package {
+    name: "blooddb"
+    version: "0.1.0"
+    entry: "blooddb.main"
+}

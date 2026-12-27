@@ -1,0 +1,363 @@
+// Compact SQL Value representation, type coercion, comparison, and binary index key encoding.
+namespace blooddb;
+
+@derive(Eq)
+pub enum Value {
+    Null,
+    Int(i64),
+    Float(f64),
+    Dec(Decimal),
+    Text(str),
+    Blob(Vec<u8>),
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+pub fn Value.is_truthy(v: Value) -> bool {
+    match v {
+        .Null => false,
+        .Int(n) => n != 0,
+        .Float(f) => f != 0.0,
+        .Dec(d) => d.val != 0,
+        .Text(s) => {
+            let t = s.trim()
+            if t.is_empty() { return false }
+            if Decimal.parse(t) is .Some(d) { return d.val != 0 }
+            false
+        }
+        .Blob(b) => b.len() > 0u64,
+    }
+}
+
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Null => .None,
+        .Int(n) => .Some(n),
+        .Float(f) => .Some(f.to_i64()),
+        .Dec(d) => .Some(Decimal.rescale(d, 0u8).val),
+        .Text(s) => {
+            let t = s.trim()
+            let parsed = std.num.parse_i64(t) catch { _ => {
+                if Decimal.parse(t) is .Some(d) {
+                    return .Some(Decimal.rescale(d, 0u8).val)
+                }
+                return .None
+            } }
+            .Some(parsed)
+        }
+        .Blob(_) => .None,
+    }
+}
+
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Null => .None,
+        .Int(n) => .Some(n.to_f64()),
+        .Float(f) => .Some(f),
+        .Dec(d) => .Some(Decimal.to_f64(d)),
+        .Text(s) => {
+            let t = s.trim()
+            let parsed = std.num.parse_f64(t) catch { _ => { return .None } }
+            .Some(parsed)
+        }
+        .Blob(_) => .None,
+    }
+}
+
+pub fn Value.as_decimal(v: Value) -> Option<Decimal> {
+    match v {
+        .Null => .None,
+        .Int(n) => .Some(Decimal.from_i64(n, 0u8)),
+        .Dec(d) => .Some(d),
+        .Float(f) => Decimal.parse(std.text.show(f)),
+        .Text(s) => Decimal.parse(s),
+        .Blob(_) => .None,
+    }
+}
+
+pub fn Value.to_text(v: Value) -> str {
+    match v {
+        .Null => "NULL",
+        .Int(n) => std.text.show(n),
+        .Float(f) => std.text.show(f),
+        .Dec(d) => Decimal.to_str(d),
+        .Text(s) => s.clone(),
+        .Blob(b) => std.text.from_utf8(b.clone()) ?? "",
+    }
+}
+
+pub fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+pub fn ascii_to_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        out.push_byte(ascii_lower_byte(b[i]))
+        i = i + 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_to_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if c >= 97u8 && c <= 122u8 {
+            out.push_byte(c - 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn cmp_str_ci(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len < bb.len { ab.len } else { bb.len }
+    let i: u64 = 0u64
+    while i < n {
+        let ca = ascii_lower_byte(ab[i])
+        let cb = ascii_lower_byte(bb[i])
+        if ca < cb { return Ordering.Less }
+        if ca > cb { return Ordering.Greater }
+        i = i + 1u64
+    }
+    if ab.len < bb.len { return Ordering.Less }
+    if ab.len > bb.len { return Ordering.Greater }
+    Ordering.Equal
+}
+
+pub fn cmp_str_bin(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len < bb.len { ab.len } else { bb.len }
+    let i: u64 = 0u64
+    while i < n {
+        if ab[i] < bb[i] { return Ordering.Less }
+        if ab[i] > bb[i] { return Ordering.Greater }
+        i = i + 1u64
+    }
+    if ab.len < bb.len { return Ordering.Less }
+    if ab.len > bb.len { return Ordering.Greater }
+    Ordering.Equal
+}
+
+// MySQL-style comparison (case-insensitive for Text by default, exact for Int/Dec).
+pub fn Value.cmp(a: Value, b: Value) -> Ordering {
+    match a {
+        .Null => match b {
+            .Null => Ordering.Equal,
+            _ => Ordering.Less,
+        },
+        .Int(na) => match b {
+            .Null => Ordering.Greater,
+            .Int(nb) => if na < nb { Ordering.Less } else if na > nb { Ordering.Greater } else { Ordering.Equal },
+            .Dec(db) => Decimal.cmp(Decimal.from_i64(na, 0u8), db),
+            .Float(fb) => {
+                let fa = na.to_f64()
+                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
+            }
+            .Text(sb) => {
+                if Decimal.parse(sb) is .Some(db) {
+                    return Decimal.cmp(Decimal.from_i64(na, 0u8), db)
+                }
+                cmp_str_ci(std.text.show(na), sb)
+            }
+            .Blob(_) => Ordering.Less,
+        },
+        .Dec(da) => match b {
+            .Null => Ordering.Greater,
+            .Dec(db) => Decimal.cmp(da, db),
+            .Int(nb) => Decimal.cmp(da, Decimal.from_i64(nb, 0u8)),
+            .Float(fb) => {
+                let fa = Decimal.to_f64(da)
+                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
+            }
+            .Text(sb) => {
+                if Decimal.parse(sb) is .Some(db) {
+                    return Decimal.cmp(da, db)
+                }
+                cmp_str_ci(Decimal.to_str(da), sb)
+            }
+            .Blob(_) => Ordering.Less,
+        },
+        .Float(fa) => match b {
+            .Null => Ordering.Greater,
+            .Float(fb) => if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal },
+            .Int(nb) => {
+                let fb = nb.to_f64()
+                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
+            }
+            .Dec(db) => {
+                let fb = Decimal.to_f64(db)
+                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
+            }
+            .Text(sb) => {
+                let fb = std.num.parse_f64(sb.trim()) catch { _ => 0.0 }
+                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
+            }
+            .Blob(_) => Ordering.Less,
+        },
+        .Text(sa) => match b {
+            .Null => Ordering.Greater,
+            .Text(sb) => cmp_str_ci(sa, sb),
+            .Int(nb) => {
+                if Decimal.parse(sa) is .Some(da) {
+                    return Decimal.cmp(da, Decimal.from_i64(nb, 0u8))
+                }
+                cmp_str_ci(sa, std.text.show(nb))
+            }
+            .Dec(db) => {
+                if Decimal.parse(sa) is .Some(da) {
+                    return Decimal.cmp(da, db)
+                }
+                cmp_str_ci(sa, Decimal.to_str(db))
+            }
+            .Float(fb) => {
+                let fa = std.num.parse_f64(sa.trim()) catch { _ => 0.0 }
+                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
+            }
+            .Blob(_) => Ordering.Less,
+        },
+        .Blob(ba) => match b {
+            .Null => Ordering.Greater,
+            .Blob(bb) => {
+                let n = if ba.len() < bb.len() { ba.len() } else { bb.len() }
+                let i: u64 = 0u64
+                while i < n {
+                    if ba[i] < bb[i] { return Ordering.Less }
+                    if ba[i] > bb[i] { return Ordering.Greater }
+                    i = i + 1u64
+                }
+                if ba.len() < bb.len() { Ordering.Less } else if ba.len() > bb.len() { Ordering.Greater } else { Ordering.Equal }
+            }
+            _ => Ordering.Greater,
+        },
+    }
+}
+
+// Encode a tuple of Values into a canonical byte key for composite / secondary indexes.
+// Uses case-folded lowercase for Text so utf8mb4_general_ci / unicode_ci lookups match!
+pub fn encode_index_key(vals: [Value]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < vals.len {
+        match vals[i] {
+            .Null => {
+                out.push_byte(0u8)
+            }
+            .Int(n) => {
+                out.push_byte(1u8)
+                // Flip sign bit so unsigned lexicographical order matches signed i64 order
+                let u = n.to_u64() ^ 0x8000_0000_0000_0000u64
+                out.push_u64_be(u)
+            }
+            .Dec(d) => {
+                // Normalize to scale 6 for canonical numeric equality
+                let norm = Decimal.rescale(d, 6u8)
+                out.push_byte(2u8)
+                let u = norm.val.to_u64() ^ 0x8000_0000_0000_0000u64
+                out.push_u64_be(u)
+            }
+            .Float(f) => {
+                out.push_byte(3u8)
+                out.push_str(std.text.show(f))
+                out.push_byte(0u8)
+            }
+            .Text(s) => {
+                out.push_byte(4u8)
+                let b: [u8] = s
+                let j: u64 = 0u64
+                while j < b.len {
+                    let c = ascii_lower_byte(b[j])
+                    if c == 0u8 {
+                        out.push_byte(1u8)
+                        out.push_byte(1u8)
+                    } else if c == 1u8 {
+                        out.push_byte(1u8)
+                        out.push_byte(2u8)
+                    } else {
+                        out.push_byte(c)
+                    }
+                    j = j + 1u64
+                }
+                out.push_byte(0u8)
+            }
+            .Blob(b) => {
+                out.push_byte(5u8)
+                out.push_u32_be(b.len().to_u32())
+                out.push_bytes(b.view_of())
+            }
+        }
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Column logical type for schema metadata and MySQL wire protocol type mapping.
+@derive(Copy, Eq)
+pub enum ColType {
+    TinyInt,
+    SmallInt,
+    Int,
+    BigInt,
+    Decimal { prec: u8, scale: u8 },
+    Float,
+    Double,
+    Varchar,
+    Text,
+    Json,
+    Date,
+    DateTime,
+    Timestamp,
+    Blob,
+    Enum,
+}
+
+// Coerce a Value into a target column type (enforcing DECIMAL scale, INT conversion, etc.)
+pub fn coerce_value(v: Value, ty: ColType) -> Value {
+    if Value.is_null(v) { return .Null }
+    match ty {
+        .TinyInt | .SmallInt | .Int | .BigInt => {
+            if Value.as_i64(v) is .Some(n) { return .Int(n) }
+            .Int(0)
+        }
+        .Decimal { prec: _, scale } => {
+            if Value.as_decimal(v) is .Some(d) {
+                return .Dec(Decimal.rescale(d, scale))
+            }
+            .Dec(Decimal.zero(scale))
+        }
+        .Float | .Double => {
+            if Value.as_f64(v) is .Some(f) { return .Float(f) }
+            .Float(0.0)
+        }
+        .Varchar | .Text | .Json | .Date | .DateTime | .Timestamp | .Enum => {
+            .Text(Value.to_text(v))
+        }
+        .Blob => match v {
+            .Blob(b) => .Blob(b.clone()),
+            _ => .Blob(std.bytes.of_str(Value.to_text(v))),
+        },
+    }
+}
+
+test "value comparison and index keys" {
+    assert Value.cmp(.Int(5), .Dec(Decimal.parse("5.0000") ?? Decimal.zero(4u8))) == Ordering.Equal
+    assert Value.cmp(.Text("Admin"), .Text("admin")) == Ordering.Equal
+    let k1 = encode_index_key([.Text("POS"), .Int(42)])
+    let k2 = encode_index_key([.Text("pos"), .Int(42)])
+    assert k1 == k2
+}

@@ -1,0 +1,89 @@
+// BloodDB server entry point: WAL recovery + concurrent MySQL v10 TCP server.
+namespace blooddb;
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let port: u16 = 3307u16
+        let data_dir: str = "./blooddb-data"
+        let no_fsync: bool = false
+        let default_db: str = ""
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            if args[i] == "--port" && i + 1u64 < args.len() {
+                port = std.num.parse_u16(args[i + 1u64]) catch { _ => 3307u16 }
+                i = i + 2u64
+            } else if args[i] == "--data" && i + 1u64 < args.len() {
+                data_dir = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if args[i] == "--db" && i + 1u64 < args.len() {
+                default_db = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if args[i] == "--no-fsync" {
+                no_fsync = true
+                i = i + 1u64
+            } else {
+                i = i + 1u64
+            }
+        }
+
+        // Ensure data directory exists
+        let _ = try { std.sys.Fs.make_dir_all(data_dir)? } catch { _ => () }
+
+        let eng = Engine.new(data_dir, no_fsync)
+        let replayed = recover_from_wal(mut eng)
+        if !default_db.is_empty() {
+            let _ = eng.ensure_db(ascii_to_lower(default_db))
+        }
+
+        let eng_shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move eng_shared)
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), port)
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 256, v6_only: .None }
+        let listener = std.sys.Net.listen(addr, opts)?
+        defer std.sys.Net.close_quiet(move listener)
+        let bound_port = std.sys.Net.local_port(listener)?
+
+        let fsync_lbl = if no_fsync { "off" } else { "on" }
+        std.sys.Stdio.eprintln("BloodDB v0.1 listening on 127.0.0.1:$bound_port (data=$data_dir, wal_replayed=$replayed, fsync=$fsync_lbl)")
+
+        let ch: std.sync.Channel<(std.os.Fd, u64)> = std.sync.Channel.new(256u64)
+        let worker_count: u64 = 32u64
+        scope {
+            let acceptor = fork {
+                let next_conn_id: u64 = 1u64
+                while true {
+                    let client_fd = std.sys.Net.accept(listener) catch { _ => continue }
+                    let cid = next_conn_id
+                    next_conn_id = next_conn_id + 1u64
+                    match ch.try_send((move client_fd, cid)) {
+                        .Ok(()) => {}
+                        .Err(.Full { item }) => {
+                            let (cfd, _) = item
+                            std.sys.Net.close_quiet(move cfd)
+                        }
+                        .Err(.Closed { item }) => {
+                            let (cfd, _) = item
+                            std.sys.Net.close_quiet(move cfd)
+                        }
+                    }
+                }
+            }
+            std.tasks.for_n_bounded(worker_count, worker_count) { _ =>
+                let shared_w = eng_shared.share()
+                while true {
+                    let item = ch.recv() catch { _ => break }
+                    let (cfd, cid) = item
+                    handle_mysql_client(move cfd, cid, shared_w)
+                }
+                std.sync.Shared.release_mutex(move shared_w)
+            }
+            std.tasks.Task.join_ok(move acceptor)
+        }
+        std.sync.Channel.close_drain(move ch) { move item =>
+            let (cfd, _) = item
+            std.sys.Net.close_quiet(move cfd)
+        }
+    }
+}

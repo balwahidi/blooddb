@@ -1,0 +1,777 @@
+// Storage engine: multi-database catalog, slotted row store, primary/secondary indexes,
+// FULLTEXT inverted index with BM25 relevance, row-level lock manager with deadlock detection,
+// and per-transaction write-buffer overlay.
+namespace blooddb;
+
+pub struct DbError {
+    pub code: u16,
+    pub state: str,
+    pub msg: str,
+}
+
+pub fn db_err(code: u16, state: str, msg: str) -> DbError {
+    DbError { code, state: state.clone(), msg: msg.clone() }
+}
+
+pub struct RowSlot {
+    pub alive: bool,
+    pub vals: Vec<Value>,
+}
+
+pub struct TableIndex {
+    pub def: IndexDef,
+    pub col_idxs: Vec<u64>,
+    pub entries: Map<Vec<u8>, Vec<u64>>,
+}
+
+@derive(Copy, Eq)
+pub struct FtPosting {
+    pub row_id: u64,
+    pub tf: u32,
+}
+
+pub struct FulltextIndex {
+    pub name: str,
+    pub col_idxs: Vec<u64>,
+    pub postings: Map<str, Vec<FtPosting>>,
+    pub doc_lens: Map<u64, u32>,
+    pub total_docs: u64,
+    pub total_terms: u64,
+}
+
+pub struct Table {
+    pub name: str,
+    pub cols: Vec<ColDef>,
+    pub col_map: Map<str, u64>,
+    pub rows: Vec<RowSlot>,
+    pub free_slots: Vec<u64>,
+    pub live_count: u64,
+    pub auto_inc: i64,
+    pub pk_int_col: Option<u64>,
+    pub pk_int_idx: Map<i64, u64>,
+    pub indexes: Vec<TableIndex>,
+    pub fulltext: Vec<FulltextIndex>,
+    pub foreign_keys: Vec<ForeignKeyDef>,
+}
+
+pub struct ViewDef {
+    pub name: str,
+    pub query: SelectStmt,
+}
+
+pub struct Database {
+    pub name: str,
+    pub tables: Map<str, Table>,
+    pub views: Map<str, ViewDef>,
+}
+
+// ─── FULLTEXT tokenizer & BM25 scoring ────────────────────────────────────────
+
+priv fn is_ft_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) ||
+    (c >= 65u8 && c <= 90u8) ||
+    (c >= 97u8 && c <= 122u8) ||
+    c == 95u8 ||
+    c >= 128u8 // UTF-8 multibyte (Arabic, etc.)
+}
+
+pub fn ft_tokenize(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let n = b.len
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && !is_ft_word_byte(b[i]) { i = i + 1u64 }
+        let start = i
+        while i < n && is_ft_word_byte(b[i]) { i = i + 1u64 }
+        if i > start {
+            let tok = std.text.from_utf8_slice(b[start..i]) ?? ""
+            let low = ascii_to_lower(tok)
+            if low.len() >= 2u64 {
+                out.push(low)
+            }
+        }
+    }
+    out
+}
+
+pub fn FulltextIndex.new(name: str, col_idxs: Vec<u64>) -> FulltextIndex {
+    FulltextIndex {
+        name: name.clone(),
+        col_idxs: col_idxs.clone(),
+        postings: Map.new(),
+        doc_lens: Map.new(),
+        total_docs: 0u64,
+        total_terms: 0u64,
+    }
+}
+
+pub fn FulltextIndex.add_row(mut ft: FulltextIndex, row_id: u64, vals: [Value]) {
+    let term_counts: Map<str, u32> = Map.new()
+    let doc_len: u32 = 0u32
+    let ci: u64 = 0u64
+    while ci < ft.col_idxs.len() {
+        let col_i = ft.col_idxs[ci]
+        if col_i < vals.len && !Value.is_null(vals[col_i]) {
+            let toks = ft_tokenize(Value.to_text(vals[col_i]))
+            let ti: u64 = 0u64
+            while ti < toks.len() {
+                let tok = toks[ti].clone()
+                let prev = term_counts.lookup(tok) ?? 0u32
+                term_counts.insert(move tok, prev + 1u32)
+                doc_len = doc_len + 1u32
+                ti = ti + 1u64
+            }
+        }
+        ci = ci + 1u64
+    }
+    ft.doc_lens.insert(row_id, doc_len)
+    ft.total_docs = ft.total_docs + 1u64
+    ft.total_terms = ft.total_terms + doc_len.to_u64()
+
+    let keys = term_counts.keys_view()
+    let ki: u64 = 0u64
+    while ki < keys.len {
+        let term = keys[ki].clone()
+        let tf = term_counts.lookup(term) ?? 1u32
+        let list = ft.postings.remove(term) ?? []
+        list.push(FtPosting { row_id, tf })
+        ft.postings.insert(move term, move list)
+        ki = ki + 1u64
+    }
+}
+
+pub fn FulltextIndex.remove_row(mut ft: FulltextIndex, row_id: u64, vals: [Value]) {
+    if ft.doc_lens.remove(row_id) is .Some(dlen) {
+        if ft.total_docs > 0u64 { ft.total_docs = ft.total_docs - 1u64 }
+        if ft.total_terms >= dlen.to_u64() { ft.total_terms = ft.total_terms - dlen.to_u64() }
+    }
+    let seen: Set<str> = Set.new()
+    let ci: u64 = 0u64
+    while ci < ft.col_idxs.len() {
+        let col_i = ft.col_idxs[ci]
+        if col_i < vals.len && !Value.is_null(vals[col_i]) {
+            let toks = ft_tokenize(Value.to_text(vals[col_i]))
+            let ti: u64 = 0u64
+            while ti < toks.len() {
+                let tok = toks[ti].clone()
+                if seen.insert(tok.clone()) {
+                    if ft.postings.remove(tok) is .Some(list) {
+                        let kept: Vec<FtPosting> = []
+                        let li: u64 = 0u64
+                        while li < list.len() {
+                            if list[li].row_id != row_id { kept.push(list[li]) }
+                            li = li + 1u64
+                        }
+                        if kept.len() > 0u64 {
+                            ft.postings.insert(move tok, move kept)
+                        }
+                    }
+                }
+                ti = ti + 1u64
+            }
+        }
+        ci = ci + 1u64
+    }
+}
+
+pub fn FulltextIndex.search_candidates(ft: FulltextIndex, query_text: str) -> Vec<u64> {
+    let toks = ft_tokenize(query_text)
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    let ti: u64 = 0u64
+    while ti < toks.len() {
+        if ft.postings.get_view(toks[ti]) is .Some(plist) {
+            let pi: u64 = 0u64
+            while pi < plist.len() {
+                let rid = plist[pi].row_id
+                if seen.insert(rid) {
+                    out.push(rid)
+                }
+                pi = pi + 1u64
+            }
+        }
+        ti = ti + 1u64
+    }
+    out
+}
+
+// Score a single row against a FULLTEXT query string (BM25-inspired TF-IDF).
+pub fn ft_score_text(doc_text: str, query: str, boolean_mode: bool) -> f64 {
+    let q_toks = ft_tokenize(query)
+    if q_toks.len() == 0u64 { return 0.0 }
+    let d_toks = ft_tokenize(doc_text)
+    if d_toks.len() == 0u64 { return 0.0 }
+    let tf_map: Map<str, u32> = Map.new()
+    let i: u64 = 0u64
+    while i < d_toks.len() {
+        let t = d_toks[i].clone()
+        let c = tf_map.lookup(t) ?? 0u32
+        tf_map.insert(move t, c + 1u32)
+        i = i + 1u64
+    }
+    let score: f64 = 0.0
+    let dl = d_toks.len().to_f64()
+    let qi: u64 = 0u64
+    while qi < q_toks.len() {
+        let qt = q_toks[qi]
+        let tf = (tf_map.lookup(qt) ?? 0u32).to_f64()
+        if tf > 0.0 {
+            if boolean_mode {
+                score = score + 1.0
+            } else {
+                // BM25-like length-normalized term weight
+                let k1 = 1.2
+                let norm = tf * (k1 + 1.0) / (tf + k1 * (0.25 + 0.75 * (dl / 12.0)))
+                score = score + norm
+            }
+        }
+        qi = qi + 1u64
+    }
+    score
+}
+
+// ─── Table construction & index maintenance ───────────────────────────────────
+
+pub fn Table.new(name: str, cols: Vec<ColDef>, indexes: Vec<IndexDef>, fks: Vec<ForeignKeyDef>) -> Table {
+    let col_map: Map<str, u64> = Map.new()
+    let pk_cols: Vec<str> = []
+    let all_indexes: Vec<IndexDef> = []
+
+    let i: u64 = 0u64
+    while i < cols.len() {
+        col_map.insert(ascii_to_lower(cols[i].name), i)
+        if cols[i].primary_key {
+            pk_cols.push(cols[i].name.clone())
+        }
+        if cols[i].unique_key {
+            all_indexes.push(IndexDef { name: cols[i].name.clone(), kind: .Unique, cols: [cols[i].name.clone()] })
+        }
+        i = i + 1u64
+    }
+    if pk_cols.len() > 0u64 {
+        all_indexes.push(IndexDef { name: "PRIMARY", kind: .Primary, cols: pk_cols })
+    }
+    let j: u64 = 0u64
+    while j < indexes.len() {
+        all_indexes.push(indexes[j].clone())
+        j = j + 1u64
+    }
+
+    let pk_int_col: Option<u64> = .None
+    let built_idxs: Vec<TableIndex> = []
+    let built_ft: Vec<FulltextIndex> = []
+
+    let k: u64 = 0u64
+    while k < all_indexes.len() {
+        let def = all_indexes[k].clone()
+        let cidxs: Vec<u64> = []
+        let ci: u64 = 0u64
+        while ci < def.cols.len() {
+            if col_map.lookup(ascii_to_lower(def.cols[ci])) is .Some(idx) {
+                cidxs.push(idx)
+            }
+            ci = ci + 1u64
+        }
+        if def.kind == .Fulltext {
+            built_ft.push(FulltextIndex.new(def.name, cidxs))
+        } else {
+            if def.kind == .Primary && cidxs.len() == 1u64 {
+                let cty = cols[cidxs[0]].ty
+                if cty == .Int || cty == .BigInt || cty == .SmallInt || cty == .TinyInt {
+                    pk_int_col = .Some(cidxs[0])
+                }
+            }
+            built_idxs.push(TableIndex { def, col_idxs: cidxs, entries: Map.new() })
+        }
+        k = k + 1u64
+    }
+
+    Table {
+        name: name.clone(),
+        cols: cols.clone(),
+        col_map,
+        rows: [],
+        free_slots: [],
+        live_count: 0u64,
+        auto_inc: 1,
+        pk_int_col,
+        pk_int_idx: Map.new(),
+        indexes: built_idxs,
+        fulltext: built_ft,
+        foreign_keys: fks.clone(),
+    }
+}
+
+pub fn Table.col_index(t: Table, name: str) -> Option<u64> {
+    t.col_map.lookup(ascii_to_lower(name))
+}
+
+priv fn extract_key_vals(vals: [Value], col_idxs: [u64]) -> (Vec<Value>, bool) {
+    let out: Vec<Value> = Vec.with_capacity(col_idxs.len)
+    let has_null = false
+    let i: u64 = 0u64
+    while i < col_idxs.len {
+        let ci = col_idxs[i]
+        if ci < vals.len {
+            if Value.is_null(vals[ci]) { has_null = true }
+            out.push(vals[ci].clone())
+        } else {
+            has_null = true
+            out.push(.Null)
+        }
+        i = i + 1u64
+    }
+    (out, has_null)
+}
+
+pub fn Table.check_unique(t: Table, vals: [Value], skip_row_id: Option<u64>) -> Option<u64> fails { DbError } {
+    // Fast path for integer PK
+    if t.pk_int_col is .Some(pk_ci) {
+        if pk_ci < vals.len {
+            if Value.as_i64(vals[pk_ci]) is .Some(pk_val) {
+                if t.pk_int_idx.lookup(pk_val) is .Some(existing) {
+                    let is_self = if skip_row_id is .Some(sr) { sr == existing } else { false }
+                    if !is_self {
+                        return .Some(existing)
+                    }
+                }
+            }
+        }
+    }
+    let ii: u64 = 0u64
+    while ii < t.indexes.len() {
+        let idx_kind = t.indexes[ii].def.kind
+        if idx_kind == .Primary || idx_kind == .Unique {
+            let kv = extract_key_vals(vals, t.indexes[ii].col_idxs.view_of())
+            // In MySQL, NULL values in a UNIQUE index do not conflict with other NULLs
+            if idx_kind == .Primary || !kv.1 {
+                let key = encode_index_key(kv.0.view_of())
+                if t.indexes[ii].entries.get_view(key) is .Some(rids) {
+                    let ri: u64 = 0u64
+                    while ri < rids.len() {
+                        let existing = rids[ri]
+                        let is_self = if skip_row_id is .Some(sr) { sr == existing } else { false }
+                        if !is_self {
+                            return .Some(existing)
+                        }
+                        ri = ri + 1u64
+                    }
+                }
+            }
+        }
+        ii = ii + 1u64
+    }
+    .None
+}
+
+pub fn Table.index_row_add(mut t: Table, row_id: u64, vals: [Value]) {
+    if t.pk_int_col is .Some(pk_ci) {
+        if pk_ci < vals.len {
+            if Value.as_i64(vals[pk_ci]) is .Some(pk_val) {
+                t.pk_int_idx.insert(pk_val, row_id)
+            }
+        }
+    }
+    let ii: u64 = 0u64
+    while ii < t.indexes.len() {
+        let kv = extract_key_vals(vals, t.indexes[ii].col_idxs.view_of())
+        let key = encode_index_key(kv.0.view_of())
+        let list = t.indexes[ii].entries.remove(key) ?? []
+        list.push(row_id)
+        t.indexes[ii].entries.insert(move key, move list)
+        ii = ii + 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < t.fulltext.len() {
+        t.fulltext[fi].add_row(row_id, vals)
+        fi = fi + 1u64
+    }
+}
+
+pub fn Table.index_row_remove(mut t: Table, row_id: u64, vals: [Value]) {
+    if t.pk_int_col is .Some(pk_ci) {
+        if pk_ci < vals.len {
+            if Value.as_i64(vals[pk_ci]) is .Some(pk_val) {
+                let _ = t.pk_int_idx.remove(pk_val)
+            }
+        }
+    }
+    let ii: u64 = 0u64
+    while ii < t.indexes.len() {
+        let kv = extract_key_vals(vals, t.indexes[ii].col_idxs.view_of())
+        let key = encode_index_key(kv.0.view_of())
+        if t.indexes[ii].entries.remove(key) is .Some(list) {
+            let kept: Vec<u64> = []
+            let li: u64 = 0u64
+            while li < list.len() {
+                if list[li] != row_id { kept.push(list[li]) }
+                li = li + 1u64
+            }
+            if kept.len() > 0u64 {
+                t.indexes[ii].entries.insert(move key, move kept)
+            }
+        }
+        ii = ii + 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < t.fulltext.len() {
+        t.fulltext[fi].remove_row(row_id, vals)
+        fi = fi + 1u64
+    }
+}
+
+pub fn Table.insert_row_direct(mut t: Table, move vals: Vec<Value>) -> u64 {
+    // Update auto_inc if any auto_increment column has a value >= auto_inc
+    let ci: u64 = 0u64
+    while ci < t.cols.len() {
+        if t.cols[ci].auto_increment && ci < vals.len() {
+            if Value.as_i64(vals[ci]) is .Some(v) {
+                if v >= t.auto_inc { t.auto_inc = v + 1 }
+            }
+        }
+        ci = ci + 1u64
+    }
+    let row_id: u64 = if t.free_slots.len() > 0u64 {
+        let slot = t.free_slots.pop() ?? t.rows.len()
+        t.rows[slot] = RowSlot { alive: true, vals: vals.clone() }
+        slot
+    } else {
+        let slot = t.rows.len()
+        t.rows.push(RowSlot { alive: true, vals: vals.clone() })
+        slot
+    }
+    t.live_count = t.live_count + 1u64
+    t.index_row_add(row_id, vals.view_of())
+    row_id
+}
+
+pub fn Table.update_row_direct(mut t: Table, row_id: u64, move new_vals: Vec<Value>) {
+    if row_id >= t.rows.len() || !t.rows[row_id].alive { return }
+    let old_vals = t.rows[row_id].vals.clone()
+    t.index_row_remove(row_id, old_vals.view_of())
+    t.rows[row_id].vals = new_vals.clone()
+    t.index_row_add(row_id, new_vals.view_of())
+}
+
+pub fn Table.delete_row_direct(mut t: Table, row_id: u64) {
+    if row_id >= t.rows.len() || !t.rows[row_id].alive { return }
+    let old_vals = t.rows[row_id].vals.clone()
+    t.index_row_remove(row_id, old_vals.view_of())
+    t.rows[row_id] = RowSlot { alive: false, vals: [] }
+    t.free_slots.push(row_id)
+    if t.live_count > 0u64 { t.live_count = t.live_count - 1u64 }
+}
+
+pub fn Table.truncate(mut t: Table) {
+    t.rows.clear()
+    t.free_slots.clear()
+    t.live_count = 0u64
+    t.auto_inc = 1
+    t.pk_int_idx = Map.new()
+    let ii: u64 = 0u64
+    while ii < t.indexes.len() {
+        t.indexes[ii].entries = Map.new()
+        ii = ii + 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < t.fulltext.len() {
+        t.fulltext[fi] = FulltextIndex.new(t.fulltext[fi].name.clone(), t.fulltext[fi].col_idxs.clone())
+        fi = fi + 1u64
+    }
+}
+
+// Fast equality index lookup: returns Some(row_ids) if an index matches `col_idx == val`, else None.
+pub fn Table.lookup_by_col(t: Table, col_idx: u64, val: Value) -> Option<Vec<u64>> {
+    // O(1) integer PK fast path!
+    if t.pk_int_col is .Some(pk_ci) {
+        if pk_ci == col_idx {
+            if Value.as_i64(val) is .Some(n) {
+                if t.pk_int_idx.lookup(n) is .Some(rid) {
+                    return .Some([rid])
+                }
+                return .Some([])
+            }
+        }
+    }
+    let ii: u64 = 0u64
+    while ii < t.indexes.len() {
+        if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == col_idx {
+            let key = encode_index_key([val.clone()])
+            if t.indexes[ii].entries.get_view(key) is .Some(rids) {
+                return .Some(rids.to_owned())
+            }
+            return .Some([])
+        }
+        ii = ii + 1u64
+    }
+    .None
+}
+
+// ─── Row-Level Lock Manager with Wait-For Deadlock Detection ──────────────────
+
+pub struct LockManager {
+    pub row_locks: Map<str, u64>,      // lock_key -> owner tx_id
+    pub tx_held: Map<u64, Vec<str>>,   // tx_id -> held lock keys
+    pub wait_for: Map<u64, u64>,       // waiter tx_id -> holder tx_id
+}
+
+pub fn LockManager.new() -> LockManager {
+    LockManager {
+        row_locks: Map.new(),
+        tx_held: Map.new(),
+        wait_for: Map.new(),
+    }
+}
+
+pub fn make_row_lock_key(db: str, table: str, row_id: u64) -> str {
+    "${ascii_to_lower(db)}.${ascii_to_lower(table)}:$row_id"
+}
+
+@derive(Copy, Eq)
+pub enum LockAcquireResult {
+    Acquired,
+    Blocked(u64), // holder tx_id
+    Deadlock,
+}
+
+pub fn LockManager.try_acquire(mut lm: LockManager, tx_id: u64, key: str) -> LockAcquireResult {
+    if lm.row_locks.lookup(key) is .Some(holder) {
+        if holder == tx_id {
+            let _ = lm.wait_for.remove(tx_id)
+            return .Acquired
+        }
+        // Check wait-for graph for cycle: walk from holder -> ... -> tx_id
+        let cur = holder
+        let hops: u64 = 0u64
+        while hops < 64u64 {
+            if cur == tx_id {
+                return .Deadlock
+            }
+            if lm.wait_for.lookup(cur) is .Some(nxt) {
+                cur = nxt
+                hops = hops + 1u64
+            } else {
+                break
+            }
+        }
+        lm.wait_for.insert(tx_id, holder)
+        return .Blocked(holder)
+    }
+    let _ = lm.wait_for.remove(tx_id)
+    lm.row_locks.insert(key.clone(), tx_id)
+    let held = lm.tx_held.remove(tx_id) ?? []
+    held.push(key.clone())
+    lm.tx_held.insert(tx_id, move held)
+    .Acquired
+}
+
+pub fn LockManager.clear_wait(mut lm: LockManager, tx_id: u64) {
+    let _ = lm.wait_for.remove(tx_id)
+}
+
+pub fn LockManager.release_all(mut lm: LockManager, tx_id: u64) {
+    let _ = lm.wait_for.remove(tx_id)
+    if lm.tx_held.remove(tx_id) is .Some(held) {
+        let i: u64 = 0u64
+        while i < held.len() {
+            if lm.row_locks.lookup(held[i]) is .Some(owner) {
+                if owner == tx_id {
+                    let _ = lm.row_locks.remove(held[i])
+                }
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+// ─── Per-Transaction Write-Buffer Overlay ─────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum TxOpKind {
+    Insert,
+    Update,
+    Delete,
+}
+
+pub struct TxOp {
+    pub kind: TxOpKind,
+    pub db: str,
+    pub table: str,
+    pub row_id: u64,
+    pub vals: Vec<Value>,
+}
+
+pub struct SavepointMark {
+    pub name: str,
+    pub op_len: u64,
+}
+
+pub struct TxOverlay {
+    pub active: bool,
+    pub tx_id: u64,
+    pub ops: Vec<TxOp>,
+    pub savepoints: Vec<SavepointMark>,
+    pub next_temp_row_id: u64,
+}
+
+pub const TEMP_ROW_BASE: u64 = 0x8000_0000_0000_0000u64;
+
+pub fn TxOverlay.new() -> TxOverlay {
+    TxOverlay {
+        active: false,
+        tx_id: 0u64,
+        ops: [],
+        savepoints: [],
+        next_temp_row_id: TEMP_ROW_BASE,
+    }
+}
+
+pub fn TxOverlay.begin(mut tx: TxOverlay, tx_id: u64) {
+    tx.active = true
+    tx.tx_id = tx_id
+    tx.ops.clear()
+    tx.savepoints.clear()
+    tx.next_temp_row_id = TEMP_ROW_BASE
+}
+
+pub fn TxOverlay.reset(mut tx: TxOverlay) {
+    tx.active = false
+    tx.tx_id = 0u64
+    tx.ops.clear()
+    tx.savepoints.clear()
+    tx.next_temp_row_id = TEMP_ROW_BASE
+}
+
+pub fn TxOverlay.alloc_temp_id(mut tx: TxOverlay) -> u64 {
+    let id = tx.next_temp_row_id
+    tx.next_temp_row_id = tx.next_temp_row_id + 1u64
+    id
+}
+
+pub fn TxOverlay.savepoint(mut tx: TxOverlay, name: str) {
+    tx.savepoints.push(SavepointMark { name: ascii_to_lower(name), op_len: tx.ops.len() })
+}
+
+pub fn TxOverlay.rollback_to(mut tx: TxOverlay, name: str) -> bool {
+    let low = ascii_to_lower(name)
+    let i = tx.savepoints.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if tx.savepoints[i].name == low {
+            let target_len = tx.savepoints[i].op_len
+            tx.ops.truncate(target_len)
+            tx.savepoints.truncate(i + 1u64)
+            return true
+        }
+    }
+    false
+}
+
+// ─── Session & Engine State ───────────────────────────────────────────────────
+
+pub struct PreparedStmt {
+    pub id: u32,
+    pub sql: str,
+    pub stmt: Stmt,
+    pub param_count: u64,
+}
+
+pub struct Session {
+    pub conn_id: u64,
+    pub current_db: str,
+    pub autocommit: bool,
+    pub fk_checks: bool,
+    pub lock_wait_timeout_ms: u64,
+    pub max_statement_time_ms: u64,
+    pub last_insert_id: u64,
+    pub affected_rows: u64,
+    pub found_rows: u64,
+    pub user_vars: Map<str, Value>,
+    pub tx: TxOverlay,
+    pub prepared: Map<u32, PreparedStmt>,
+    pub next_stmt_id: u32,
+}
+
+pub fn Session.new(conn_id: u64, default_db: str) -> Session {
+    Session {
+        conn_id,
+        current_db: default_db.clone(),
+        autocommit: true,
+        fk_checks: true,
+        lock_wait_timeout_ms: 5000u64,
+        max_statement_time_ms: 0u64,
+        last_insert_id: 0u64,
+        affected_rows: 0u64,
+        found_rows: 0u64,
+        user_vars: Map.new(),
+        tx: TxOverlay.new(),
+        prepared: Map.new(),
+        next_stmt_id: 1u32,
+    }
+}
+
+pub struct Engine {
+    pub dbs: Map<str, Database>,
+    pub locks: LockManager,
+    pub next_tx_id: u64,
+    pub data_dir: str,
+    pub wal_path: str,
+    pub no_fsync: bool,
+    pub wal_writes: u64,
+}
+
+pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
+    let dbs: Map<str, Database> = Map.new()
+    dbs.insert("default", Database { name: "default", tables: Map.new(), views: Map.new() })
+    let wal_path = if data_dir.is_empty() { "" } else { std.path.join(data_dir, "blooddb.wal") }
+    Engine {
+        dbs,
+        locks: LockManager.new(),
+        next_tx_id: 1u64,
+        data_dir: data_dir.clone(),
+        wal_path,
+        no_fsync,
+        wal_writes: 0u64,
+    }
+}
+
+pub fn Engine.alloc_tx_id(mut eng: Engine) -> u64 {
+    let id = eng.next_tx_id
+    eng.next_tx_id = eng.next_tx_id + 1u64
+    id
+}
+
+pub fn Engine.ensure_db(mut eng: Engine, name: str) {
+    let low = ascii_to_lower(name)
+    if !eng.dbs.contains(low) {
+        eng.dbs.insert(low.clone(), Database { name: low, tables: Map.new(), views: Map.new() })
+    }
+}
+
+test "storage table indexes fulltext and deadlock detection" {
+    let cols: Vec<ColDef> = [
+        ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+        ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(255)", nullable: false, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+    ]
+    let idxs: Vec<IndexDef> = [IndexDef { name: "ft_name", kind: .Fulltext, cols: ["name"] }]
+    let tbl = Table.new("products", cols, idxs, [])
+    let r0_vals: Vec<Value> = [.Int(1), .Text("Grilled Chicken Burger")]
+    let r1_vals: Vec<Value> = [.Int(2), .Text("Fresh Orange Juice")]
+    let r0 = tbl.insert_row_direct(move r0_vals)
+    let r1 = tbl.insert_row_direct(move r1_vals)
+    assert r0 == 0u64 && r1 == 1u64
+    let found = tbl.lookup_by_col(0u64, .Int(2)) ?? []
+    assert found.len() == 1u64 && found[0] == 1u64
+    assert ft_score_text("Grilled Chicken Burger", "chicken burger", false) > 0.0
+    assert ft_score_text("Fresh Orange Juice", "chicken burger", false) == 0.0
+
+    // Deadlock detection: tx1 holds A, tx2 holds B, tx1 waits on B, tx2 asks for A -> Deadlock!
+    let lm = LockManager.new()
+    assert lm.try_acquire(1u64, "db.t:1") == .Acquired
+    assert lm.try_acquire(2u64, "db.t:2") == .Acquired
+    assert lm.try_acquire(1u64, "db.t:2") == .Blocked(2u64)
+    assert lm.try_acquire(2u64, "db.t:1") == .Deadlock
+    lm.release_all(1u64)
+    lm.release_all(2u64)
+}

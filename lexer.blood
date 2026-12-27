@@ -1,0 +1,326 @@
+// High-speed SQL lexer for MySQL/MariaDB dialect.
+namespace blooddb;
+
+@derive(Eq, Copy)
+pub enum TokKind {
+    Ident,
+    QuotedIdent,
+    Str,
+    IntLit,
+    DecLit,
+    HexLit,
+    Var,      // @name
+    SysVar,   // @@name
+    Question, // ?
+    LParen,
+    RParen,
+    Comma,
+    Semi,
+    Dot,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Eq,
+    Neq,      // != or <>
+    NullSafeEq, // <=>
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Bang,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    AndAnd,   // &&
+    OrOr,     // ||
+    Assign,   // :=
+    Arrow,    // ->
+    Arrow2,   // ->>
+    Eof,
+}
+
+@derive(Eq)
+pub struct Token {
+    pub kind: TokKind,
+    pub text: str,
+    pub pos: u64,
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 36u8 || c >= 128u8
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn is_hex(c: u8) -> bool {
+    is_digit(c) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8
+}
+
+pub fn tokenize(sql: str) -> Vec<Token> {
+    let b: [u8] = sql
+    let n = b.len
+    let i: u64 = 0u64
+    let out: Vec<Token> = Vec.with_capacity(n / 4u64 + 8u64)
+
+    while i < n {
+        let c = b[i]
+        if is_space(c) {
+            i = i + 1u64
+            continue
+        }
+        // Line comments: -- ... or # ...
+        if c == 35u8 { // '#'
+            while i < n && b[i] != 10u8 { i = i + 1u64 }
+            continue
+        }
+        if c == 45u8 && i + 1u64 < n && b[i + 1u64] == 45u8 {
+            // MySQL requires whitespace or EOF after --, or just treat -- as comment
+            if i + 2u64 >= n || is_space(b[i + 2u64]) || b[i + 2u64] == 45u8 {
+                while i < n && b[i] != 10u8 { i = i + 1u64 }
+                continue
+            }
+        }
+        // Block comment /* ... */ or conditional comment /*!50000 ... */
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            i = i + 2u64
+            if i < n && b[i] == 33u8 {
+                // Conditional comment: skip version digits and let inner tokens lex normally
+                i = i + 1u64
+                while i < n && is_digit(b[i]) { i = i + 1u64 }
+                continue
+            }
+            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) {
+                i = i + 1u64
+            }
+            if i + 1u64 < n { i = i + 2u64 } else { i = n }
+            continue
+        }
+        // Stray closing */ from conditional comment
+        if c == 42u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            i = i + 2u64
+            continue
+        }
+
+        let start = i
+
+        // Backtick-quoted identifier
+        if c == 96u8 {
+            i = i + 1u64
+            let buf = std.bytes.Bytes.with_capacity(24u64)
+            while i < n {
+                if b[i] == 96u8 {
+                    if i + 1u64 < n && b[i + 1u64] == 96u8 {
+                        buf.push_byte(96u8)
+                        i = i + 2u64
+                    } else {
+                        i = i + 1u64
+                        break
+                    }
+                } else {
+                    buf.push_byte(b[i])
+                    i = i + 1u64
+                }
+            }
+            let txt = buf.to_str() ?? ""
+            out.push(Token { kind: .QuotedIdent, text: txt, pos: start })
+            continue
+        }
+
+        // String literal '...' or "..."
+        if c == 39u8 || c == 34u8 {
+            let quote = c
+            i = i + 1u64
+            let buf = std.bytes.Bytes.with_capacity(32u64)
+            while i < n {
+                let ch = b[i]
+                if ch == 92u8 && i + 1u64 < n { // backslash escape
+                    let nxt = b[i + 1u64]
+                    if nxt == 110u8 { buf.push_byte(10u8) }
+                    else if nxt == 114u8 { buf.push_byte(13u8) }
+                    else if nxt == 116u8 { buf.push_byte(9u8) }
+                    else if nxt == 48u8 { buf.push_byte(0u8) }
+                    else if nxt == 92u8 { buf.push_byte(92u8) }
+                    else if nxt == 39u8 { buf.push_byte(39u8) }
+                    else if nxt == 34u8 { buf.push_byte(34u8) }
+                    else { buf.push_byte(nxt) }
+                    i = i + 2u64
+                } else if ch == quote {
+                    if i + 1u64 < n && b[i + 1u64] == quote {
+                        buf.push_byte(quote)
+                        i = i + 2u64
+                    } else {
+                        i = i + 1u64
+                        break
+                    }
+                } else {
+                    buf.push_byte(ch)
+                    i = i + 1u64
+                }
+            }
+            let txt = buf.to_str() ?? ""
+            out.push(Token { kind: .Str, text: txt, pos: start })
+            continue
+        }
+
+        // Variables @name or @@name
+        if c == 64u8 {
+            let is_sys = i + 1u64 < n && b[i + 1u64] == 64u8
+            i = if is_sys { i + 2u64 } else { i + 1u64 }
+            let vs = i
+            while i < n && (is_ident_cont(b[i]) || b[i] == 46u8) {
+                i = i + 1u64
+            }
+            let txt = std.text.from_utf8_slice(b[vs..i]) ?? ""
+            let k = if is_sys { TokKind.SysVar } else { TokKind.Var }
+            out.push(Token { kind: k, text: txt, pos: start })
+            continue
+        }
+
+        // Hex literal X'...' or x'...'
+        if (c == 88u8 || c == 120u8) && i + 1u64 < n && b[i + 1u64] == 39u8 {
+            i = i + 2u64
+            let hs = i
+            while i < n && b[i] != 39u8 { i = i + 1u64 }
+            let txt = std.text.from_utf8_slice(b[hs..i]) ?? ""
+            if i < n { i = i + 1u64 }
+            out.push(Token { kind: .HexLit, text: txt, pos: start })
+            continue
+        }
+
+        // Number literal (int, decimal, or 0x hex)
+        if is_digit(c) || (c == 46u8 && i + 1u64 < n && is_digit(b[i + 1u64])) {
+            if c == 48u8 && i + 1u64 < n && (b[i + 1u64] == 120u8 || b[i + 1u64] == 88u8) {
+                i = i + 2u64
+                let hs = i
+                while i < n && is_hex(b[i]) { i = i + 1u64 }
+                let txt = std.text.from_utf8_slice(b[hs..i]) ?? ""
+                out.push(Token { kind: .HexLit, text: txt, pos: start })
+                continue
+            }
+            let is_dec = false
+            while i < n && is_digit(b[i]) { i = i + 1u64 }
+            if i < n && b[i] == 46u8 {
+                is_dec = true
+                i = i + 1u64
+                while i < n && is_digit(b[i]) { i = i + 1u64 }
+            }
+            if i < n && (b[i] == 101u8 || b[i] == 69u8) {
+                is_dec = true
+                i = i + 1u64
+                if i < n && (b[i] == 43u8 || b[i] == 45u8) { i = i + 1u64 }
+                while i < n && is_digit(b[i]) { i = i + 1u64 }
+            }
+            let txt = std.text.from_utf8_slice(b[start..i]) ?? "0"
+            let k = if is_dec { TokKind.DecLit } else { TokKind.IntLit }
+            out.push(Token { kind: k, text: txt, pos: start })
+            continue
+        }
+
+        // Identifier or keyword
+        if is_ident_start(c) {
+            i = i + 1u64
+            while i < n && is_ident_cont(b[i]) { i = i + 1u64 }
+            let txt = std.text.from_utf8_slice(b[start..i]) ?? ""
+            out.push(Token { kind: .Ident, text: txt, pos: start })
+            continue
+        }
+
+        // Multi-char and single-char operators
+        i = i + 1u64
+        if c == 63u8 { out.push(Token { kind: .Question, text: "?", pos: start }) }
+        else if c == 40u8 { out.push(Token { kind: .LParen, text: "(", pos: start }) }
+        else if c == 41u8 { out.push(Token { kind: .RParen, text: ")", pos: start }) }
+        else if c == 44u8 { out.push(Token { kind: .Comma, text: ",", pos: start }) }
+        else if c == 59u8 { out.push(Token { kind: .Semi, text: ";", pos: start }) }
+        else if c == 46u8 { out.push(Token { kind: .Dot, text: ".", pos: start }) }
+        else if c == 43u8 { out.push(Token { kind: .Plus, text: "+", pos: start }) }
+        else if c == 42u8 { out.push(Token { kind: .Star, text: "*", pos: start }) }
+        else if c == 47u8 { out.push(Token { kind: .Slash, text: "/", pos: start }) }
+        else if c == 37u8 { out.push(Token { kind: .Percent, text: "%", pos: start }) }
+        else if c == 61u8 { out.push(Token { kind: .Eq, text: "=", pos: start }) }
+        else if c == 94u8 { out.push(Token { kind: .Caret, text: "^", pos: start }) }
+        else if c == 126u8 { out.push(Token { kind: .Tilde, text: "~", pos: start }) }
+        else if c == 45u8 {
+            if i < n && b[i] == 62u8 {
+                if i + 1u64 < n && b[i + 1u64] == 62u8 {
+                    i = i + 2u64
+                    out.push(Token { kind: .Arrow2, text: "->>", pos: start })
+                } else {
+                    i = i + 1u64
+                    out.push(Token { kind: .Arrow, text: "->", pos: start })
+                }
+            } else {
+                out.push(Token { kind: .Minus, text: "-", pos: start })
+            }
+        } else if c == 60u8 {
+            if i < n && b[i] == 61u8 {
+                if i + 1u64 < n && b[i + 1u64] == 62u8 {
+                    i = i + 2u64
+                    out.push(Token { kind: .NullSafeEq, text: "<=>", pos: start })
+                } else {
+                    i = i + 1u64
+                    out.push(Token { kind: .Le, text: "<=", pos: start })
+                }
+            } else if i < n && b[i] == 62u8 {
+                i = i + 1u64
+                out.push(Token { kind: .Neq, text: "<>", pos: start })
+            } else {
+                out.push(Token { kind: .Lt, text: "<", pos: start })
+            }
+        } else if c == 62u8 {
+            if i < n && b[i] == 61u8 {
+                i = i + 1u64
+                out.push(Token { kind: .Ge, text: ">=", pos: start })
+            } else {
+                out.push(Token { kind: .Gt, text: ">", pos: start })
+            }
+        } else if c == 33u8 {
+            if i < n && b[i] == 61u8 {
+                i = i + 1u64
+                out.push(Token { kind: .Neq, text: "!=", pos: start })
+            } else {
+                out.push(Token { kind: .Bang, text: "!", pos: start })
+            }
+        } else if c == 38u8 {
+            if i < n && b[i] == 38u8 {
+                i = i + 1u64
+                out.push(Token { kind: .AndAnd, text: "&&", pos: start })
+            } else {
+                out.push(Token { kind: .Amp, text: "&", pos: start })
+            }
+        } else if c == 124u8 {
+            if i < n && b[i] == 124u8 {
+                i = i + 1u64
+                out.push(Token { kind: .OrOr, text: "||", pos: start })
+            } else {
+                out.push(Token { kind: .Pipe, text: "|", pos: start })
+            }
+        } else if c == 58u8 && i < n && b[i] == 61u8 {
+            i = i + 1u64
+            out.push(Token { kind: .Assign, text: ":=", pos: start })
+        }
+    }
+
+    out.push(Token { kind: .Eof, text: "", pos: n })
+    out
+}
+
+test "lexer basic sql" {
+    let toks = tokenize("SELECT `id`, price * 1.16 FROM orders WHERE status != 'void' AND id = ? -- note\n")
+    assert toks.len() >= 14u64
+    assert toks[0].text == "SELECT"
+    assert toks[1].kind == .QuotedIdent && toks[1].text == "id"
+}

@@ -1,0 +1,2700 @@
+// SQL Execution Engine: DDL, DML, transactions, row-level locking, WAL recovery,
+// index-accelerated queries, joins, aggregates, FULLTEXT, generated columns, and FK enforcement.
+namespace blooddb;
+
+pub struct ResultCol {
+    pub name: str,
+    pub table: str,
+    pub col_type: ColType,
+}
+
+pub enum ExecResult {
+    Ok { affected_rows: u64, last_insert_id: u64, info: str },
+    Rows { cols: Vec<ResultCol>, rows: Vec<Vec<Value>> },
+    Err { code: u16, sqlstate: str, msg: str },
+}
+
+// ─── WAL Recovery ─────────────────────────────────────────────────────────────
+
+pub fn recover_from_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let records = wal_read_all(eng.wal_path)
+    let sess = Session.new(0u64, "")
+    let applied: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < records.len() {
+        match records[ri] {
+            .Ddl { db, sql } => {
+                sess.current_db = db.clone()
+                if !db.is_empty() { let _ = eng.ensure_db(db) }
+                let _ = execute_sql_internal(mut eng, mut sess, sql, [], false)
+                applied = applied + 1u64
+            }
+            .Commit(ops) => {
+                apply_committed_ops_direct(mut eng, ops)
+                applied = applied + 1u64
+            }
+        }
+        ri = ri + 1u64
+    }
+    applied
+}
+
+priv fn apply_committed_ops_direct(mut eng: Engine, ops: [TxOp]) {
+    let i: u64 = 0u64
+    while i < ops.len {
+        let op = ops[i]
+        let db_k = ascii_to_lower(op.db)
+        let tbl_k = ascii_to_lower(op.table)
+        if eng.dbs.remove(db_k) is .Some(d) {
+            if d.tables.remove(tbl_k) is .Some(t) {
+                match op.kind {
+                    .Insert => { let _ = t.insert_row_direct(op.vals.clone()) }
+                    .Update => { let _ = t.update_row_direct(op.row_id, op.vals.clone()) }
+                    .Delete => { t.delete_row_direct(op.row_id) }
+                }
+                d.tables.insert(tbl_k, move t)
+            }
+            eng.dbs.insert(db_k, move d)
+        }
+        i = i + 1u64
+    }
+}
+
+// ─── Public entry point ───────────────────────────────────────────────────────
+
+pub fn execute_sql(
+    mut eng: Engine,
+    mut sess: Session,
+    sql: str,
+    params: [Value],
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
+    execute_sql_internal(mut eng, mut sess, sql, params, true)
+}
+
+priv fn execute_sql_internal(
+    mut eng: Engine,
+    mut sess: Session,
+    sql: str,
+    params: [Value],
+    log_wal: bool,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
+    let trimmed = sql.trim()
+    if trimmed.is_empty() || trimmed == ";" {
+        return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+    }
+    let stmt = parse_sql(trimmed) catch {
+        e => return .Err { code: 1064u16, sqlstate: "42000", msg: "SQL parse error at ${e.pos}: ${e.msg}" }
+    }
+    execute_stmt(mut eng, mut sess, stmt, trimmed, params, log_wal)
+}
+
+pub fn execute_stmt(
+    mut eng: Engine,
+    mut sess: Session,
+    stmt: Stmt,
+    raw_sql: str,
+    params: [Value],
+    log_wal: bool,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
+    match stmt {
+        .Noop => .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" },
+
+        .DoExpr(_) => .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" },
+
+        .UseDb(db) => {
+            let k = ascii_to_lower(db)
+            if !eng.dbs.contains(k) {
+                return .Err { code: 1049u16, sqlstate: "42000", msg: "Unknown database '$db'" }
+            }
+            sess.current_db = k
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .CreateDb { name, if_not_exists } => {
+            let k = ascii_to_lower(name)
+            if eng.dbs.contains(k) {
+                if if_not_exists {
+                    return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+                }
+                return .Err { code: 1007u16, sqlstate: "HY000", msg: "Can't create database '$name'; database exists" }
+            }
+            let _ = eng.ensure_db(k)
+            if log_wal { wal_log_ddl(mut eng, sess.current_db, raw_sql) }
+            .Ok { affected_rows: 1u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .DropDb { name, if_exists } => {
+            let k = ascii_to_lower(name)
+            if eng.dbs.remove(k) is .None {
+                if if_exists { return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" } }
+                return .Err { code: 1008u16, sqlstate: "HY000", msg: "Can't drop database '$name'; database doesn't exist" }
+            }
+            if sess.current_db == k { sess.current_db = "" }
+            if log_wal { wal_log_ddl(mut eng, sess.current_db, raw_sql) }
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .CreateTable { db, name, if_not_exists, cols, indexes, foreign_keys, .. } => {
+            let target_db = resolve_db(db, sess)
+            if target_db.is_empty() {
+                return .Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" }
+            }
+            let _ = eng.ensure_db(target_db)
+            let tbl_k = ascii_to_lower(name)
+            if eng.dbs.remove(target_db) is .Some(d) {
+                if d.tables.contains(tbl_k) {
+                    eng.dbs.insert(target_db.clone(), move d)
+                    if if_not_exists {
+                        return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+                    }
+                    return .Err { code: 1050u16, sqlstate: "42S01", msg: "Table '$name' already exists" }
+                }
+                let t = Table.new(name.clone(), cols.clone(), indexes.clone(), foreign_keys.clone())
+                d.tables.insert(tbl_k, move t)
+                eng.dbs.insert(target_db.clone(), move d)
+            }
+            if log_wal { wal_log_ddl(mut eng, target_db, raw_sql) }
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .CreateView { db, name, query, .. } => {
+            let target_db = resolve_db(db, sess)
+            if target_db.is_empty() {
+                return .Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" }
+            }
+            let _ = eng.ensure_db(target_db)
+            let vk = ascii_to_lower(name)
+            if eng.dbs.remove(target_db) is .Some(d) {
+                d.views.insert(vk, ViewDef { name: name.clone(), query: query.clone() })
+                eng.dbs.insert(target_db.clone(), move d)
+            }
+            if log_wal { wal_log_ddl(mut eng, target_db, raw_sql) }
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .DropView { db, name, if_exists } => {
+            let target_db = resolve_db(db, sess)
+            let vk = ascii_to_lower(name)
+            let removed = false
+            if eng.dbs.remove(target_db) is .Some(d) {
+                if d.views.remove(vk) is .Some(_) { removed = true }
+                eng.dbs.insert(target_db.clone(), move d)
+            }
+            if !removed && !if_exists {
+                return .Err { code: 1051u16, sqlstate: "42S02", msg: "Unknown view '$name'" }
+            }
+            if log_wal { wal_log_ddl(mut eng, target_db, raw_sql) }
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .CreateTableLike { db, name, if_not_exists, src_db, src_table } => {
+            let sdb = resolve_db(src_db, sess)
+            let stbl = ascii_to_lower(src_table)
+            let src_cols: Vec<ColDef> = []
+            let src_idxs: Vec<IndexDef> = []
+            let src_fks: Vec<ForeignKeyDef> = []
+            let found_src = false
+            if eng.dbs.get_view(sdb) is .Some(sd) {
+                if sd.tables.get_view(stbl) is .Some(st) {
+                    src_cols = st.cols.clone()
+                    let ii: u64 = 0u64
+                    while ii < st.indexes.len() { src_idxs.push(st.indexes[ii].def.clone()); ii = ii + 1u64 }
+                    let fi: u64 = 0u64
+                    while fi < st.fulltext.len() {
+                        let ft_cols: Vec<str> = []
+                        let ci: u64 = 0u64
+                        while ci < st.fulltext[fi].col_idxs.len() {
+                            let cidx = st.fulltext[fi].col_idxs[ci]
+                            if cidx < st.cols.len() { ft_cols.push(st.cols[cidx].name.clone()) }
+                            ci = ci + 1u64
+                        }
+                        src_idxs.push(IndexDef { name: st.fulltext[fi].name.clone(), kind: .Fulltext, cols: ft_cols })
+                        fi = fi + 1u64
+                    }
+                    src_fks = st.foreign_keys.clone()
+                    found_src = true
+                }
+            }
+            if !found_src {
+                return .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$sdb.$stbl' doesn't exist" }
+            }
+            let db_k = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(name)
+            if eng.dbs.remove(db_k) is .Some(d) {
+                if d.tables.get_view(tbl_k) is .Some(_) {
+                    eng.dbs.insert(db_k.clone(), move d)
+                    if if_not_exists { return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" } }
+                    return .Err { code: 1050u16, sqlstate: "42S01", msg: "Table '$name' already exists" }
+                }
+                let tbl = Table.new(name.clone(), src_cols, src_idxs, src_fks)
+                d.tables.insert(tbl_k, move tbl)
+                eng.dbs.insert(db_k.clone(), move d)
+            } else {
+                return .Err { code: 1049u16, sqlstate: "42000", msg: "Unknown database '$db_k'" }
+            }
+            if log_wal { wal_log_ddl(mut eng, db_k, raw_sql) }
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+        .DropTable { db, names, if_exists } => {
+            let target_db = resolve_db(db, sess)
+            let ni: u64 = 0u64
+            while ni < names.len() {
+                let tbl_k = ascii_to_lower(names[ni])
+                let removed = false
+                if eng.dbs.remove(target_db) is .Some(d) {
+                    if d.tables.remove(tbl_k) is .Some(_) { removed = true }
+                    if d.views.remove(tbl_k) is .Some(_) { removed = true }
+                    eng.dbs.insert(target_db.clone(), move d)
+                }
+                if !removed && !if_exists {
+                    return .Err { code: 1051u16, sqlstate: "42S02", msg: "Unknown table '${names[ni]}'" }
+                }
+                ni = ni + 1u64
+            }
+            if log_wal { wal_log_ddl(mut eng, target_db, raw_sql) }
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .TruncateTable { db, name } => {
+            let target_db = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(name)
+            let found = false
+            if eng.dbs.remove(target_db) is .Some(d) {
+                if d.tables.remove(tbl_k) is .Some(t) {
+                    t.truncate()
+                    d.tables.insert(tbl_k, move t)
+                    found = true
+                }
+                eng.dbs.insert(target_db.clone(), move d)
+            }
+            if found {
+                if log_wal { wal_log_ddl(mut eng, target_db, raw_sql) }
+                return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+            }
+            .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$name' doesn't exist" }
+        }
+
+        .CreateIndex { db, table, def } => {
+            let target_db = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(table)
+            let found = false
+            if eng.dbs.remove(target_db) is .Some(d) {
+                if d.tables.remove(tbl_k) is .Some(t) {
+                    add_index_to_table(mut t, def.clone())
+                    d.tables.insert(tbl_k, move t)
+                    found = true
+                }
+                eng.dbs.insert(target_db.clone(), move d)
+            }
+            if found {
+                if log_wal { wal_log_ddl(mut eng, target_db, raw_sql) }
+                return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+            }
+            .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" }
+        }
+
+        .DropIndex { .. } => {
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .AlterTable { db, name, ops } => {
+            let target_db = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(name)
+            let found = false
+            if eng.dbs.remove(target_db) is .Some(d) {
+                if d.tables.remove(tbl_k) is .Some(t) {
+                    let oi: u64 = 0u64
+                    while oi < ops.len() {
+                        match ops[oi] {
+                            .AddColumn(cdef) => {
+                                let ck = ascii_to_lower(cdef.name)
+                                if !t.col_map.contains(ck) {
+                                    let idx = t.cols.len()
+                                    t.col_map.insert(ck, idx)
+                                    t.cols.push(cdef.clone())
+                                    let ri: u64 = 0u64
+                                    while ri < t.rows.len() {
+                                        if t.rows[ri].alive {
+                                            t.rows[ri].vals.push(.Null)
+                                        }
+                                        ri = ri + 1u64
+                                    }
+                                }
+                            }
+                            .ModifyColumn { old_name, col } => {
+                                let ck = ascii_to_lower(old_name)
+                                if t.col_map.lookup(ck) is .Some(ci) {
+                                    t.cols[ci] = col.clone()
+                                }
+                            }
+                            .AddIndex(idef) => {
+                                add_index_to_table(mut t, idef.clone())
+                            }
+                            .AddForeignKey(fk) => {
+                                t.foreign_keys.push(fk.clone())
+                            }
+                            _ => {}
+                        }
+                        oi = oi + 1u64
+                    }
+                    d.tables.insert(tbl_k, move t)
+                    found = true
+                }
+                eng.dbs.insert(target_db.clone(), move d)
+            }
+            if found {
+                if log_wal { wal_log_ddl(mut eng, target_db, raw_sql) }
+                return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+            }
+            .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$name' doesn't exist" }
+        }
+
+        .Begin => {
+            if sess.tx.active {
+                let _ = commit_tx(mut eng, mut sess, log_wal)
+            }
+            let tid = eng.alloc_tx_id()
+            sess.tx.begin(tid)
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .Commit => {
+            commit_tx(mut eng, mut sess, log_wal)
+        }
+
+        .Rollback => {
+            if sess.tx.active {
+                eng.locks.release_all(sess.tx.tx_id)
+                sess.tx.reset()
+            }
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .Savepoint(sp) => {
+            if sess.tx.active {
+                sess.tx.savepoint(sp)
+            }
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .RollbackTo(sp) => {
+            if sess.tx.active {
+                let _ = sess.tx.rollback_to(sp)
+            }
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .ReleaseSavepoint(_sp) => {
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .SetVars(items) => {
+            let empty = EvalRow.empty()
+            let i: u64 = 0u64
+            while i < items.len() {
+                let it = items[i]
+                let v = eval_expr(eng, sess, it.expr, empty, params)
+                let low = ascii_to_lower(it.name)
+                if it.is_user {
+                    sess.user_vars.insert(low, move v)
+                } else {
+                    if low == "autocommit" { sess.autocommit = Value.is_truthy(v) }
+                    else if low == "foreign_key_checks" { sess.fk_checks = Value.is_truthy(v) }
+                    else if low == "innodb_lock_wait_timeout" {
+                        let s = Value.as_i64(v) ?? 50
+                        sess.lock_wait_timeout_ms = (if s < 0 { 0 } else { s }).to_u64() * 1000u64
+                    } else if low == "max_statement_time" {
+                        let s = Value.as_f64(v) ?? 0.0
+                        sess.max_statement_time_ms = (if s < 0.0 { 0.0 } else { s * 1000.0 }).to_u64()
+                    }
+                }
+                i = i + 1u64
+            }
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .SetStatement { inner, .. } => {
+            execute_stmt(mut eng, mut sess, inner, raw_sql, params, log_wal)
+        }
+
+        .Show { kind, target, .. } => exec_show(eng, sess, kind, target),
+
+        .Describe { table, .. } => exec_show(eng, sess, "COLUMNS", table),
+
+        .Select(sel) => exec_select(mut eng, mut sess, sel, params),
+
+        .Insert { db, table, cols, rows, select_src, ignore, replace, on_dup } => {
+            exec_insert(mut eng, mut sess, db, table, cols, rows, select_src, ignore, replace, on_dup, params, log_wal)
+        }
+
+        .Update { target, joins, sets, where_expr, order_by, limit, .. } => {
+            let (db, table, alias) = if target is .Base { db, name, alias } { (db.clone(), name.clone(), alias.clone()) } else { ("", "", "") }
+            exec_update(mut eng, mut sess, db, table, alias, joins, sets, where_expr, order_by, limit, params, log_wal)
+        }
+
+        .Delete { from, where_expr, order_by, limit, .. } => {
+            let (db, table, alias) = if from is .Base { db, name, alias } { (db.clone(), name.clone(), alias.clone()) } else { ("", "", "") }
+            exec_delete(mut eng, mut sess, db, table, alias, where_expr, order_by, limit, params, log_wal)
+        }
+    }
+}
+
+priv fn resolve_db(explicit: str, sess: Session) -> str {
+    if !explicit.is_empty() { ascii_to_lower(explicit) } else { sess.current_db.clone() }
+}
+
+priv fn add_index_to_table(mut t: Table, idef: IndexDef) {
+    let col_idxs: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < idef.cols.len() {
+        if t.col_index(idef.cols[i]) is .Some(ci) {
+            col_idxs.push(ci)
+        }
+        i = i + 1u64
+    }
+    if idef.kind == .Fulltext {
+        let ft = FulltextIndex.new(idef.name.clone(), col_idxs)
+        let ri: u64 = 0u64
+        while ri < t.rows.len() {
+            if t.rows[ri].alive {
+                ft.add_row(ri, t.rows[ri].vals.view_of())
+            }
+            ri = ri + 1u64
+        }
+        t.fulltext.push(move ft)
+    } else {
+        let tidx = TableIndex { def: idef.clone(), col_idxs, entries: Map.new() }
+        let ri: u64 = 0u64
+        while ri < t.rows.len() {
+            if t.rows[ri].alive {
+                let kv = extract_key_vals(t.rows[ri].vals.view_of(), tidx.col_idxs.view_of())
+                let key = encode_index_key(kv.0.view_of())
+                let list = tidx.entries.remove(key) ?? []
+                list.push(ri)
+                tidx.entries.insert(move key, move list)
+            }
+            ri = ri + 1u64
+        }
+        t.indexes.push(move tidx)
+    }
+}
+
+// ─── Transaction commit ───────────────────────────────────────────────────────
+
+priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResult needs { std.sys.Fs } {
+    if !sess.tx.active {
+        return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+    }
+    let tx_id = sess.tx.tx_id
+    let ops = sess.tx.ops.clone()
+    let wal_ops: Vec<TxOp> = []
+
+    // Apply each buffered op to base tables
+    let i: u64 = 0u64
+    let temp_map: Map<u64, u64> = Map.new()
+    while i < ops.len() {
+        let op = ops[i]
+        match op.kind {
+            .Insert => {
+                if eng.dbs.remove(op.db) is .Some(d) {
+                    let dup_err = false
+                    if d.tables.remove(op.table) is .Some(t) {
+                        let ok = try { t.check_unique(op.vals.view_of(), .None)?; true } catch { _ => false }
+                        if !ok {
+                            dup_err = true
+                        } else {
+                            let real_rid = t.insert_row_direct(op.vals.clone())
+                            temp_map.insert(op.row_id, real_rid)
+                            wal_ops.push(TxOp { kind: .Insert, db: op.db.clone(), table: op.table.clone(), row_id: real_rid, vals: op.vals.clone() })
+                        }
+                        d.tables.insert(op.table.clone(), move t)
+                    }
+                    eng.dbs.insert(op.db.clone(), move d)
+                    if dup_err {
+                        eng.locks.release_all(tx_id)
+                        sess.tx.reset()
+                        return .Err { code: 1062u16, sqlstate: "23000", msg: "Duplicate entry on commit" }
+                    }
+                }
+            }
+            .Update => {
+                let real_rid = temp_map.lookup(op.row_id) ?? op.row_id
+                if eng.dbs.remove(op.db) is .Some(d) {
+                    let dup_err = false
+                    if d.tables.remove(op.table) is .Some(t) {
+                        let ok = try { t.check_unique(op.vals.view_of(), .Some(real_rid))?; true } catch { _ => false }
+                        if !ok {
+                            dup_err = true
+                        } else {
+                            let _ = t.update_row_direct(real_rid, op.vals.clone())
+                            wal_ops.push(TxOp { kind: .Update, db: op.db.clone(), table: op.table.clone(), row_id: real_rid, vals: op.vals.clone() })
+                        }
+                        d.tables.insert(op.table.clone(), move t)
+                    }
+                    eng.dbs.insert(op.db.clone(), move d)
+                    if dup_err {
+                        eng.locks.release_all(tx_id)
+                        sess.tx.reset()
+                        return .Err { code: 1062u16, sqlstate: "23000", msg: "Duplicate entry on update commit" }
+                    }
+                }
+            }
+            .Delete => {
+                let real_rid = temp_map.lookup(op.row_id) ?? op.row_id
+                if eng.dbs.remove(op.db) is .Some(d) {
+                    if d.tables.remove(op.table) is .Some(t) {
+                        t.delete_row_direct(real_rid)
+                        wal_ops.push(TxOp { kind: .Delete, db: op.db.clone(), table: op.table.clone(), row_id: real_rid, vals: [] })
+                        d.tables.insert(op.table.clone(), move t)
+                    }
+                    eng.dbs.insert(op.db.clone(), move d)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    if log_wal && wal_ops.len() > 0u64 {
+        wal_log_commit(mut eng, wal_ops)
+    }
+    eng.locks.release_all(tx_id)
+    sess.tx.reset()
+    .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+}
+
+// ─── Effective row view (base table + uncommitted tx overlay) ─────────────────
+
+pub struct LiveRow {
+    pub row_id: u64,
+    pub vals: Vec<Value>,
+}
+
+priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) -> Option<(Vec<ColDef>, Vec<LiveRow>)> {
+    if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(tbl_k) is .Some(t) {
+            let cols = t.cols.clone()
+            let out: Vec<LiveRow> = []
+            let rid_to_idx: Map<u64, u64> = Map.new()
+
+            let ri: u64 = 0u64
+            while ri < t.rows.len() {
+                if t.rows[ri].alive {
+                    rid_to_idx.insert(ri, out.len())
+                    out.push(LiveRow { row_id: ri, vals: t.rows[ri].vals.clone() })
+                }
+                ri = ri + 1u64
+            }
+
+            if sess.tx.active {
+                let oi: u64 = 0u64
+                while oi < sess.tx.ops.len() {
+                    let op = sess.tx.ops[oi]
+                    if op.db == db_k && op.table == tbl_k {
+                        match op.kind {
+                            .Insert => {
+                                rid_to_idx.insert(op.row_id, out.len())
+                                out.push(LiveRow { row_id: op.row_id, vals: op.vals.clone() })
+                            }
+                            .Update => {
+                                if rid_to_idx.lookup(op.row_id) is .Some(idx) {
+                                    out[idx].vals = op.vals.clone()
+                                }
+                            }
+                            .Delete => {
+                                if rid_to_idx.lookup(op.row_id) is .Some(idx) {
+                                    out[idx].vals = [] // tombstone
+                                }
+                            }
+                        }
+                    }
+                    oi = oi + 1u64
+                }
+                // Filter out tombstones
+                let clean: Vec<LiveRow> = []
+                let ci: u64 = 0u64
+                while ci < out.len() {
+                    if out[ci].vals.len() > 0u64 {
+                        clean.push(out[ci].clone())
+                    }
+                    ci = ci + 1u64
+                }
+                return .Some((cols, clean))
+            }
+            return .Some((cols, out))
+        }
+    }
+    .None
+}
+
+priv fn tx_touches_table(tx: TxOverlay, db_k: str, tbl_k: str) -> bool {
+    if !tx.active { return false }
+    let i: u64 = 0u64
+    while i < tx.ops.len() {
+        if tx.ops[i].db == db_k && tx.ops[i].table == tbl_k { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn extract_match_query(w: Expr, eng: Engine, sess: Session, params: [Value]) -> Option<str> needs { std.sys.Clock } {
+    match w {
+        .MatchAgainst { query, .. } => {
+            let qv = eval_expr(eng, sess, query, EvalRow.empty(), params)
+            .Some(Value.to_text(qv))
+        }
+        .Binary { op, left, right } => {
+            if op == .And {
+                if extract_match_query(left, eng, sess, params) is .Some(q) { return .Some(q) }
+                if extract_match_query(right, eng, sess, params) is .Some(q) { return .Some(q) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+// Fast indexed lookup when WHERE has simple `col = lit` or `MATCH(...) AGAINST(...)` on a single base table
+priv fn try_indexed_scan(
+    eng: Engine,
+    sess: Session,
+    db_k: str,
+    tbl_k: str,
+    where_opt: Option<Expr>,
+    params: [Value],
+) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
+    if tx_touches_table(sess.tx, db_k, tbl_k) { return .None }
+    if where_opt is .Some(w) {
+        if extract_eq_pred(w, eng, sess, params) is .Some((col_name, val)) {
+            if eng.dbs.get_view(db_k) is .Some(d) {
+                if d.tables.get_view(tbl_k) is .Some(t) {
+                    if t.col_index(col_name) is .Some(ci) {
+                        if t.lookup_by_col(ci, val) is .Some(rids) {
+                            let out: Vec<LiveRow> = []
+                            let i: u64 = 0u64
+                            while i < rids.len() {
+                                let rid = rids[i]
+                                if rid < t.rows.len() && t.rows[rid].alive {
+                                    out.push(LiveRow { row_id: rid, vals: t.rows[rid].vals.clone() })
+                                }
+                                i = i + 1u64
+                            }
+                            return .Some((t.cols.clone(), out))
+                        }
+                    }
+                }
+            }
+        }
+        if extract_match_query(w, eng, sess, params) is .Some(q_text) {
+            if eng.dbs.get_view(db_k) is .Some(d) {
+                if d.tables.get_view(tbl_k) is .Some(t) {
+                    if t.fulltext.len() > 0u64 {
+                        let rids = t.fulltext[0].search_candidates(q_text)
+                        let out: Vec<LiveRow> = []
+                        let i: u64 = 0u64
+                        while i < rids.len() {
+                            let rid = rids[i]
+                            if rid < t.rows.len() && t.rows[rid].alive {
+                                out.push(LiveRow { row_id: rid, vals: t.rows[rid].vals.clone() })
+                            }
+                            i = i + 1u64
+                        }
+                        return .Some((t.cols.clone(), out))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_eq_pred(e: Expr, eng: Engine, sess: Session, params: [Value]) -> Option<(str, Value)> needs { std.sys.Clock } {
+    match e {
+        .Binary { op, left, right } => {
+            if op == .Eq {
+                if left is .Col { name, .. } {
+                    if is_const_expr(right) {
+                        let v = eval_expr(eng, sess, right, EvalRow.empty(), params)
+                        return .Some((name.clone(), v))
+                    }
+                }
+                if right is .Col { name, .. } {
+                    if is_const_expr(left) {
+                        let v = eval_expr(eng, sess, left, EvalRow.empty(), params)
+                        return .Some((name.clone(), v))
+                    }
+                }
+            }
+            if op == .And {
+                if extract_eq_pred(left, eng, sess, params) is .Some(p) { return .Some(p) }
+                return extract_eq_pred(right, eng, sess, params)
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn is_const_expr(e: Expr) -> bool {
+    match e {
+        .Lit(_) => true,
+        .Placeholder(_) => true,
+        .UserVar(_) => true,
+        .SysVar(_) => true,
+        _ => false,
+    }
+}
+
+// ─── Full expression evaluation (with subqueries & FULLTEXT) ──────────────────
+
+pub fn eval_expr(
+    eng: Engine,
+    sess: Session,
+    e: Expr,
+    row: EvalRow,
+    params: [Value],
+) -> Value needs { std.sys.Clock } {
+    match e {
+        .Lit(v) => v.clone(),
+        .Placeholder(idx) => {
+            if idx < params.len { params[idx].clone() } else { .Null }
+        }
+        .UserVar(name) => {
+            let k = ascii_to_lower(name)
+            if sess.user_vars.get_view(k) is .Some(v) { v.to_owned() } else { .Null }
+        }
+        .SysVar(name) => eval_sys_var(name, sess),
+        .Col { table, name } => row.lookup(table, name),
+        .ValuesCol(col) => row.lookup("__new__", col),
+        .DefaultVal => .Null,
+        .AssignVar { expr, .. } => eval_expr(eng, sess, expr, row, params),
+        .Interval { expr, unit } => {
+            let n = Value.as_i64(eval_expr(eng, sess, expr, row, params)) ?? 0
+            let mult: i64 = if unit == "SECOND" { 1 }
+                else if unit == "MINUTE" { 60 }
+                else if unit == "HOUR" { 3600 }
+                else if unit == "DAY" { 86400 }
+                else if unit == "WEEK" { 604800 }
+                else if unit == "MONTH" { 2592000 }
+                else if unit == "YEAR" { 31536000 }
+                else { 1 }
+            .Int(n * mult)
+        }
+        .Unary { op, expr } => {
+            let v = eval_expr(eng, sess, expr, row, params)
+            match op {
+                .Not => {
+                    if Value.is_null(v) { .Null } else { .Int(if Value.is_truthy(v) { 0 } else { 1 }) }
+                }
+                .Neg => {
+                    match v {
+                        .Null => .Null,
+                        .Int(n) => .Int(0 - n),
+                        .Dec(d) => .Dec(Decimal { val: 0 - d.val, scale: d.scale }),
+                        .Float(f) => .Float(0.0 - f),
+                        _ => {
+                            if Value.as_decimal(v) is .Some(d) { .Dec(Decimal { val: 0 - d.val, scale: d.scale }) }
+                            else { .Null }
+                        }
+                    }
+                }
+                .BitNot => {
+                    if Value.as_i64(v) is .Some(n) { .Int(-1 - n) } else { .Null }
+                }
+            }
+        }
+        .Binary { op, left, right } => {
+            if op == .And {
+                let lv = eval_expr(eng, sess, left, row, params)
+                if !Value.is_null(lv) && !Value.is_truthy(lv) { return .Int(0) }
+                let rv = eval_expr(eng, sess, right, row, params)
+                if !Value.is_null(rv) && !Value.is_truthy(rv) { return .Int(0) }
+                if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+                return .Int(1)
+            }
+            if op == .Or {
+                let lv = eval_expr(eng, sess, left, row, params)
+                if !Value.is_null(lv) && Value.is_truthy(lv) { return .Int(1) }
+                let rv = eval_expr(eng, sess, right, row, params)
+                if !Value.is_null(rv) && Value.is_truthy(rv) { return .Int(1) }
+                if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+                return .Int(0)
+            }
+            let lv = eval_expr(eng, sess, left, row, params)
+            let rv = eval_expr(eng, sess, right, row, params)
+            match op {
+                .NullSafeEq => .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }),
+                .Eq => if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) },
+                .Neq => if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) },
+                .Lt => if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) },
+                .Le => if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) },
+                .Gt => if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) },
+                .Ge => if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) },
+                .JsonExtract => {
+                    if Value.is_null(lv) || Value.is_null(rv) { .Null }
+                    else { json_extract_path(Value.to_text(lv), Value.to_text(rv), false) }
+                }
+                .JsonExtractText => {
+                    if Value.is_null(lv) || Value.is_null(rv) { .Null }
+                    else { json_extract_path(Value.to_text(lv), Value.to_text(rv), true) }
+                }
+                _ => eval_arith(op, lv, rv),
+            }
+        }
+        .IsNull { expr, negated } => {
+            let v = eval_expr(eng, sess, expr, row, params)
+            let is_n = Value.is_null(v)
+            .Int(if negated { if is_n { 0 } else { 1 } } else { if is_n { 1 } else { 0 } })
+        }
+        .Between { expr, lo, hi, negated } => {
+            let v = eval_expr(eng, sess, expr, row, params)
+            let lv = eval_expr(eng, sess, lo, row, params)
+            let hv = eval_expr(eng, sess, hi, row, params)
+            if Value.is_null(v) || Value.is_null(lv) || Value.is_null(hv) { return .Null }
+            let inside = Value.cmp(v, lv) != Ordering.Less && Value.cmp(v, hv) != Ordering.Greater
+            .Int(if negated { if inside { 0 } else { 1 } } else { if inside { 1 } else { 0 } })
+        }
+        .InList { expr, list, negated } => {
+            let v = eval_expr(eng, sess, expr, row, params)
+            if Value.is_null(v) { return .Null }
+            let matched = false
+            let saw_null = false
+            let i: u64 = 0u64
+            while i < list.len() {
+                let lv = eval_expr(eng, sess, list[i], row, params)
+                if Value.is_null(lv) { saw_null = true }
+                else if Value.cmp(v, lv) == Ordering.Equal { matched = true; break }
+                i = i + 1u64
+            }
+            if matched { return .Int(if negated { 0 } else { 1 }) }
+            if saw_null { return .Null }
+            .Int(if negated { 1 } else { 0 })
+        }
+        .InSubquery { expr, query, negated } => {
+            let v = eval_expr(eng, sess, expr, row, params)
+            if Value.is_null(v) { return .Null }
+            let sub_rows = eval_subquery_rows(eng, sess, query, row, params)
+            let matched = false
+            let i: u64 = 0u64
+            while i < sub_rows.len() {
+                if sub_rows[i].len() > 0u64 && Value.cmp(v, sub_rows[i][0]) == Ordering.Equal {
+                    matched = true
+                    break
+                }
+                i = i + 1u64
+            }
+            .Int(if negated { if matched { 0 } else { 1 } } else { if matched { 1 } else { 0 } })
+        }
+        .Exists { query, negated } => {
+            let sub_rows = eval_subquery_rows(eng, sess, query, row, params)
+            let has = sub_rows.len() > 0u64
+            .Int(if negated { if has { 0 } else { 1 } } else { if has { 1 } else { 0 } })
+        }
+        .Subquery(sub) => {
+            let sub_rows = eval_subquery_rows(eng, sess, sub, row, params)
+            if sub_rows.len() > 0u64 && sub_rows[0].len() > 0u64 {
+                sub_rows[0][0].clone()
+            } else {
+                .Null
+            }
+        }
+        .Like { expr, pattern, negated } => {
+            let v = eval_expr(eng, sess, expr, row, params)
+            let p = eval_expr(eng, sess, pattern, row, params)
+            if Value.is_null(v) || Value.is_null(p) { return .Null }
+            let m = sql_like_match(Value.to_text(v), Value.to_text(p))
+            .Int(if negated { if m { 0 } else { 1 } } else { if m { 1 } else { 0 } })
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(op_e) {
+                let op_v = eval_expr(eng, sess, op_e, row, params)
+                let i: u64 = 0u64
+                while i < branches.len() {
+                    let cv = eval_expr(eng, sess, branches[i].cond, row, params)
+                    if !Value.is_null(op_v) && !Value.is_null(cv) && Value.cmp(op_v, cv) == Ordering.Equal {
+                        return eval_expr(eng, sess, branches[i].then_expr, row, params)
+                    }
+                    i = i + 1u64
+                }
+            } else {
+                let i: u64 = 0u64
+                while i < branches.len() {
+                    let cv = eval_expr(eng, sess, branches[i].cond, row, params)
+                    if Value.is_truthy(cv) {
+                        return eval_expr(eng, sess, branches[i].then_expr, row, params)
+                    }
+                    i = i + 1u64
+                }
+            }
+            if else_expr is .Some(ee) {
+                eval_expr(eng, sess, ee, row, params)
+            } else {
+                .Null
+            }
+        }
+        .Cast { expr, target } => {
+            let v = eval_expr(eng, sess, expr, row, params)
+            if Value.is_null(v) { return .Null }
+            coerce_value(v, target)
+        }
+        .MatchAgainst { cols, query, boolean_mode } => {
+            let qv = eval_expr(eng, sess, query, row, params)
+            if Value.is_null(qv) { return .Float(0.0) }
+            let doc = std.bytes.Bytes.with_capacity(64u64)
+            let i: u64 = 0u64
+            while i < cols.len() {
+                let cv = eval_expr(eng, sess, cols[i], row, params)
+                if !Value.is_null(cv) {
+                    if doc.len() > 0u64 { doc.push_byte(32u8) }
+                    doc.push_str(Value.to_text(cv))
+                }
+                i = i + 1u64
+            }
+            .Float(ft_score_text(doc.to_str() ?? "", Value.to_text(qv), boolean_mode))
+        }
+        .Func { name, args, .. } => {
+            let evaled: Vec<Value> = []
+            let i: u64 = 0u64
+            while i < args.len() {
+                evaled.push(eval_expr(eng, sess, args[i], row, params))
+                i = i + 1u64
+            }
+            eval_scalar_func(name, evaled, sess)
+        }
+        .Star { .. } => .Null,
+    }
+}
+
+priv fn eval_subquery_rows(
+    eng: Engine,
+    sess: Session,
+    sub: SelectStmt,
+    outer_row: EvalRow,
+    params: [Value],
+) -> Vec<Vec<Value>> needs { std.sys.Clock } {
+    // Evaluate read-only subquery (supports correlated outer columns via outer_row)
+    let (_, rows) = run_select_readonly(eng, sess, sub, outer_row, params)
+    rows
+}
+
+// coerce_value is defined in value.blood
+
+// ─── SELECT execution ─────────────────────────────────────────────────────────
+
+struct LockTarget {
+    db: str,
+    table: str,
+    row_id: u64,
+}
+
+struct JoinedRow {
+    eval_row: EvalRow,
+    targets: Vec<LockTarget>,
+}
+
+priv fn exec_select(
+    mut eng: Engine,
+    mut sess: Session,
+    sel: SelectStmt,
+    params: [Value],
+) -> ExecResult needs { std.sys.Clock } {
+    // Handle lock acquisition for FOR UPDATE / FOR SHARE
+    let lock_mode = sel.lock_mode
+    let needs_lock = lock_mode != .None && sess.tx.active
+    let (cols, jrows) = run_select_joined(eng, sess, sel, EvalRow.empty(), params)
+
+    let kept_rows: Vec<Vec<Value>> = []
+    if needs_lock {
+        let ri: u64 = 0u64
+        while ri < jrows.len() {
+            let locked_ok = true
+            let ti: u64 = 0u64
+            while ti < jrows[ri].targets.len() {
+                let tgt = jrows[ri].targets[ti]
+                let key = make_row_lock_key(tgt.db, tgt.table, tgt.row_id)
+                match eng.locks.try_acquire(sess.tx.tx_id, key) {
+                    .Acquired => {}
+                    .Deadlock => {
+                        eng.locks.clear_wait(sess.tx.tx_id)
+                        return .Err { code: 1213u16, sqlstate: "40001", msg: "Deadlock found when trying to get lock; try restarting transaction" }
+                    }
+                    .Blocked(_) => {
+                        eng.locks.clear_wait(sess.tx.tx_id)
+                        if lock_mode == .ForUpdateNoWait {
+                            return .Err { code: 3572u16, sqlstate: "HY000", msg: "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set." }
+                        }
+                        if lock_mode == .ForUpdateSkipLocked {
+                            locked_ok = false
+                            break
+                        }
+                        return .Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout exceeded; try restarting transaction" }
+                    }
+                }
+                ti = ti + 1u64
+            }
+            if locked_ok {
+                kept_rows.push(jrows[ri].eval_row.vals.clone())
+            }
+            ri = ri + 1u64
+        }
+    } else {
+        let ri: u64 = 0u64
+        while ri < jrows.len() {
+            kept_rows.push(jrows[ri].eval_row.vals.clone())
+            ri = ri + 1u64
+        }
+    }
+
+    sess.found_rows = kept_rows.len()
+    .Rows { cols, rows: kept_rows }
+}
+
+priv fn run_select_readonly(
+    eng: Engine,
+    sess: Session,
+    sel: SelectStmt,
+    outer_row: EvalRow,
+    params: [Value],
+) -> (Vec<ResultCol>, Vec<Vec<Value>>) needs { std.sys.Clock } {
+    let (cols, jrows) = run_select_joined(eng, sess, sel, outer_row, params)
+    let out: Vec<Vec<Value>> = []
+    let i: u64 = 0u64
+    while i < jrows.len() {
+        out.push(jrows[i].eval_row.vals.clone())
+        i = i + 1u64
+    }
+    (cols, out)
+}
+
+priv fn run_select_joined(
+    eng: Engine,
+    sess: Session,
+    sel: SelectStmt,
+    outer_row: EvalRow,
+    params: [Value],
+) -> (Vec<ResultCol>, Vec<JoinedRow>) needs { std.sys.Clock } {
+    // 1. Evaluate CTEs into a local map
+    let cte_map: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)> = Map.new()
+    let ci: u64 = 0u64
+    while ci < sel.ctes.len() {
+        let cname = ascii_to_lower(sel.ctes[ci].name)
+        let (ccols, crows) = run_select_readonly(eng, sess, sel.ctes[ci].query, outer_row, params)
+        cte_map.insert(cname, (ccols, crows))
+        ci = ci + 1u64
+    }
+
+    // 2. Build FROM + JOINs
+    let working: Vec<JoinedRow> = []
+    if sel.from is .None {
+        working.push(JoinedRow { eval_row: outer_row.clone(), targets: [] })
+    } else if sel.from is .Some(from_tf) {
+        // Fast index path for single base table without joins
+        let used_fast = false
+        if sel.joins.len() == 0u64 {
+            if from_tf is .Base { db, name, alias } {
+                let db_k = resolve_db(db, sess)
+                let tbl_k = ascii_to_lower(name)
+                if db_k != "information_schema" && !cte_map.contains(tbl_k) {
+                    if try_indexed_scan(eng, sess, db_k, tbl_k, sel.where_expr, params) is .Some((tcols, lrows)) {
+                        let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
+                        working = build_joined_from_live(db_k, tbl_k, eff_alias, tcols, lrows, outer_row)
+                        used_fast = true
+                    }
+                }
+            }
+        }
+        if !used_fast {
+            working = eval_table_factor(eng, sess, from_tf, cte_map, outer_row, params)
+            let ji: u64 = 0u64
+            while ji < sel.joins.len() {
+                let jc = sel.joins[ji]
+                let right_rows = eval_table_factor(eng, sess, jc.right, cte_map, outer_row, params)
+                working = exec_join(eng, sess, working, right_rows, jc.kind, jc.on_expr, params)
+                ji = ji + 1u64
+            }
+        }
+    }
+
+    // 3. WHERE filter
+    let filtered: Vec<JoinedRow> = []
+    if sel.where_expr is .Some(w) {
+        let i: u64 = 0u64
+        while i < working.len() {
+            let v = eval_expr(eng, sess, w, working[i].eval_row, params)
+            if Value.is_truthy(v) {
+                filtered.push(working[i].clone())
+            }
+            i = i + 1u64
+        }
+    } else {
+        filtered = working
+    }
+
+    // 4. Check if aggregation or GROUP BY is needed
+    let has_agg = sel.group_by.len() > 0u64
+    if !has_agg {
+        let ii: u64 = 0u64
+        while ii < sel.items.len() {
+            if expr_has_agg(sel.items[ii].expr) { has_agg = true; break }
+            ii = ii + 1u64
+        }
+    }
+
+    let proj_cols: Vec<ResultCol> = []
+    let proj_rows: Vec<JoinedRow> = []
+
+    if has_agg {
+        // Group rows
+        let group_keys: Vec<Vec<u8>> = []
+        let groups: Vec<Vec<JoinedRow>> = []
+        let key_to_g: Map<Vec<u8>, u64> = Map.new()
+
+        let ri: u64 = 0u64
+        while ri < filtered.len() {
+            let gvals: Vec<Value> = []
+            let gi: u64 = 0u64
+            while gi < sel.group_by.len() {
+                gvals.push(eval_expr(eng, sess, sel.group_by[gi], filtered[ri].eval_row, params))
+                gi = gi + 1u64
+            }
+            let gkey = encode_all_vals_key(gvals)
+            if key_to_g.lookup(gkey) is .Some(gidx) {
+                groups[gidx].push(filtered[ri].clone())
+            } else {
+                let gidx = groups.len()
+                key_to_g.insert(gkey.clone(), gidx)
+                group_keys.push(gkey)
+                let g: Vec<JoinedRow> = [filtered[ri].clone()]
+                groups.push(move g)
+            }
+            ri = ri + 1u64
+        }
+        // Standard SQL: if no GROUP BY and 0 input rows, still produce 1 aggregate row (e.g. COUNT(*) = 0)
+        if sel.group_by.len() == 0u64 && groups.len() == 0u64 {
+            let empty_g: Vec<JoinedRow> = []
+            groups.push(move empty_g)
+        }
+
+        // Build result column headers
+        proj_cols = build_select_headers(sel.items, if filtered.len() > 0u64 { filtered[0].eval_row } else { EvalRow.empty() })
+
+        // Evaluate each group
+        let gi: u64 = 0u64
+        while gi < groups.len() {
+            let grp = groups[gi]
+            // HAVING check
+            let pass_having = true
+            if sel.having is .Some(hev) {
+                let hv = eval_agg_expr(eng, sess, hev, grp, params)
+                pass_having = Value.is_truthy(hv)
+            }
+            if pass_having {
+                let out_vals: Vec<Value> = []
+                let out_names: Vec<str> = []
+                let out_quals: Vec<str> = []
+                let ii: u64 = 0u64
+                while ii < sel.items.len() {
+                    let v = eval_agg_expr(eng, sess, sel.items[ii].expr, grp, params)
+                    let cname = select_item_name(sel.items[ii], ii)
+                    out_vals.push(move v)
+                    out_names.push(ascii_to_lower(cname))
+                    out_quals.push("")
+                    ii = ii + 1u64
+                }
+                let er = EvalRow { col_names: out_names, qual_names: out_quals, vals: out_vals }
+                proj_rows.push(JoinedRow { eval_row: er, targets: [] })
+            }
+            gi = gi + 1u64
+        }
+    } else {
+        // Non-aggregate projection (handles *, t.*, aliases)
+        let sample_row = if filtered.len() > 0u64 { filtered[0].eval_row } else { EvalRow.empty() }
+        proj_cols = build_select_headers(sel.items, sample_row)
+
+        let ri: u64 = 0u64
+        while ri < filtered.len() {
+            let src = filtered[ri].eval_row
+            let out_vals: Vec<Value> = []
+            let out_names: Vec<str> = []
+            let out_quals: Vec<str> = []
+
+            let ii: u64 = 0u64
+            while ii < sel.items.len() {
+                match sel.items[ii].expr {
+                    .Star { table: star_tbl } => {
+                        let pref = if star_tbl.is_empty() { "" } else { "${ascii_to_lower(star_tbl)}." }
+                        let ci: u64 = 0u64
+                        while ci < src.vals.len() {
+                            if pref.is_empty() || src.qual_names[ci].starts_with(pref) {
+                                out_vals.push(src.vals[ci].clone())
+                                out_names.push(src.col_names[ci].clone())
+                                out_quals.push(src.qual_names[ci].clone())
+                            }
+                            ci = ci + 1u64
+                        }
+                    }
+                    _ => {
+                        let v = eval_expr(eng, sess, sel.items[ii].expr, src, params)
+                        let cname = select_item_name(sel.items[ii], ii)
+                        out_vals.push(move v)
+                        out_names.push(ascii_to_lower(cname))
+                        out_quals.push("")
+                    }
+                }
+                ii = ii + 1u64
+            }
+            // Merge source columns at end for ORDER BY evaluation on non-projected columns
+            let full_row = EvalRow { col_names: out_names, qual_names: out_quals, vals: out_vals }
+            proj_rows.push(JoinedRow { eval_row: full_row, targets: filtered[ri].targets.clone() })
+            ri = ri + 1u64
+        }
+    }
+
+    // 5. DISTINCT
+    if sel.distinct {
+        let seen: Set<Vec<u8>> = Set.new()
+        let dedup: Vec<JoinedRow> = []
+        let i: u64 = 0u64
+        while i < proj_rows.len() {
+            let k = encode_all_vals_key(proj_rows[i].eval_row.vals)
+            if seen.insert(move k) {
+                dedup.push(proj_rows[i].clone())
+            }
+            i = i + 1u64
+        }
+        proj_rows = dedup
+    }
+
+    // 6. ORDER BY (insertion sort / merge sort for deterministic ordering)
+    if sel.order_by.len() > 0u64 && proj_rows.len() > 1u64 {
+        let sort_keys: Vec<Vec<Value>> = []
+        let i: u64 = 0u64
+        while i < proj_rows.len() {
+            let kv: Vec<Value> = []
+            let oi: u64 = 0u64
+            while oi < sel.order_by.len() {
+                // Allow ORDER BY 1 (1-based column index) or expression
+                let oe = sel.order_by[oi].expr
+                let v: Value = if oe is .Lit(.Int(pos)) {
+                    if pos >= 1 && pos.to_u64() <= proj_rows[i].eval_row.vals.len() {
+                        proj_rows[i].eval_row.vals[pos.to_u64() - 1u64].clone()
+                    } else {
+                        Value.Int(pos)
+                    }
+                } else {
+                    let v1 = eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
+                    if Value.is_null(v1) && !has_agg && i < filtered.len() {
+                        eval_expr(eng, sess, oe, filtered[i].eval_row, params)
+                    } else {
+                        v1
+                    }
+                }
+                kv.push(move v)
+                oi = oi + 1u64
+            }
+            sort_keys.push(move kv)
+            i = i + 1u64
+        }
+        sort_joined_rows(mut proj_rows, mut sort_keys, sel.order_by)
+    }
+
+    // 7. UNION / UNION ALL
+    if sel.union_next is .Some(next_sel) {
+        let (_, next_rows) = run_select_joined(eng, sess, next_sel, outer_row, params)
+        let ni: u64 = 0u64
+        while ni < next_rows.len() {
+            proj_rows.push(next_rows[ni].clone())
+            ni = ni + 1u64
+        }
+        if !sel.union_all {
+            let seen: Set<Vec<u8>> = Set.new()
+            let dedup: Vec<JoinedRow> = []
+            let i: u64 = 0u64
+            while i < proj_rows.len() {
+                let k = encode_all_vals_key(proj_rows[i].eval_row.vals)
+                if seen.insert(move k) { dedup.push(proj_rows[i].clone()) }
+                i = i + 1u64
+            }
+            proj_rows = dedup
+        }
+    }
+
+    // 8. LIMIT / OFFSET
+    let off: u64 = if sel.offset is .Some(oe) {
+        let v = Value.as_i64(eval_expr(eng, sess, oe, EvalRow.empty(), params)) ?? 0
+        if v < 0 { 0u64 } else { v.to_u64() }
+    } else { 0u64 }
+
+    let lim_opt: Option<u64> = if sel.limit is .Some(le) {
+        let v = Value.as_i64(eval_expr(eng, sess, le, EvalRow.empty(), params)) ?? 0
+        .Some(if v < 0 { 0u64 } else { v.to_u64() })
+    } else { .None }
+
+    if off > 0u64 || lim_opt is .Some(_) {
+        let sliced: Vec<JoinedRow> = []
+        let start = if off > proj_rows.len() { proj_rows.len() } else { off }
+        let end = if lim_opt is .Some(lim) {
+            let e = start + lim
+            if e > proj_rows.len() { proj_rows.len() } else { e }
+        } else { proj_rows.len() }
+        let i = start
+        while i < end {
+            sliced.push(proj_rows[i].clone())
+            i = i + 1u64
+        }
+        proj_rows = sliced
+    }
+
+    (proj_cols, proj_rows)
+}
+
+priv fn sort_joined_rows(mut rows: Vec<JoinedRow>, mut keys: Vec<Vec<Value>>, order_by: [OrderItem]) {
+    let n = rows.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && compare_sort_keys(keys[j - 1u64], keys[j], order_by) == Ordering.Greater {
+            let tmp_r = rows[j - 1u64].clone()
+            rows[j - 1u64] = rows[j].clone()
+            rows[j] = tmp_r
+            let tmp_k = keys[j - 1u64].clone()
+            keys[j - 1u64] = keys[j].clone()
+            keys[j] = tmp_k
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn compare_sort_keys(a: [Value], b: [Value], order_by: [OrderItem]) -> Ordering {
+    let i: u64 = 0u64
+    while i < order_by.len && i < a.len && i < b.len {
+        let c = Value.cmp(a[i], b[i])
+        if c != Ordering.Equal {
+            if order_by[i].desc {
+                return if c == Ordering.Less { Ordering.Greater } else { Ordering.Less }
+            }
+            return c
+        }
+        i = i + 1u64
+    }
+    Ordering.Equal
+}
+
+priv fn encode_all_vals_key(vals: [Value]) -> Vec<u8> {
+    encode_index_key(vals)
+}
+
+priv fn build_select_headers(items: [SelectItem], sample: EvalRow) -> Vec<ResultCol> {
+    let cols: Vec<ResultCol> = []
+    let ii: u64 = 0u64
+    while ii < items.len {
+        match items[ii].expr {
+            .Star { table: star_tbl } => {
+                let pref = if star_tbl.is_empty() { "" } else { "${ascii_to_lower(star_tbl)}." }
+                let ci: u64 = 0u64
+                while ci < sample.col_names.len() {
+                    if pref.is_empty() || sample.qual_names[ci].starts_with(pref) {
+                        cols.push(ResultCol { name: sample.col_names[ci].clone(), table: star_tbl.clone(), col_type: .Varchar })
+                    }
+                    ci = ci + 1u64
+                }
+            }
+            _ => {
+                cols.push(ResultCol { name: select_item_name(items[ii], ii), table: "", col_type: .Varchar })
+            }
+        }
+        ii = ii + 1u64
+    }
+    cols
+}
+
+priv fn select_item_name(item: SelectItem, idx: u64) -> str {
+    if !item.alias.is_empty() { return item.alias.clone() }
+    match item.expr {
+        .Col { name, .. } => name.clone(),
+        .Func { name, .. } => name.clone(),
+        _ => "col_$idx",
+    }
+}
+
+priv fn eval_agg_expr(
+    eng: Engine,
+    sess: Session,
+    e: Expr,
+    grp: [JoinedRow],
+    params: [Value],
+) -> Value needs { std.sys.Clock } {
+    match e {
+        .Func { name, args, distinct } => {
+            if name == "COUNT" {
+                if args.len() == 0u64 || (args[0] is .Star { .. }) {
+                    return .Int(grp.len.to_i64())
+                }
+                let seen: Set<Vec<u8>> = Set.new()
+                let cnt: i64 = 0
+                let i: u64 = 0u64
+                while i < grp.len {
+                    let v = eval_expr(eng, sess, args[0], grp[i].eval_row, params)
+                    if !Value.is_null(v) {
+                        if distinct {
+                            let k = encode_all_vals_key([v])
+                            if seen.insert(move k) { cnt = cnt + 1 }
+                        } else {
+                            cnt = cnt + 1
+                        }
+                    }
+                    i = i + 1u64
+                }
+                return .Int(cnt)
+            }
+            if name == "SUM" {
+                if args.len() == 0u64 { return .Null }
+                let acc: Option<Value> = .None
+                let i: u64 = 0u64
+                while i < grp.len {
+                    let v = eval_expr(eng, sess, args[0], grp[i].eval_row, params)
+                    if !Value.is_null(v) {
+                        acc = if acc is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v) }
+                    }
+                    i = i + 1u64
+                }
+                return acc ?? .Null
+            }
+            if name == "AVG" {
+                if args.len() == 0u64 { return .Null }
+                let sum_d = Decimal.zero(4u8)
+                let cnt: i64 = 0
+                let i: u64 = 0u64
+                while i < grp.len {
+                    let v = eval_expr(eng, sess, args[0], grp[i].eval_row, params)
+                    if !Value.is_null(v) {
+                        if Value.as_decimal(v) is .Some(d) {
+                            sum_d = Decimal.add(sum_d, d)
+                            cnt = cnt + 1
+                        }
+                    }
+                    i = i + 1u64
+                }
+                if cnt == 0 { return .Null }
+                if Decimal.div(sum_d, Decimal.from_i64(cnt, 0u8), 4u8) is .Some(q) { return .Dec(q) }
+                return .Null
+            }
+            if name == "MIN" || name == "MAX" {
+                if args.len() == 0u64 { return .Null }
+                let is_max = name == "MAX"
+                let best: Option<Value> = .None
+                let i: u64 = 0u64
+                while i < grp.len {
+                    let v = eval_expr(eng, sess, args[0], grp[i].eval_row, params)
+                    if !Value.is_null(v) {
+                        best = if best is .Some(prev) {
+                            let c = Value.cmp(v, prev)
+                            if (is_max && c == Ordering.Greater) || (!is_max && c == Ordering.Less) { .Some(v) } else { .Some(prev) }
+                        } else {
+                            .Some(v)
+                        }
+                    }
+                    i = i + 1u64
+                }
+                return best ?? .Null
+            }
+            if name == "GROUP_CONCAT" {
+                if args.len() == 0u64 { return .Null }
+                let out = std.bytes.Bytes.with_capacity(64u64)
+                let seen: Set<str> = Set.new()
+                let first = true
+                let i: u64 = 0u64
+                while i < grp.len {
+                    let v = eval_expr(eng, sess, args[0], grp[i].eval_row, params)
+                    if !Value.is_null(v) {
+                        let s = Value.to_text(v)
+                        if !distinct || seen.insert(s.clone()) {
+                            if !first { out.push_byte(44u8) }
+                            first = false
+                            out.push_str(s)
+                        }
+                    }
+                    i = i + 1u64
+                }
+                if first { return .Null }
+                return .Text(out.to_str() ?? "")
+            }
+            // Non-aggregate function wrapping aggregate arguments (e.g. COALESCE(SUM(total), 0))
+            let evaled: Vec<Value> = []
+            let i: u64 = 0u64
+            while i < args.len() {
+                evaled.push(eval_agg_expr(eng, sess, args[i], grp, params))
+                i = i + 1u64
+            }
+            eval_scalar_func(name, evaled, sess)
+        }
+        .Binary { op, left, right } => {
+            let lv = eval_agg_expr(eng, sess, left, grp, params)
+            let rv = eval_agg_expr(eng, sess, right, grp, params)
+            if op == .Add || op == .Sub || op == .Mul || op == .Div || op == .Mod {
+                return eval_arith(op, lv, rv)
+            }
+            if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+            let c = Value.cmp(lv, rv)
+            match op {
+                .Eq => .Int(if c == Ordering.Equal { 1 } else { 0 }),
+                .Neq => .Int(if c != Ordering.Equal { 1 } else { 0 }),
+                .Lt => .Int(if c == Ordering.Less { 1 } else { 0 }),
+                .Le => .Int(if c != Ordering.Greater { 1 } else { 0 }),
+                .Gt => .Int(if c == Ordering.Greater { 1 } else { 0 }),
+                .Ge => .Int(if c != Ordering.Less { 1 } else { 0 }),
+                .And => .Int(if Value.is_truthy(lv) && Value.is_truthy(rv) { 1 } else { 0 }),
+                .Or => .Int(if Value.is_truthy(lv) || Value.is_truthy(rv) { 1 } else { 0 }),
+                _ => .Null,
+            }
+        }
+        .Cast { expr, target } => {
+            let v = eval_agg_expr(eng, sess, expr, grp, params)
+            coerce_value(v, target)
+        }
+        .Unary { op, expr } => {
+            let v = eval_agg_expr(eng, sess, expr, grp, params)
+            match op {
+                .Neg => eval_arith(.Sub, .Int(0), v),
+                .Not => .Int(if Value.is_truthy(v) { 0 } else { 1 }),
+                .BitNot => .Int(-1 - (Value.as_i64(v) ?? 0)),
+            }
+        }
+        .Case { operand, branches, else_expr } => {
+            let op_val: Option<Value> = if operand is .Some(oe) { .Some(eval_agg_expr(eng, sess, oe, grp, params)) } else { .None }
+            let bi: u64 = 0u64
+            while bi < branches.len() {
+                let wv = eval_agg_expr(eng, sess, branches[bi].cond, grp, params)
+                let hit = if op_val is .Some(ov) {
+                    !Value.is_null(ov) && !Value.is_null(wv) && Value.cmp(ov, wv) == Ordering.Equal
+                } else {
+                    Value.is_truthy(wv)
+                }
+                if hit {
+                    return eval_agg_expr(eng, sess, branches[bi].then_expr, grp, params)
+                }
+                bi = bi + 1u64
+            }
+            if else_expr is .Some(ee) { eval_agg_expr(eng, sess, ee, grp, params) } else { .Null }
+        }
+        _ => {
+            if grp.len > 0u64 {
+                eval_expr(eng, sess, e, grp[0].eval_row, params)
+            } else {
+                eval_expr(eng, sess, e, EvalRow.empty(), params)
+            }
+        }
+    }
+}
+
+// ─── Table factors & Joins ────────────────────────────────────────────────────
+
+priv fn build_joined_from_live(
+    db_k: str,
+    tbl_k: str,
+    eff_alias: str,
+    tcols: [ColDef],
+    lrows: [LiveRow],
+    outer_row: EvalRow,
+) -> Vec<JoinedRow> {
+    let base_names: Vec<str> = []
+    let base_quals: Vec<str> = []
+    let ci: u64 = 0u64
+    while ci < tcols.len {
+        let cn = ascii_to_lower(tcols[ci].name)
+        base_names.push(cn.clone())
+        base_quals.push("$eff_alias.$cn")
+        ci = ci + 1u64
+    }
+    let out: Vec<JoinedRow> = []
+    let ri: u64 = 0u64
+    while ri < lrows.len {
+        let cn = base_names.clone()
+        let qn = base_quals.clone()
+        let vs = lrows[ri].vals.clone()
+        // Append outer_row for correlated subqueries
+        let oi: u64 = 0u64
+        while oi < outer_row.vals.len() {
+            cn.push(outer_row.col_names[oi].clone())
+            qn.push(outer_row.qual_names[oi].clone())
+            vs.push(outer_row.vals[oi].clone())
+            oi = oi + 1u64
+        }
+        let tgts: Vec<LockTarget> = [LockTarget { db: db_k.clone(), table: tbl_k.clone(), row_id: lrows[ri].row_id }]
+        out.push(JoinedRow { eval_row: EvalRow { col_names: cn, qual_names: qn, vals: vs }, targets: move tgts })
+        ri = ri + 1u64
+    }
+    out
+}
+
+priv fn eval_table_factor(
+    eng: Engine,
+    sess: Session,
+    tf: TableFactor,
+    cte_map: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
+    outer_row: EvalRow,
+    params: [Value],
+) -> Vec<JoinedRow> needs { std.sys.Clock } {
+    match tf {
+        .Base { db, name, alias } => {
+            let db_k = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(name)
+            let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
+
+            // Check CTE first
+            if cte_map.get_view(tbl_k) is .Some(cte_pair) {
+                return build_joined_from_result(eff_alias, cte_pair.0, cte_pair.1)
+            }
+
+            // Virtual information_schema tables
+            if db_k == "information_schema" {
+                return query_information_schema(eng, tbl_k, eff_alias)
+            }
+
+            // Check views
+            if eng.dbs.get_view(db_k) is .Some(d) {
+                if d.views.get_view(tbl_k) is .Some(vd) {
+                    let (vcols, vrows) = run_select_readonly(eng, sess, vd.query.clone(), outer_row, params)
+                    return build_joined_from_result(eff_alias, vcols, vrows)
+                }
+            }
+
+            if scan_table_visible(eng, sess, db_k, tbl_k) is .Some((tcols, lrows)) {
+                return build_joined_from_live(db_k, tbl_k, eff_alias, tcols, lrows, outer_row)
+            }
+            []
+        }
+        .Subquery { query, alias } => {
+            let (scols, srows) = run_select_readonly(eng, sess, query, outer_row, params)
+            let eff_alias = ascii_to_lower(alias)
+            build_joined_from_result(eff_alias, scols, srows)
+        }
+        .Grouped { left, joins } => {
+            let acc = eval_table_factor(eng, sess, left, cte_map, outer_row, params)
+            let ji: u64 = 0u64
+            while ji < joins.len() {
+                let r = eval_table_factor(eng, sess, joins[ji].right, cte_map, outer_row, params)
+                acc = exec_join(eng, sess, acc, r, joins[ji].kind, joins[ji].on_expr, params)
+                ji = ji + 1u64
+            }
+            acc
+        }
+    }
+}
+
+priv fn build_joined_from_result(eff_alias: str, cols: [ResultCol], rows: [Vec<Value>]) -> Vec<JoinedRow> {
+    let base_names: Vec<str> = []
+    let base_quals: Vec<str> = []
+    let ci: u64 = 0u64
+    while ci < cols.len {
+        let cn = ascii_to_lower(cols[ci].name)
+        base_names.push(cn.clone())
+        base_quals.push("$eff_alias.$cn")
+        ci = ci + 1u64
+    }
+    let out: Vec<JoinedRow> = []
+    let ri: u64 = 0u64
+    while ri < rows.len {
+        out.push(JoinedRow {
+            eval_row: EvalRow { col_names: base_names.clone(), qual_names: base_quals.clone(), vals: rows[ri].clone() },
+            targets: [],
+        })
+        ri = ri + 1u64
+    }
+    out
+}
+
+priv fn merge_joined_rows(l: JoinedRow, r: JoinedRow) -> JoinedRow {
+    let cn = l.eval_row.col_names.clone()
+    let qn = l.eval_row.qual_names.clone()
+    let vs = l.eval_row.vals.clone()
+    let i: u64 = 0u64
+    while i < r.eval_row.vals.len() {
+        cn.push(r.eval_row.col_names[i].clone())
+        qn.push(r.eval_row.qual_names[i].clone())
+        vs.push(r.eval_row.vals[i].clone())
+        i = i + 1u64
+    }
+    let tgts = l.targets.clone()
+    let ti: u64 = 0u64
+    while ti < r.targets.len() {
+        tgts.push(r.targets[ti].clone())
+        ti = ti + 1u64
+    }
+    JoinedRow { eval_row: EvalRow { col_names: cn, qual_names: qn, vals: vs }, targets: move tgts }
+}
+
+priv fn make_null_pad(sample: JoinedRow) -> JoinedRow {
+    let vs: Vec<Value> = []
+    let i: u64 = 0u64
+    while i < sample.eval_row.col_names.len() {
+        vs.push(.Null)
+        i = i + 1u64
+    }
+    JoinedRow {
+        eval_row: EvalRow {
+            col_names: sample.eval_row.col_names.clone(),
+            qual_names: sample.eval_row.qual_names.clone(),
+            vals: vs,
+        },
+        targets: [],
+    }
+}
+
+priv fn cross_join(left: [JoinedRow], right: [JoinedRow]) -> Vec<JoinedRow> {
+    let out: Vec<JoinedRow> = []
+    let li: u64 = 0u64
+    while li < left.len {
+        let ri: u64 = 0u64
+        while ri < right.len {
+            out.push(merge_joined_rows(left[li], right[ri]))
+            ri = ri + 1u64
+        }
+        li = li + 1u64
+    }
+    out
+}
+
+priv fn exec_join(
+    eng: Engine,
+    sess: Session,
+    left: [JoinedRow],
+    right: [JoinedRow],
+    kind: JoinKind,
+    on_opt: Option<Expr>,
+    params: [Value],
+) -> Vec<JoinedRow> needs { std.sys.Clock } {
+    if kind == .Cross || on_opt is .None {
+        return cross_join(left, right)
+    }
+    let on_expr: Expr = if on_opt is .Some(e) { e } else { Expr.Lit(Value.Int(1)) }
+    let out: Vec<JoinedRow> = []
+
+    if kind == .Right {
+        let left_null = if left.len > 0u64 { make_null_pad(left[0]) } else { JoinedRow { eval_row: EvalRow.empty(), targets: [] } }
+        let ri: u64 = 0u64
+        while ri < right.len {
+            let matched = false
+            let li: u64 = 0u64
+            while li < left.len {
+                let merged = merge_joined_rows(left[li], right[ri])
+                if Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                    out.push(move merged)
+                    matched = true
+                }
+                li = li + 1u64
+            }
+            if !matched {
+                out.push(merge_joined_rows(left_null, right[ri]))
+            }
+            ri = ri + 1u64
+        }
+        return out
+    }
+
+    let right_null = if right.len > 0u64 { make_null_pad(right[0]) } else { JoinedRow { eval_row: EvalRow.empty(), targets: [] } }
+    let li: u64 = 0u64
+    while li < left.len {
+        let matched = false
+        let ri: u64 = 0u64
+        while ri < right.len {
+            let merged = merge_joined_rows(left[li], right[ri])
+            if Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                out.push(move merged)
+                matched = true
+            }
+            ri = ri + 1u64
+        }
+        if !matched && kind == .Left {
+            out.push(merge_joined_rows(left[li], right_null))
+        }
+        li = li + 1u64
+    }
+    out
+}
+
+// ─── Virtual information_schema ───────────────────────────────────────────────
+
+priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec<JoinedRow> {
+    if tbl_k == "tables" {
+        let cols: Vec<ResultCol> = [
+            ResultCol { name: "TABLE_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "TABLE_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "TABLE_TYPE", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "ENGINE", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "TABLE_COLLATION", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "AUTO_INCREMENT", table: eff_alias.clone(), col_type: .BigInt },
+        ]
+        let rows: Vec<Vec<Value>> = []
+        let db_names = eng.dbs.keys_view()
+        let di: u64 = 0u64
+        while di < db_names.len {
+            let dname = db_names[di].clone()
+            if eng.dbs.get_view(dname) is .Some(d) {
+                let tnames = d.tables.keys_view()
+                let ti: u64 = 0u64
+                while ti < tnames.len {
+                    let tname = tnames[ti].clone()
+                    let ai: Value = if d.tables.get_view(tname) is .Some(t) { .Int(t.auto_inc) } else { .Null }
+                    rows.push([
+                        .Text(dname.clone()),
+                        .Text(tname),
+                        .Text("BASE TABLE"),
+                        .Text("InnoDB"),
+                        .Text("utf8mb4_unicode_ci"),
+                        move ai,
+                    ])
+                    ti = ti + 1u64
+                }
+            }
+            di = di + 1u64
+        }
+        return build_joined_from_result(eff_alias, cols, rows)
+    }
+    if tbl_k == "columns" {
+        let cols: Vec<ResultCol> = [
+            ResultCol { name: "TABLE_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "TABLE_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "ORDINAL_POSITION", table: eff_alias.clone(), col_type: .Int },
+            ResultCol { name: "COLUMN_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "DATA_TYPE", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "COLUMN_TYPE", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "IS_NULLABLE", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "COLUMN_DEFAULT", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "EXTRA", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "COLLATION_NAME", table: eff_alias.clone(), col_type: .Varchar },
+        ]
+        let rows: Vec<Vec<Value>> = []
+        let db_names = eng.dbs.keys_view()
+        let di: u64 = 0u64
+        while di < db_names.len {
+            let dname = db_names[di].clone()
+            if eng.dbs.get_view(dname) is .Some(d) {
+                let tnames = d.tables.keys_view()
+                let ti: u64 = 0u64
+                while ti < tnames.len {
+                    let tname = tnames[ti].clone()
+                    if d.tables.get_view(tname) is .Some(t) {
+                        let ci: u64 = 0u64
+                        while ci < t.cols.len() {
+                            let c = t.cols[ci]
+                            rows.push([
+                                .Text(dname.clone()),
+                                .Text(tname.clone()),
+                                .Int((ci + 1u64).to_i64()),
+                                .Text(c.name.clone()),
+                                .Text(c.raw_type.clone()),
+                                .Text(c.raw_type.clone()),
+                                .Text(if c.nullable { "YES" } else { "NO" }),
+                                .Null,
+                                .Text(if c.auto_increment { "auto_increment" } else { "" }),
+                                .Text("utf8mb4_unicode_ci"),
+                            ])
+                            ci = ci + 1u64
+                        }
+                    }
+                    ti = ti + 1u64
+                }
+            }
+            di = di + 1u64
+        }
+        return build_joined_from_result(eff_alias, cols, rows)
+    }
+    if tbl_k == "statistics" {
+        let cols: Vec<ResultCol> = [
+            ResultCol { name: "TABLE_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "TABLE_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "INDEX_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "SEQ_IN_INDEX", table: eff_alias.clone(), col_type: .Int },
+            ResultCol { name: "COLUMN_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "NON_UNIQUE", table: eff_alias.clone(), col_type: .Int },
+            ResultCol { name: "INDEX_TYPE", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "SUB_PART", table: eff_alias.clone(), col_type: .Int },
+        ]
+        let rows: Vec<Vec<Value>> = []
+        let db_names = eng.dbs.keys_view()
+        let di: u64 = 0u64
+        while di < db_names.len {
+            let dname = db_names[di].clone()
+            if eng.dbs.get_view(dname) is .Some(d) {
+                let tnames = d.tables.keys_view()
+                let ti: u64 = 0u64
+                while ti < tnames.len {
+                    let tname = tnames[ti].clone()
+                    if d.tables.get_view(tname) is .Some(t) {
+                        let ii: u64 = 0u64
+                        while ii < t.indexes.len() {
+                            let idx = t.indexes[ii]
+                            let non_u: i64 = if idx.def.kind == .Primary || idx.def.kind == .Unique { 0 } else { 1 }
+                            let ci: u64 = 0u64
+                            while ci < idx.def.cols.len() {
+                                rows.push([
+                                    .Text(dname.clone()),
+                                    .Text(tname.clone()),
+                                    .Text(idx.def.name.clone()),
+                                    .Int((ci + 1u64).to_i64()),
+                                    .Text(idx.def.cols[ci].clone()),
+                                    .Int(non_u),
+                                    .Text("BTREE"),
+                                    .Null,
+                                ])
+                                ci = ci + 1u64
+                            }
+                            ii = ii + 1u64
+                        }
+                    }
+                    ti = ti + 1u64
+                }
+            }
+            di = di + 1u64
+        }
+        return build_joined_from_result(eff_alias, cols, rows)
+    }
+    if tbl_k == "schemata" {
+        let cols: Vec<ResultCol> = [ResultCol { name: "SCHEMA_NAME", table: eff_alias.clone(), col_type: .Varchar }]
+        let rows: Vec<Vec<Value>> = []
+        let db_names = eng.dbs.keys_view()
+        let di: u64 = 0u64
+        while di < db_names.len {
+            rows.push([.Text(db_names[di].clone())])
+            di = di + 1u64
+        }
+        return build_joined_from_result(eff_alias, cols, rows)
+    }
+    []
+}
+
+// ─── SHOW statements ──────────────────────────────────────────────────────────
+
+priv fn exec_show(eng: Engine, sess: Session, what: str, target: str) -> ExecResult {
+    if what == "DATABASES" {
+        let rows: Vec<Vec<Value>> = []
+        let keys = eng.dbs.keys_view()
+        let i: u64 = 0u64
+        while i < keys.len { rows.push([.Text(keys[i].clone())]); i = i + 1u64 }
+        return .Rows { cols: [ResultCol { name: "Database", table: "", col_type: .Varchar }], rows }
+    }
+    if what == "TABLES" {
+        let rows: Vec<Vec<Value>> = []
+        if eng.dbs.get_view(sess.current_db) is .Some(d) {
+            let keys = d.tables.keys_view()
+            let i: u64 = 0u64
+            while i < keys.len { rows.push([.Text(keys[i].clone())]); i = i + 1u64 }
+        }
+        return .Rows { cols: [ResultCol { name: "Tables_in_${sess.current_db}", table: "", col_type: .Varchar }], rows }
+    }
+    if what == "COLUMNS" {
+        let rows: Vec<Vec<Value>> = []
+        let tk = ascii_to_lower(target)
+        if eng.dbs.get_view(sess.current_db) is .Some(d) {
+            if d.tables.get_view(tk) is .Some(t) {
+                let i: u64 = 0u64
+                while i < t.cols.len() {
+                    let c = t.cols[i]
+                    rows.push([
+                        .Text(c.name.clone()),
+                        .Text("varchar"),
+                        .Text(if c.nullable { "YES" } else { "NO" }),
+                        .Text(if c.primary_key { "PRI" } else if c.unique_key { "UNI" } else { "" }),
+                        .Null,
+                        .Text(if c.auto_increment { "auto_increment" } else { "" }),
+                    ])
+                    i = i + 1u64
+                }
+            }
+        }
+        return .Rows {
+            cols: [
+                ResultCol { name: "Field", table: "", col_type: .Varchar },
+                ResultCol { name: "Type", table: "", col_type: .Varchar },
+                ResultCol { name: "Null", table: "", col_type: .Varchar },
+                ResultCol { name: "Key", table: "", col_type: .Varchar },
+                ResultCol { name: "Default", table: "", col_type: .Varchar },
+                ResultCol { name: "Extra", table: "", col_type: .Varchar },
+            ],
+            rows,
+        }
+    }
+    .Rows { cols: [ResultCol { name: "Variable_name", table: "", col_type: .Varchar }, ResultCol { name: "Value", table: "", col_type: .Varchar }], rows: [] }
+}
+
+// ─── DML: INSERT / UPDATE / DELETE ────────────────────────────────────────────
+
+priv fn exec_insert(
+    mut eng: Engine,
+    mut sess: Session,
+    db: str,
+    table: str,
+    cols: [str],
+    row_exprs: [Vec<Expr>],
+    select_src: Option<SelectStmt>,
+    ignore: bool,
+    replace: bool,
+    on_dup: [Assignment],
+    params: [Value],
+    log_wal: bool,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
+    let db_k = resolve_db(db, sess)
+    let tbl_k = ascii_to_lower(table)
+    if db_k.is_empty() { return .Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" } }
+
+    // Fetch table schema snapshot
+    let tcols: Vec<ColDef> = []
+    let t_auto_inc: i64 = 1
+    let t_fks: Vec<ForeignKeyDef> = []
+    if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(tbl_k) is .Some(t) {
+            tcols = t.cols.clone()
+            t_auto_inc = t.auto_inc
+            t_fks = t.foreign_keys.clone()
+        } else {
+            return .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" }
+        }
+    } else {
+        return .Err { code: 1049u16, sqlstate: "42000", msg: "Unknown database '$db_k'" }
+    }
+
+    // Materialize input value rows
+    let raw_rows: Vec<Vec<Value>> = []
+    let explicit_val_last_id: u64 = 0u64
+    if select_src is .Some(sel) {
+        let (_, srows) = run_select_readonly(eng, sess, sel, EvalRow.empty(), params)
+        raw_rows = srows
+    } else {
+        let ri: u64 = 0u64
+        while ri < row_exprs.len {
+            let rv: Vec<Value> = []
+            let ei: u64 = 0u64
+            while ei < row_exprs[ri].len() {
+                let ev = eval_expr(eng, sess, row_exprs[ri][ei], EvalRow.empty(), params)
+                if row_exprs[ri][ei] is .Func { name, args, .. } {
+                    if ascii_to_upper(name) == "LAST_INSERT_ID" && args.len() == 1u64 {
+                        let lid_i = Value.as_i64(ev) ?? 0
+                        if lid_i > 0 { explicit_val_last_id = lid_i.to_u64() }
+                    }
+                }
+                rv.push(move ev)
+                ei = ei + 1u64
+            }
+            raw_rows.push(move rv)
+            ri = ri + 1u64
+        }
+    }
+
+    let implicit_tx = !sess.tx.active
+    if implicit_tx {
+        let tid = eng.alloc_tx_id()
+        sess.tx.begin(tid)
+    }
+
+    let affected: u64 = 0u64
+    let last_id: u64 = explicit_val_last_id
+    let next_ai = t_auto_inc
+
+    let ri: u64 = 0u64
+    while ri < raw_rows.len() {
+        let full_vals = build_full_insert_row(eng, sess, tcols, cols, raw_rows[ri], mut next_ai, params)
+        // Find auto_inc value for last_insert_id
+        let ci: u64 = 0u64
+        while ci < tcols.len() {
+            if tcols[ci].auto_increment {
+                if Value.as_i64(full_vals[ci]) is .Some(aid) {
+                    if aid > 0 { last_id = aid.to_u64() }
+                }
+            }
+            ci = ci + 1u64
+        }
+
+        // Check foreign keys if enabled
+        if sess.fk_checks && t_fks.len() > 0u64 {
+            if check_fk_parents(eng, sess, db_k, tcols, t_fks, full_vals) is .Err(fk_err) {
+                if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                return .Err { code: 1452u16, sqlstate: "23000", msg: fk_err }
+            }
+        }
+
+        // Check UNIQUE / PK conflict (against both base table and uncommitted overlay)
+        let dup_rid = find_duplicate_row(eng, sess, db_k, tbl_k, tcols, full_vals)
+        if dup_rid is .Some(existing_rid) {
+            if ignore {
+                ri = ri + 1u64
+                continue
+            }
+            if replace {
+                sess.tx.ops.push(TxOp { kind: .Update, db: db_k.clone(), table: tbl_k.clone(), row_id: existing_rid, vals: full_vals })
+                affected = affected + 2u64
+                ri = ri + 1u64
+                continue
+            }
+            if on_dup.len > 0u64 {
+                // Evaluate ON DUPLICATE KEY UPDATE assignments
+                let cur_vals = get_visible_row_vals(eng, sess, db_k, tbl_k, existing_rid) ?? full_vals.clone()
+                let updated = apply_assignments_with_new(eng, sess, tcols, cur_vals, full_vals, on_dup, params)
+                let oi: u64 = 0u64
+                while oi < on_dup.len {
+                    if on_dup[oi].expr is .Func { name, args, .. } {
+                        if ascii_to_upper(name) == "LAST_INSERT_ID" && args.len() == 1u64 {
+                            let tk = ascii_to_lower(on_dup[oi].col)
+                            let cj: u64 = 0u64
+                            while cj < tcols.len() {
+                                if ascii_to_lower(tcols[cj].name) == tk {
+                                    let lid_i = Value.as_i64(updated[cj]) ?? 0
+                                    if lid_i > 0 { last_id = lid_i.to_u64() }
+                                    break
+                                }
+                                cj = cj + 1u64
+                            }
+                        }
+                    }
+                    oi = oi + 1u64
+                }
+                sess.tx.ops.push(TxOp { kind: .Update, db: db_k.clone(), table: tbl_k.clone(), row_id: existing_rid, vals: updated })
+                affected = affected + 2u64
+                ri = ri + 1u64
+                continue
+            }
+            if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+            return .Err { code: 1062u16, sqlstate: "23000", msg: "Duplicate entry for key in table '$table'" }
+        }
+
+        let temp_id = sess.tx.alloc_temp_id()
+        sess.tx.ops.push(TxOp { kind: .Insert, db: db_k.clone(), table: tbl_k.clone(), row_id: temp_id, vals: full_vals })
+        affected = affected + 1u64
+        ri = ri + 1u64
+    }
+
+    // Persist updated auto_inc on table
+    if eng.dbs.remove(db_k) is .Some(d) {
+        if d.tables.remove(tbl_k) is .Some(t) {
+            if next_ai > t.auto_inc { t.auto_inc = next_ai }
+            d.tables.insert(tbl_k.clone(), move t)
+        }
+        eng.dbs.insert(db_k.clone(), move d)
+    }
+
+    if implicit_tx {
+        let cr = commit_tx(mut eng, mut sess, log_wal)
+        if cr is .Err { code, sqlstate, msg } {
+            return .Err { code, sqlstate, msg }
+        }
+    }
+
+    if last_id > 0u64 { sess.last_insert_id = last_id }
+    sess.affected_rows = affected
+    .Ok { affected_rows: affected, last_insert_id: last_id, info: "" }
+}
+
+priv fn build_full_insert_row(
+    eng: Engine,
+    sess: Session,
+    tcols: [ColDef],
+    target_cols: [str],
+    in_vals: [Value],
+    mut next_ai: i64,
+    params: [Value],
+) -> Vec<Value> needs { std.sys.Clock } {
+    let vals: Vec<Value> = []
+    let provided: Vec<bool> = []
+    let ci: u64 = 0u64
+    while ci < tcols.len {
+        vals.push(.Null)
+        provided.push(false)
+        ci = ci + 1u64
+    }
+
+    if target_cols.len == 0u64 {
+        let i: u64 = 0u64
+        while i < in_vals.len && i < tcols.len {
+            vals[i] = coerce_value(in_vals[i], tcols[i].ty)
+            provided[i] = true
+            i = i + 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < target_cols.len && i < in_vals.len {
+            let ck = ascii_to_lower(target_cols[i])
+            let j: u64 = 0u64
+            while j < tcols.len {
+                if ascii_to_lower(tcols[j].name) == ck {
+                    vals[j] = coerce_value(in_vals[i], tcols[j].ty)
+                    provided[j] = true
+                    break
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+
+    // Apply AUTO_INCREMENT and DEFAULT values
+    let i: u64 = 0u64
+    while i < tcols.len {
+        if tcols[i].auto_increment {
+            if !provided[i] || Value.is_null(vals[i]) || (Value.as_i64(vals[i]) ?? 0) == 0 {
+                vals[i] = .Int(next_ai)
+                next_ai = next_ai + 1
+            } else if Value.as_i64(vals[i]) is .Some(n) {
+                if n >= next_ai { next_ai = n + 1 }
+            }
+        } else if !provided[i] {
+            if tcols[i].default_expr is .Some(de) {
+                let dv = eval_expr(eng, sess, de, EvalRow.empty(), params)
+                vals[i] = coerce_value(dv, tcols[i].ty)
+            }
+        }
+        i = i + 1u64
+    }
+
+    // Compute GENERATED ALWAYS AS columns
+    recompute_generated_cols(eng, sess, tcols, mut vals, params)
+    vals
+}
+
+priv fn recompute_generated_cols(
+    eng: Engine,
+    sess: Session,
+    tcols: [ColDef],
+    mut vals: Vec<Value>,
+    params: [Value],
+) needs { std.sys.Clock } {
+    let has_gen = false
+    let ci: u64 = 0u64
+    while ci < tcols.len {
+        if tcols[ci].generated_expr is .Some(_) { has_gen = true; break }
+        ci = ci + 1u64
+    }
+    if !has_gen { return }
+    let cnames: Vec<str> = []
+    let qnames: Vec<str> = []
+    ci = 0u64
+    while ci < tcols.len {
+        cnames.push(ascii_to_lower(tcols[ci].name))
+        qnames.push("")
+        ci = ci + 1u64
+    }
+    let er = EvalRow { col_names: cnames, qual_names: qnames, vals: vals.clone() }
+    ci = 0u64
+    while ci < tcols.len {
+        if tcols[ci].generated_expr is .Some(ge) {
+            let gv = eval_expr(eng, sess, ge, er, params)
+            vals[ci] = coerce_value(gv, tcols[ci].ty)
+        }
+        ci = ci + 1u64
+    }
+}
+
+priv fn find_duplicate_row(
+    eng: Engine,
+    sess: Session,
+    db_k: str,
+    tbl_k: str,
+    tcols: [ColDef],
+    vals: [Value],
+) -> Option<u64> {
+    if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(tbl_k) is .Some(t) {
+            // Fast check via PK int index
+            if t.pk_int_col is .Some(pk_ci) {
+                if Value.as_i64(vals[pk_ci]) is .Some(pkv) {
+                    if t.pk_int_idx.lookup(pkv) is .Some(rid) {
+                        return .Some(rid)
+                    }
+                }
+            }
+            // Check unique indexes
+            let ii: u64 = 0u64
+            while ii < t.indexes.len() {
+                if t.indexes[ii].def.kind == .Unique || t.indexes[ii].def.kind == .Primary {
+                    let kv = extract_key_vals(vals, t.indexes[ii].col_idxs.view_of())
+                    if !kv.1 {
+                        let key = encode_index_key(kv.0.view_of())
+                        if t.indexes[ii].entries.get_view(key) is .Some(rids) {
+                            if rids.len() > 0u64 { return .Some(rids[0]) }
+                        }
+                    }
+                }
+                ii = ii + 1u64
+            }
+            // Also check uncommitted tx inserts for same table
+            if sess.tx.active {
+                let oi: u64 = 0u64
+                while oi < sess.tx.ops.len() {
+                    let op = sess.tx.ops[oi]
+                    if op.kind == .Insert && op.db == db_k && op.table == tbl_k {
+                        if t.pk_int_col is .Some(pk_ci) {
+                            if !Value.is_null(vals[pk_ci]) && Value.cmp(vals[pk_ci], op.vals[pk_ci]) == Ordering.Equal {
+                                return .Some(op.row_id)
+                            }
+                        }
+                    }
+                    oi = oi + 1u64
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn get_visible_row_vals(eng: Engine, sess: Session, db_k: str, tbl_k: str, target_rid: u64) -> Option<Vec<Value>> {
+    if scan_table_visible(eng, sess, db_k, tbl_k) is .Some((_, lrows)) {
+        let i: u64 = 0u64
+        while i < lrows.len() {
+            if lrows[i].row_id == target_rid { return .Some(lrows[i].vals.clone()) }
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+priv fn apply_assignments_with_new(
+    eng: Engine,
+    sess: Session,
+    tcols: [ColDef],
+    cur_vals: [Value],
+    new_vals: [Value],
+    assigns: [Assignment],
+    params: [Value],
+) -> Vec<Value> needs { std.sys.Clock } {
+    let out = cur_vals.to_vec()
+    let cnames: Vec<str> = []
+    let qnames: Vec<str> = []
+    let ev_vals: Vec<Value> = []
+    let ci: u64 = 0u64
+    while ci < tcols.len {
+        let cn = ascii_to_lower(tcols[ci].name)
+        cnames.push(cn.clone())
+        qnames.push("")
+        ev_vals.push(cur_vals[ci].clone())
+        cnames.push(cn.clone())
+        qnames.push("__new__.$cn")
+        ev_vals.push(new_vals[ci].clone())
+        ci = ci + 1u64
+    }
+    let er = EvalRow { col_names: cnames, qual_names: qnames, vals: ev_vals }
+    let ai: u64 = 0u64
+    while ai < assigns.len {
+        let tk = ascii_to_lower(assigns[ai].col)
+        let j: u64 = 0u64
+        while j < tcols.len {
+            if ascii_to_lower(tcols[j].name) == tk {
+                let v = eval_expr(eng, sess, assigns[ai].expr, er, params)
+                out[j] = coerce_value(v, tcols[j].ty)
+                break
+            }
+            j = j + 1u64
+        }
+        ai = ai + 1u64
+    }
+    recompute_generated_cols(eng, sess, tcols, mut out, params)
+    out
+}
+
+priv fn check_fk_parents(
+    eng: Engine,
+    sess: Session,
+    db_k: str,
+    tcols: [ColDef],
+    fks: [ForeignKeyDef],
+    vals: [Value],
+) -> Result<(), str> {
+    let fi: u64 = 0u64
+    while fi < fks.len {
+        let fk = fks[fi]
+        if fk.cols.len() == 1u64 && fk.ref_cols.len() == 1u64 {
+            let ck = ascii_to_lower(fk.cols[0])
+            let col_i: Option<u64> = .None
+            let j: u64 = 0u64
+            while j < tcols.len {
+                if ascii_to_lower(tcols[j].name) == ck { col_i = .Some(j); break }
+                j = j + 1u64
+            }
+            if col_i is .Some(ci) {
+                let v = vals[ci]
+                if !Value.is_null(v) {
+                    let ref_tbl = ascii_to_lower(fk.ref_table)
+                    let ref_col = ascii_to_lower(fk.ref_cols[0])
+                    if scan_table_visible(eng, sess, db_k, ref_tbl) is .Some((rcols, rrows)) {
+                        let rci: Option<u64> = .None
+                        let k: u64 = 0u64
+                        while k < rcols.len() {
+                            if ascii_to_lower(rcols[k].name) == ref_col { rci = .Some(k); break }
+                            k = k + 1u64
+                        }
+                        if rci is .Some(rk) {
+                            let found = false
+                            let ri: u64 = 0u64
+                            while ri < rrows.len() {
+                                if Value.cmp(rrows[ri].vals[rk], v) == Ordering.Equal { found = true; break }
+                                ri = ri + 1u64
+                            }
+                            if !found {
+                                return .Err("Cannot add or update a child row: a foreign key constraint fails (`$ref_tbl`.`$ref_col`)")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fi = fi + 1u64
+    }
+    .Ok(())
+}
+
+priv fn exec_update(
+    mut eng: Engine,
+    mut sess: Session,
+    db: str,
+    table: str,
+    alias: str,
+    _joins: [JoinClause],
+    sets: [Assignment],
+    where_clause: Option<Expr>,
+    _order_by: [OrderItem],
+    limit: Option<Expr>,
+    params: [Value],
+    log_wal: bool,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
+    let db_k = resolve_db(db, sess)
+    let tbl_k = ascii_to_lower(table)
+    let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
+
+    let scan_res: Option<(Vec<ColDef>, Vec<LiveRow>)> = if try_indexed_scan(eng, sess, db_k, tbl_k, where_clause, params) is .Some(p) {
+        Option.Some(p)
+    } else {
+        scan_table_visible(eng, sess, db_k, tbl_k)
+    }
+    if scan_res is .None {
+        return .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" }
+    }
+    let (tcols, lrows): (Vec<ColDef>, Vec<LiveRow>) = if scan_res is .Some(p) { p } else { ([], []) }
+
+    let lim_opt: Option<u64> = if limit is .Some(le) {
+        let v = Value.as_i64(eval_expr(eng, sess, le, EvalRow.empty(), params)) ?? 0
+        .Some(if v < 0 { 0u64 } else { v.to_u64() })
+    } else { .None }
+
+    let implicit_tx = !sess.tx.active
+    if implicit_tx {
+        let tid = eng.alloc_tx_id()
+        sess.tx.begin(tid)
+    }
+
+    let cnames: Vec<str> = []
+    let qnames: Vec<str> = []
+    let ci: u64 = 0u64
+    while ci < tcols.len() {
+        let cn = ascii_to_lower(tcols[ci].name)
+        cnames.push(cn.clone())
+        qnames.push("$eff_alias.$cn")
+        ci = ci + 1u64
+    }
+
+    let affected: u64 = 0u64
+    let update_last_id: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < lrows.len() {
+        if lim_opt is .Some(lim) { if affected >= lim { break } }
+        let er = EvalRow { col_names: cnames.clone(), qual_names: qnames.clone(), vals: lrows[ri].vals.clone() }
+        let matched = if where_clause is .Some(w) {
+            Value.is_truthy(eval_expr(eng, sess, w, er, params))
+        } else { true }
+
+        if matched {
+            let lock_key = "$db_k.$tbl_k#${lrows[ri].row_id}"
+            match eng.locks.try_acquire(sess.tx.tx_id, lock_key) {
+                .Acquired => {}
+                .Deadlock => {
+                    eng.locks.clear_wait(sess.tx.tx_id)
+                    if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                    return .Err { code: 1213u16, sqlstate: "40001", msg: "Deadlock found when trying to get lock" }
+                }
+                .Blocked(_) => {
+                    eng.locks.clear_wait(sess.tx.tx_id)
+                    if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                    return .Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout exceeded" }
+                }
+            }
+
+            let new_vals = lrows[ri].vals.clone()
+            let ai: u64 = 0u64
+            while ai < sets.len {
+                let tk = ascii_to_lower(sets[ai].col)
+                let j: u64 = 0u64
+                while j < tcols.len() {
+                    if ascii_to_lower(tcols[j].name) == tk {
+                        let v = eval_expr(eng, sess, sets[ai].expr, er, params)
+                        if sets[ai].expr is .Func { name, args, .. } {
+                            if ascii_to_upper(name) == "LAST_INSERT_ID" && args.len() == 1u64 {
+                                let lid_i = Value.as_i64(v) ?? 0
+                                if lid_i > 0 {
+                                    update_last_id = lid_i.to_u64()
+                                    sess.last_insert_id = update_last_id
+                                }
+                            }
+                        }
+                        new_vals[j] = coerce_value(v, tcols[j].ty)
+                        break
+                    }
+                    j = j + 1u64
+                }
+                ai = ai + 1u64
+            }
+            recompute_generated_cols(eng, sess, tcols, mut new_vals, params)
+            sess.tx.ops.push(TxOp {
+                kind: .Update,
+                db: db_k.clone(),
+                table: tbl_k.clone(),
+                row_id: lrows[ri].row_id,
+                vals: new_vals,
+            })
+            affected = affected + 1u64
+        }
+        ri = ri + 1u64
+    }
+
+    if implicit_tx {
+        let cr = commit_tx(mut eng, mut sess, log_wal)
+        if cr is .Err { code, sqlstate, msg } { return .Err { code, sqlstate, msg } }
+    }
+    sess.affected_rows = affected
+    .Ok { affected_rows: affected, last_insert_id: update_last_id, info: "" }
+}
+
+priv fn exec_delete(
+    mut eng: Engine,
+    mut sess: Session,
+    db: str,
+    table: str,
+    alias: str,
+    where_clause: Option<Expr>,
+    _order_by: [OrderItem],
+    limit: Option<Expr>,
+    params: [Value],
+    log_wal: bool,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
+    let db_k = resolve_db(db, sess)
+    let tbl_k = ascii_to_lower(table)
+    let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
+
+    let scan_res: Option<(Vec<ColDef>, Vec<LiveRow>)> = if try_indexed_scan(eng, sess, db_k, tbl_k, where_clause, params) is .Some(p) {
+        Option.Some(p)
+    } else {
+        scan_table_visible(eng, sess, db_k, tbl_k)
+    }
+    if scan_res is .None {
+        return .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" }
+    }
+    let (tcols, lrows): (Vec<ColDef>, Vec<LiveRow>) = if scan_res is .Some(p) { p } else { ([], []) }
+
+    let lim_opt: Option<u64> = if limit is .Some(le) {
+        let v = Value.as_i64(eval_expr(eng, sess, le, EvalRow.empty(), params)) ?? 0
+        .Some(if v < 0 { 0u64 } else { v.to_u64() })
+    } else { .None }
+
+    let implicit_tx = !sess.tx.active
+    if implicit_tx {
+        let tid = eng.alloc_tx_id()
+        sess.tx.begin(tid)
+    }
+
+    let cnames: Vec<str> = []
+    let qnames: Vec<str> = []
+    let ci: u64 = 0u64
+    while ci < tcols.len() {
+        let cn = ascii_to_lower(tcols[ci].name)
+        cnames.push(cn.clone())
+        qnames.push("$eff_alias.$cn")
+        ci = ci + 1u64
+    }
+
+    let affected: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < lrows.len() {
+        if lim_opt is .Some(lim) { if affected >= lim { break } }
+        let er = EvalRow { col_names: cnames.clone(), qual_names: qnames.clone(), vals: lrows[ri].vals.clone() }
+        let matched = if where_clause is .Some(w) {
+            Value.is_truthy(eval_expr(eng, sess, w, er, params))
+        } else { true }
+
+        if matched {
+            let lock_key = "$db_k.$tbl_k#${lrows[ri].row_id}"
+            match eng.locks.try_acquire(sess.tx.tx_id, lock_key) {
+                .Acquired => {}
+                .Deadlock => {
+                    eng.locks.clear_wait(sess.tx.tx_id)
+                    if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                    return .Err { code: 1213u16, sqlstate: "40001", msg: "Deadlock found when trying to get lock" }
+                }
+                .Blocked(_) => {
+                    eng.locks.clear_wait(sess.tx.tx_id)
+                    if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                    return .Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout exceeded" }
+                }
+            }
+            sess.tx.ops.push(TxOp {
+                kind: .Delete,
+                db: db_k.clone(),
+                table: tbl_k.clone(),
+                row_id: lrows[ri].row_id,
+                vals: [],
+            })
+            affected = affected + 1u64
+        }
+        ri = ri + 1u64
+    }
+
+    if implicit_tx {
+        let cr = commit_tx(mut eng, mut sess, log_wal)
+        if cr is .Err { code, sqlstate, msg } { return .Err { code, sqlstate, msg } }
+    }
+    sess.affected_rows = affected
+    .Ok { affected_rows: affected, last_insert_id: 0u64, info: "" }
+}
+
+// ─── End-to-end Engine Test (OLTP order, rollback, FULLTEXT, WAL recovery) ──
+
+test "exec end-to-end oltp order rollback fulltext and wal recovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_e2e", true)
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE app_test", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE app_test", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess,
+            "CREATE TABLE products (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(255) NOT NULL, price DECIMAL(10,4) NOT NULL, stock INT NOT NULL DEFAULT 0, FULLTEXT KEY ft_name (name))",
+            []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess,
+            "INSERT INTO products (name, price, stock) VALUES ('Classic Widget', 5.0000, 10), ('Ceramic Mug', 2.5000, 20)",
+            []) is .Ok { affected_rows: 2u64, .. }
+
+        // Checkout inside explicit transaction, then verify rollback restores stock
+        assert execute_sql(mut eng, mut sess, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "UPDATE products SET stock = stock - 3 WHERE id = ?", [.Int(1)]) is .Ok { affected_rows: 1u64, .. }
+        let mid = execute_sql(mut eng, mut sess, "SELECT stock FROM products WHERE id = 1", [])
+        assert mid is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(7)
+        assert execute_sql(mut eng, mut sess, "ROLLBACK", []) is .Ok { .. }
+
+        let after_rb = execute_sql(mut eng, mut sess, "SELECT stock FROM products WHERE id = 1", [])
+        assert after_rb is .Rows { rows, .. } && rows[0][0] == .Int(10)
+
+        // Now commit a real checkout with exact DECIMAL tax calculation
+        assert execute_sql(mut eng, mut sess, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "UPDATE products SET stock = stock - 2 WHERE id = 1", []) is .Ok { affected_rows: 1u64, .. }
+        assert execute_sql(mut eng, mut sess, "COMMIT", []) is .Ok { .. }
+
+        // Verify FULLTEXT search + exact money arithmetic
+        let ft_res = execute_sql(mut eng, mut sess,
+            "SELECT name, price * 1.16 AS taxed FROM products WHERE MATCH(name) AGAINST('widget' IN NATURAL LANGUAGE MODE) > 0",
+            [])
+        assert ft_res is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Text("Classic Widget")
+        assert ft_res is .Rows { rows, .. } && Value.to_text(rows[0][1]) == "5.800000"
+
+        // Restart recovery from WAL into a brand-new Engine!
+        let eng2 = Engine.new("/memdb_e2e", true)
+        let replayed = recover_from_wal(mut eng2)
+        assert replayed >= 4u64
+        let sess2 = Session.new(2u64, "")
+        assert execute_sql(mut eng2, mut sess2, "USE app_test", []) is .Ok { .. }
+        let rec_res = execute_sql(mut eng2, mut sess2, "SELECT stock FROM products WHERE id = 1", [])
+        assert rec_res is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(8)
+    }
+}

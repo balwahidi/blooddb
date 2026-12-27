@@ -1,0 +1,1592 @@
+// Recursive-descent SQL parser for MySQL/MariaDB dialect.
+namespace blooddb;
+
+pub struct ParseError {
+    pub msg: str,
+    pub pos: u64,
+}
+
+pub struct Parser {
+    pub toks: Vec<Token>,
+    pub idx: u64,
+    pub next_param: u64,
+}
+
+pub fn parse_sql(sql: str) -> Stmt fails { ParseError } {
+    let toks = tokenize(sql)
+    let p = Parser { toks, idx: 0u64, next_param: 0u64 }
+    while p.peek().kind == .Semi { p.advance() }
+    if p.peek().kind == .Eof { return .Noop }
+    let stmt = p.parse_stmt()?
+    while p.peek().kind == .Semi { p.advance() }
+    stmt
+}
+
+pub fn parse_sql_count_params(sql: str) -> (Stmt, u64) fails { ParseError } {
+    let toks = tokenize(sql)
+    let p = Parser { toks, idx: 0u64, next_param: 0u64 }
+    while p.peek().kind == .Semi { p.advance() }
+    if p.peek().kind == .Eof { return (.Noop, 0u64) }
+    let stmt = p.parse_stmt()?
+    (stmt, p.next_param)
+}
+
+priv fn Parser.peek(p: Parser) -> Token {
+    if p.idx < p.toks.len() {
+        p.toks[p.idx].clone()
+    } else {
+        Token { kind: .Eof, text: "", pos: 0u64 }
+    }
+}
+
+priv fn Parser.peek_at(p: Parser, off: u64) -> Token {
+    let k = p.idx + off
+    if k < p.toks.len() {
+        p.toks[k].clone()
+    } else {
+        Token { kind: .Eof, text: "", pos: 0u64 }
+    }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let t = p.peek()
+    if p.idx < p.toks.len() {
+        p.idx = p.idx + 1u64
+    }
+    t
+}
+
+priv fn Parser.is_kw(p: Parser, kw: str) -> bool {
+    let t = p.peek()
+    t.kind == .Ident && cmp_str_ci(t.text, kw) == Ordering.Equal
+}
+
+priv fn Parser.is_kw_at(p: Parser, off: u64, kw: str) -> bool {
+    let t = p.peek_at(off)
+    t.kind == .Ident && cmp_str_ci(t.text, kw) == Ordering.Equal
+}
+
+priv fn Parser.eat_kw(mut p: Parser, kw: str) -> bool {
+    if p.is_kw(kw) {
+        p.advance()
+        return true
+    }
+    false
+}
+
+priv fn Parser.eat_kind(mut p: Parser, k: TokKind) -> bool {
+    if p.peek().kind == k {
+        p.advance()
+        return true
+    }
+    false
+}
+
+priv fn Parser.expect_kind(mut p: Parser, k: TokKind, label: str) fails { ParseError } {
+    let t = p.peek()
+    if t.kind != k {
+        fail ParseError { msg: "Expected $label, got '${t.text}'", pos: t.pos }
+    }
+    let _ = p.advance()
+}
+
+priv fn Parser.expect_kw(mut p: Parser, kw: str) fails { ParseError } {
+    let t = p.peek()
+    if !p.is_kw(kw) {
+        fail ParseError { msg: "Expected keyword $kw, got '${t.text}'", pos: t.pos }
+    }
+    let _ = p.advance()
+}
+
+priv fn Parser.parse_ident(mut p: Parser) -> str fails { ParseError } {
+    let t = p.peek()
+    if t.kind == .Ident || t.kind == .QuotedIdent {
+        p.advance()
+        return t.text
+    }
+    fail ParseError { msg: "Expected identifier, got '${t.text}'", pos: t.pos }
+}
+
+priv fn Parser.parse_db_table(mut p: Parser) -> (str, str) fails { ParseError } {
+    let first = p.parse_ident()?
+    if p.eat_kind(.Dot) {
+        let second = p.parse_ident()?
+        return (first, second)
+    }
+    ("", first)
+}
+
+priv fn is_clause_kw(s: str) -> bool {
+    let u = ascii_to_upper(s)
+    u == "FROM" || u == "WHERE" || u == "GROUP" || u == "HAVING" || u == "ORDER" ||
+    u == "LIMIT" || u == "OFFSET" || u == "JOIN" || u == "INNER" || u == "LEFT" ||
+    u == "RIGHT" || u == "CROSS" || u == "STRAIGHT_JOIN" || u == "ON" || u == "USING" ||
+    u == "SET" || u == "VALUES" || u == "UNION" || u == "FOR" || u == "LOCK" ||
+    u == "INTO" || u == "AS" || u == "THEN" || u == "ELSE" || u == "END" || u == "WHEN"
+}
+
+priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { ParseError } {
+    let t = p.peek()
+    if t.kind == .LParen {
+        return .Select(p.parse_select_stmt()?)
+    }
+    if t.kind != .Ident {
+        fail ParseError { msg: "Unexpected token '${t.text}' at start of statement", pos: t.pos }
+    }
+    let kw = ascii_to_upper(t.text)
+    if kw == "SELECT" || kw == "WITH" {
+        return .Select(p.parse_select_stmt()?)
+    }
+    if kw == "INSERT" || kw == "REPLACE" {
+        return p.parse_insert_stmt()?
+    }
+    if kw == "UPDATE" {
+        return p.parse_update_stmt()?
+    }
+    if kw == "DELETE" {
+        return p.parse_delete_stmt()?
+    }
+    if kw == "CREATE" {
+        return p.parse_create_stmt()?
+    }
+    if kw == "DROP" {
+        return p.parse_drop_stmt()?
+    }
+    if kw == "ALTER" {
+        return p.parse_alter_stmt()?
+    }
+    if kw == "TRUNCATE" {
+        p.advance()
+        let _ = p.eat_kw("TABLE")
+        let dt = p.parse_db_table()?
+        return .TruncateTable { db: dt.0, name: dt.1 }
+    }
+    if kw == "USE" {
+        p.advance()
+        let name = p.parse_ident()?
+        return .UseDb(name)
+    }
+    if kw == "BEGIN" {
+        p.advance()
+        let _ = p.eat_kw("WORK")
+        return .Begin
+    }
+    if kw == "START" {
+        p.advance()
+        p.expect_kw("TRANSACTION")?
+        // Optional READ ONLY / READ WRITE / WITH CONSISTENT SNAPSHOT
+        while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+        return .Begin
+    }
+    if kw == "COMMIT" {
+        p.advance()
+        while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+        return .Commit
+    }
+    if kw == "ROLLBACK" {
+        p.advance()
+        let _ = p.eat_kw("WORK")
+        if p.eat_kw("TO") {
+            let _ = p.eat_kw("SAVEPOINT")
+            let sp = p.parse_ident()?
+            return .RollbackTo(sp)
+        }
+        while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+        return .Rollback
+    }
+    if kw == "SAVEPOINT" {
+        p.advance()
+        let sp = p.parse_ident()?
+        return .Savepoint(sp)
+    }
+    if kw == "RELEASE" {
+        p.advance()
+        let _ = p.eat_kw("SAVEPOINT")
+        let sp = p.parse_ident()?
+        return .ReleaseSavepoint(sp)
+    }
+    if kw == "SET" {
+        return p.parse_set_stmt()?
+    }
+    if kw == "SHOW" {
+        return p.parse_show_stmt()?
+    }
+    if kw == "DESCRIBE" || kw == "DESC" {
+        p.advance()
+        let dt = p.parse_db_table()?
+        return .Describe { db: dt.0, table: dt.1 }
+    }
+    if kw == "DO" {
+        p.advance()
+        let exprs: Vec<Expr> = []
+        loop {
+            exprs.push(p.parse_expr()?)
+            if !p.eat_kind(.Comma) { break }
+        }
+        return .DoExpr(exprs)
+    }
+    if kw == "LOCK" || kw == "UNLOCK" || kw == "ANALYZE" || kw == "OPTIMIZE" || kw == "FLUSH" || kw == "CHECK" || kw == "RESET" || kw == "KILL" {
+        while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+        return .Noop
+    }
+    fail ParseError { msg: "Unsupported statement starting with '${t.text}'", pos: t.pos }
+}
+
+// ─── SET / SET STATEMENT ──────────────────────────────────────────────────────
+
+priv fn Parser.parse_set_stmt(mut p: Parser) -> Stmt fails { ParseError } {
+    p.advance() // SET
+    // SET STATEMENT max_statement_time=5 FOR SELECT ...
+    if p.eat_kw("STATEMENT") {
+        let max_ms: u64 = 0u64
+        while !p.is_kw("FOR") && p.peek().kind != .Eof {
+            let name = ascii_to_lower(p.parse_ident()?)
+            p.expect_kind(.Eq, "=")?
+            let val_expr = p.parse_expr()?
+            if name == "max_statement_time" {
+                match val_expr {
+                    .Lit(.Int(n)) => if n > 0 { max_ms = n.to_u64() * 1000u64 },
+                    .Lit(.Dec(d)) => {
+                        let ms = (Decimal.to_f64(d) * 1000.0).to_u64()
+                        max_ms = ms
+                    }
+                    _ => {}
+                }
+            }
+            let _ = p.eat_kind(.Comma)
+        }
+        p.expect_kw("FOR")?
+        let inner = p.parse_stmt()?
+        return .SetStatement { max_time_ms: max_ms, inner }
+    }
+    if p.is_kw("NAMES") || p.is_kw("CHARACTER") || p.is_kw("CHARSET") || p.is_kw("TRANSACTION") || p.is_kw("SESSION") && p.is_kw_at(1u64, "TRANSACTION") || p.is_kw("GLOBAL") && p.is_kw_at(1u64, "TRANSACTION") {
+        while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+        return .Noop
+    }
+    let items: Vec<SetVarItem> = []
+    loop {
+        let is_global = false
+        let is_user = false
+        if p.eat_kw("GLOBAL") { is_global = true }
+        else if p.eat_kw("SESSION") || p.eat_kw("LOCAL") {}
+        let name = ""
+        let t = p.peek()
+        if t.kind == .Var {
+            is_user = true
+            name = p.advance().text
+        } else if t.kind == .SysVar {
+            let raw = p.advance().text
+            let low = ascii_to_lower(raw)
+            if low.starts_with("global.") {
+                is_global = true
+                name = raw[7u64..raw.len()].clone()
+            } else if low.starts_with("session.") {
+                name = raw[8u64..raw.len()].clone()
+            } else {
+                name = raw
+            }
+        } else {
+            name = p.parse_ident()?
+        }
+        if !p.eat_kind(.Eq) {
+            p.expect_kind(.Assign, "=")?
+        }
+        let expr = p.parse_expr()?
+        items.push(SetVarItem { is_global, is_user, name, expr })
+        if !p.eat_kind(.Comma) { break }
+    }
+    .SetVars(items)
+}
+
+// ─── SHOW ─────────────────────────────────────────────────────────────────────
+
+priv fn Parser.parse_show_stmt(mut p: Parser) -> Stmt fails { ParseError } {
+    p.advance() // SHOW
+    let _ = p.eat_kw("FULL")
+    let _ = p.eat_kw("GLOBAL")
+    let _ = p.eat_kw("SESSION")
+    let kind = ascii_to_upper(p.parse_ident()?)
+    let target = ""
+    let like_pat = ""
+    if kind == "CREATE" {
+        let _ = p.eat_kw("TABLE")
+        let dt = p.parse_db_table()?
+        target = dt.1
+    } else if kind == "COLUMNS" || kind == "FIELDS" || kind == "INDEX" || kind == "INDEXES" || kind == "KEYS" {
+        if p.eat_kw("FROM") || p.eat_kw("IN") {
+            let dt = p.parse_db_table()?
+            target = dt.1
+        }
+    } else if kind == "TABLES" {
+        if p.eat_kw("FROM") || p.eat_kw("IN") {
+            target = p.parse_ident()?
+        }
+    }
+    if p.eat_kw("LIKE") {
+        if p.peek().kind == .Str {
+            like_pat = p.advance().text
+        }
+    }
+    while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+    .Show { kind, target, like_pat }
+}
+
+// ─── CREATE / DROP / ALTER ────────────────────────────────────────────────────
+
+priv fn Parser.parse_create_stmt(mut p: Parser) -> Stmt fails { ParseError } {
+    p.advance() // CREATE
+    let replace = false
+    if p.eat_kw("OR") {
+        p.expect_kw("REPLACE")?
+        replace = true
+    }
+    let temporary = p.eat_kw("TEMPORARY")
+    if p.eat_kw("DATABASE") || p.eat_kw("SCHEMA") {
+        let if_not_exists = p.eat_if_not_exists()
+        let name = p.parse_ident()?
+        while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+        return .CreateDb { name, if_not_exists }
+    }
+    if p.eat_kw("TABLE") {
+        let if_not_exists = p.eat_if_not_exists()
+        let dt = p.parse_db_table()?
+        let cols: Vec<ColDef> = []
+        let indexes: Vec<IndexDef> = []
+        let foreign_keys: Vec<ForeignKeyDef> = []
+        let select_as: Option<SelectStmt> = .None
+        if p.eat_kw("LIKE") {
+            let src = p.parse_db_table()?
+            while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+            return .CreateTableLike { db: dt.0, name: dt.1, if_not_exists, src_db: src.0, src_table: src.1 }
+        }
+        if p.eat_kind(.LParen) {
+            while p.peek().kind != .RParen && p.peek().kind != .Eof {
+                p.parse_table_element(mut cols, mut indexes, mut foreign_keys)?
+                if !p.eat_kind(.Comma) { break }
+            }
+            p.expect_kind(.RParen, ")")?
+        }
+        // Skip table options (ENGINE=InnoDB, DEFAULT CHARSET=..., COLLATE=..., AUTO_INCREMENT=..., COMMENT=...)
+        while p.peek().kind != .Semi && p.peek().kind != .Eof {
+            if p.is_kw("AS") || p.is_kw("SELECT") {
+                let _ = p.eat_kw("AS")
+                select_as = .Some(p.parse_select_stmt()?)
+                break
+            }
+            p.advance()
+        }
+        return .CreateTable { db: dt.0, name: dt.1, if_not_exists, temporary, cols, indexes, foreign_keys, select_as }
+    }
+    if p.eat_kw("VIEW") {
+        let dt = p.parse_db_table()?
+        p.expect_kw("AS")?
+        let query = p.parse_select_stmt()?
+        return .CreateView { db: dt.0, name: dt.1, replace, query }
+    }
+    let idx_kind = IndexKind.Normal
+    if p.eat_kw("UNIQUE") { idx_kind = .Unique }
+    else if p.eat_kw("FULLTEXT") { idx_kind = .Fulltext }
+    if p.eat_kw("INDEX") {
+        let _ = p.eat_if_not_exists()
+        let idx_name = p.parse_ident()?
+        p.expect_kw("ON")?
+        let dt = p.parse_db_table()?
+        let cols = p.parse_index_col_list()?
+        while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+        return .CreateIndex { db: dt.0, table: dt.1, def: IndexDef { name: idx_name, kind: idx_kind, cols } }
+    }
+    // Triggers / procedures / events: consume gracefully as Noop
+    while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+    .Noop
+}
+
+priv fn Parser.eat_if_not_exists(mut p: Parser) -> bool {
+    if p.is_kw("IF") && p.is_kw_at(1u64, "NOT") && p.is_kw_at(2u64, "EXISTS") {
+        p.advance()
+        p.advance()
+        p.advance()
+        return true
+    }
+    false
+}
+
+priv fn Parser.eat_if_exists(mut p: Parser) -> bool {
+    if p.is_kw("IF") && p.is_kw_at(1u64, "EXISTS") {
+        p.advance()
+        p.advance()
+        return true
+    }
+    false
+}
+
+priv fn Parser.parse_index_col_list(mut p: Parser) -> Vec<str> fails { ParseError } {
+    p.expect_kind(.LParen, "(")?
+    let cols: Vec<str> = []
+    while p.peek().kind != .RParen && p.peek().kind != .Eof {
+        let c = p.parse_ident()?
+        // Optional prefix length like col(191)
+        if p.eat_kind(.LParen) {
+            while p.peek().kind != .RParen && p.peek().kind != .Eof { p.advance() }
+            let _ = p.eat_kind(.RParen)
+        }
+        let _ = p.eat_kw("ASC")
+        let _ = p.eat_kw("DESC")
+        cols.push(c)
+        if !p.eat_kind(.Comma) { break }
+    }
+    p.expect_kind(.RParen, ")")?
+    cols
+}
+
+priv fn Parser.parse_table_element(
+    mut p: Parser,
+    mut cols: Vec<ColDef>,
+    mut indexes: Vec<IndexDef>,
+    mut fks: Vec<ForeignKeyDef>,
+) fails { ParseError } {
+    let constraint_name = ""
+    if p.eat_kw("CONSTRAINT") {
+        if !p.is_kw("PRIMARY") && !p.is_kw("UNIQUE") && !p.is_kw("FOREIGN") && !p.is_kw("CHECK") {
+            constraint_name = p.parse_ident()?
+        }
+    }
+    if p.eat_kw("PRIMARY") {
+        p.expect_kw("KEY")?
+        let ic = p.parse_index_col_list()?
+        indexes.push(IndexDef { name: "PRIMARY", kind: .Primary, cols: ic })
+        p.skip_index_options()
+        return
+    }
+    if p.eat_kw("UNIQUE") {
+        let _ = p.eat_kw("KEY") || p.eat_kw("INDEX")
+        let name = constraint_name
+        if p.peek().kind != .LParen {
+            name = p.parse_ident()?
+        }
+        let ic = p.parse_index_col_list()?
+        if name.is_empty() && ic.len() > 0u64 { name = ic[0].clone() }
+        indexes.push(IndexDef { name, kind: .Unique, cols: ic })
+        p.skip_index_options()
+        return
+    }
+    if p.eat_kw("FULLTEXT") {
+        let _ = p.eat_kw("KEY") || p.eat_kw("INDEX")
+        let name = constraint_name
+        if p.peek().kind != .LParen {
+            name = p.parse_ident()?
+        }
+        let ic = p.parse_index_col_list()?
+        if name.is_empty() && ic.len() > 0u64 { name = "ft_${ic[0]}" }
+        indexes.push(IndexDef { name, kind: .Fulltext, cols: ic })
+        p.skip_index_options()
+        return
+    }
+    if p.eat_kw("KEY") || p.eat_kw("INDEX") {
+        let name = constraint_name
+        if p.peek().kind != .LParen {
+            name = p.parse_ident()?
+        }
+        let ic = p.parse_index_col_list()?
+        if name.is_empty() && ic.len() > 0u64 { name = ic[0].clone() }
+        indexes.push(IndexDef { name, kind: .Normal, cols: ic })
+        p.skip_index_options()
+        return
+    }
+    if p.eat_kw("FOREIGN") {
+        p.expect_kw("KEY")?
+        if p.peek().kind != .LParen {
+            let _ = p.parse_ident()?
+        }
+        let fk_cols = p.parse_index_col_list()?
+        p.expect_kw("REFERENCES")?
+        let ref_dt = p.parse_db_table()?
+        let ref_cols = p.parse_index_col_list()?
+        let on_del = FkAction.Restrict
+        let on_upd = FkAction.Restrict
+        while p.eat_kw("ON") {
+            let is_del = p.eat_kw("DELETE")
+            let is_upd = if !is_del { p.eat_kw("UPDATE") } else { false }
+            let act = FkAction.Restrict
+            if p.eat_kw("CASCADE") { act = .Cascade }
+            else if p.eat_kw("SET") {
+                let _ = p.eat_kw("NULL") || p.eat_kw("DEFAULT")
+                act = .SetNull
+            } else if p.eat_kw("NO") {
+                let _ = p.eat_kw("ACTION")
+                act = .NoAction
+            } else {
+                let _ = p.eat_kw("RESTRICT")
+                act = .Restrict
+            }
+            if is_del { on_del = act }
+            if is_upd { on_upd = act }
+        }
+        fks.push(ForeignKeyDef {
+            name: constraint_name,
+            cols: fk_cols,
+            ref_table: ref_dt.1,
+            ref_cols,
+            on_delete: on_del,
+            on_update: on_upd,
+        })
+        return
+    }
+    if p.eat_kw("CHECK") {
+        if p.eat_kind(.LParen) {
+            let depth: u64 = 1u64
+            while depth > 0u64 && p.peek().kind != .Eof {
+                if p.peek().kind == .LParen { depth = depth + 1u64 }
+                else if p.peek().kind == .RParen { depth = depth - 1u64 }
+                p.advance()
+            }
+        }
+        return
+    }
+    // Otherwise it's a column definition
+    let col = p.parse_col_def()?
+    cols.push(col)
+}
+
+priv fn Parser.skip_index_options(mut p: Parser) {
+    while p.peek().kind != .Comma && p.peek().kind != .RParen && p.peek().kind != .Semi && p.peek().kind != .Eof {
+        if p.eat_kw("USING") {
+            let _ = p.advance()
+        } else if p.eat_kw("COMMENT") {
+            let _ = p.advance()
+        } else if p.eat_kw("WITH") {
+            let _ = p.advance()
+            if p.peek().kind == .Ident { let _ = p.advance() }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn Parser.parse_col_type(mut p: Parser) -> (ColType, str, Vec<str>) fails { ParseError } {
+    let base = ascii_to_upper(p.parse_ident()?)
+    let raw = base.clone()
+    let enum_vals: Vec<str> = []
+    let prec: u8 = 10u8
+    let scale: u8 = 0u8
+
+    if p.eat_kind(.LParen) {
+        raw.push("(")
+        let first = true
+        let arg_idx: u64 = 0u64
+        while p.peek().kind != .RParen && p.peek().kind != .Eof {
+            if !first { raw.push(",") }
+            first = false
+            let t = p.advance()
+            if t.kind == .Str {
+                enum_vals.push(t.text.clone())
+                raw.push("'")
+                raw.push(t.text)
+                raw.push("'")
+            } else {
+                raw.push(t.text)
+                if t.kind == .IntLit {
+                    let n = std.num.parse_u64(t.text) catch { _ => 0u64 }
+                    if arg_idx == 0u64 { prec = n.to_u8() }
+                    else if arg_idx == 1u64 { scale = n.to_u8() }
+                }
+            }
+            arg_idx = arg_idx + 1u64
+            let _ = p.eat_kind(.Comma)
+        }
+        p.expect_kind(.RParen, ")")?
+        raw.push(")")
+    }
+    // Optional UNSIGNED / SIGNED / ZEROFILL
+    if p.eat_kw("UNSIGNED") { raw.push(" unsigned") }
+    let _ = p.eat_kw("SIGNED")
+    let _ = p.eat_kw("ZEROFILL")
+    // Optional CHARACTER SET / COLLATE
+    if p.eat_kw("CHARACTER") {
+        let _ = p.eat_kw("SET")
+        let _ = p.parse_ident()?
+    } else if p.eat_kw("CHARSET") {
+        let _ = p.parse_ident()?
+    }
+    if p.eat_kw("COLLATE") {
+        let _ = p.parse_ident()?
+    }
+
+    let ty: ColType = if base == "TINYINT" || base == "BOOL" || base == "BOOLEAN" {
+        .TinyInt
+    } else if base == "SMALLINT" || base == "MEDIUMINT" {
+        .SmallInt
+    } else if base == "INT" || base == "INTEGER" {
+        .Int
+    } else if base == "BIGINT" {
+        .BigInt
+    } else if base == "DECIMAL" || base == "NUMERIC" || base == "DEC" || base == "FIXED" {
+        .Decimal { prec, scale }
+    } else if base == "FLOAT" {
+        .Float
+    } else if base == "DOUBLE" || base == "REAL" {
+        if p.eat_kw("PRECISION") {}
+        .Double
+    } else if base == "JSON" {
+        .Json
+    } else if base == "DATE" {
+        .Date
+    } else if base == "DATETIME" {
+        .DateTime
+    } else if base == "TIMESTAMP" {
+        .Timestamp
+    } else if base == "TEXT" || base == "MEDIUMTEXT" || base == "LONGTEXT" || base == "TINYTEXT" {
+        .Text
+    } else if base == "BLOB" || base == "MEDIUMBLOB" || base == "LONGBLOB" || base == "BINARY" || base == "VARBINARY" {
+        .Blob
+    } else if base == "ENUM" || base == "SET" {
+        .Enum
+    } else {
+        .Varchar
+    }
+    (ty, raw, enum_vals)
+}
+
+priv fn Parser.parse_col_def(mut p: Parser) -> ColDef fails { ParseError } {
+    let name = p.parse_ident()?
+    let ct = p.parse_col_type()?
+    let nullable = true
+    let auto_increment = false
+    let primary_key = false
+    let unique_key = false
+    let default_expr: Option<Expr> = .None
+    let on_update_now = false
+    let generated_expr: Option<Expr> = .None
+
+    while p.peek().kind != .Comma && p.peek().kind != .RParen && p.peek().kind != .Semi && p.peek().kind != .Eof {
+        if p.eat_kw("NOT") {
+            p.expect_kw("NULL")?
+            nullable = false
+        } else if p.eat_kw("NULL") {
+            nullable = true
+        } else if p.eat_kw("AUTO_INCREMENT") {
+            auto_increment = true
+        } else if p.eat_kw("PRIMARY") {
+            p.expect_kw("KEY")?
+            primary_key = true
+            nullable = false
+        } else if p.eat_kw("UNIQUE") {
+            let _ = p.eat_kw("KEY")
+            unique_key = true
+        } else if p.eat_kw("DEFAULT") {
+            default_expr = .Some(p.parse_primary_expr()?)
+        } else if p.eat_kw("ON") {
+            if p.eat_kw("UPDATE") {
+                let _ = p.parse_primary_expr()?
+                on_update_now = true
+            }
+        } else if p.eat_kw("GENERATED") || p.is_kw("AS") {
+            let _ = p.eat_kw("ALWAYS")
+            let _ = p.eat_kw("AS")
+            p.expect_kind(.LParen, "(")?
+            generated_expr = .Some(p.parse_expr()?)
+            p.expect_kind(.RParen, ")")?
+            let _ = p.eat_kw("STORED") || p.eat_kw("VIRTUAL")
+        } else if p.eat_kw("COMMENT") {
+            let _ = p.advance()
+        } else if p.eat_kw("CHARACTER") {
+            let _ = p.eat_kw("SET")
+            let _ = p.advance()
+        } else if p.eat_kw("COLLATE") {
+            let _ = p.advance()
+        } else if p.eat_kw("CHECK") {
+            if p.eat_kind(.LParen) {
+                let depth: u64 = 1u64
+                while depth > 0u64 && p.peek().kind != .Eof {
+                    if p.peek().kind == .LParen { depth = depth + 1u64 }
+                    else if p.peek().kind == .RParen { depth = depth - 1u64 }
+                    p.advance()
+                }
+            }
+        } else if p.eat_kw("AFTER") || p.eat_kw("FIRST") {
+            if p.peek().kind == .Ident || p.peek().kind == .QuotedIdent {
+                if !is_clause_kw(p.peek().text) { p.advance() }
+            }
+        } else {
+            break
+        }
+    }
+
+    ColDef {
+        name,
+        ty: ct.0,
+        raw_type: ct.1,
+        nullable,
+        auto_increment,
+        primary_key,
+        unique_key,
+        default_expr,
+        on_update_now,
+        generated_expr,
+        enum_vals: ct.2,
+    }
+}
+
+priv fn Parser.parse_drop_stmt(mut p: Parser) -> Stmt fails { ParseError } {
+    p.advance() // DROP
+    let _ = p.eat_kw("TEMPORARY")
+    if p.eat_kw("DATABASE") || p.eat_kw("SCHEMA") {
+        let if_exists = p.eat_if_exists()
+        let name = p.parse_ident()?
+        return .DropDb { name, if_exists }
+    }
+    if p.eat_kw("TABLE") {
+        let if_exists = p.eat_if_exists()
+        let names: Vec<str> = []
+        let db = ""
+        loop {
+            let dt = p.parse_db_table()?
+            if db.is_empty() && !dt.0.is_empty() { db = dt.0 }
+            names.push(dt.1)
+            if !p.eat_kind(.Comma) { break }
+        }
+        let _ = p.eat_kw("CASCADE") || p.eat_kw("RESTRICT")
+        return .DropTable { db, names, if_exists }
+    }
+    if p.eat_kw("VIEW") {
+        let if_exists = p.eat_if_exists()
+        let dt = p.parse_db_table()?
+        return .DropView { db: dt.0, name: dt.1, if_exists }
+    }
+    if p.eat_kw("INDEX") {
+        let _ = p.eat_if_exists()
+        let name = p.parse_ident()?
+        p.expect_kw("ON")?
+        let dt = p.parse_db_table()?
+        return .DropIndex { db: dt.0, table: dt.1, name }
+    }
+    while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+    .Noop
+}
+
+priv fn Parser.parse_alter_stmt(mut p: Parser) -> Stmt fails { ParseError } {
+    p.advance() // ALTER
+    if !p.eat_kw("TABLE") {
+        while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+        return .Noop
+    }
+    let dt = p.parse_db_table()?
+    let ops: Vec<AlterOp> = []
+    loop {
+        if p.eat_kw("ADD") {
+            if p.is_kw("CONSTRAINT") || p.is_kw("PRIMARY") || p.is_kw("UNIQUE") || p.is_kw("KEY") || p.is_kw("INDEX") || p.is_kw("FULLTEXT") || p.is_kw("FOREIGN") || p.is_kw("CHECK") {
+                let dummy_cols: Vec<ColDef> = []
+                let idxs: Vec<IndexDef> = []
+                let fks: Vec<ForeignKeyDef> = []
+                p.parse_table_element(mut dummy_cols, mut idxs, mut fks)?
+                for idx in idxs { ops.push(.AddIndex(idx.clone())) }
+                for fk in fks { ops.push(.AddForeignKey(fk.clone())) }
+            } else {
+                let _ = p.eat_kw("COLUMN")
+                let _ = p.eat_if_not_exists()
+                let col = p.parse_col_def()?
+                ops.push(.AddColumn(col))
+            }
+        } else if p.eat_kw("DROP") {
+            if p.eat_kw("INDEX") || p.eat_kw("KEY") {
+                let _ = p.eat_if_exists()
+                ops.push(.DropIndex(p.parse_ident()?))
+            } else if p.eat_kw("FOREIGN") {
+                p.expect_kw("KEY")?
+                let _ = p.eat_if_exists()
+                ops.push(.DropForeignKey(p.parse_ident()?))
+            } else if p.eat_kw("PRIMARY") {
+                p.expect_kw("KEY")?
+                ops.push(.DropIndex("PRIMARY"))
+            } else if p.eat_kw("CONSTRAINT") {
+                let _ = p.eat_if_exists()
+                let _ = p.parse_ident()?
+                ops.push(.Noop)
+            } else {
+                let _ = p.eat_kw("COLUMN")
+                let _ = p.eat_if_exists()
+                ops.push(.DropColumn(p.parse_ident()?))
+            }
+        } else if p.eat_kw("MODIFY") {
+            let _ = p.eat_kw("COLUMN")
+            let col = p.parse_col_def()?
+            let old_name = col.name.clone()
+            ops.push(.ModifyColumn { old_name, col })
+        } else if p.eat_kw("CHANGE") {
+            let _ = p.eat_kw("COLUMN")
+            let old_name = p.parse_ident()?
+            let col = p.parse_col_def()?
+            ops.push(.ModifyColumn { old_name, col })
+        } else if p.eat_kw("RENAME") {
+            let _ = p.eat_kw("TO") || p.eat_kw("AS")
+            if p.eat_kw("COLUMN") {
+                let _ = p.parse_ident()?
+                let _ = p.eat_kw("TO")
+                let _ = p.parse_ident()?
+                ops.push(.Noop)
+            } else if p.eat_kw("INDEX") || p.eat_kw("KEY") {
+                let _ = p.parse_ident()?
+                let _ = p.eat_kw("TO")
+                let _ = p.parse_ident()?
+                ops.push(.Noop)
+            } else {
+                ops.push(.RenameTable(p.parse_ident()?))
+            }
+        } else {
+            while p.peek().kind != .Comma && p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+            ops.push(.Noop)
+        }
+        if !p.eat_kind(.Comma) { break }
+    }
+    .AlterTable { db: dt.0, name: dt.1, ops }
+}
+
+// ─── INSERT / UPDATE / DELETE ─────────────────────────────────────────────────
+
+priv fn Parser.parse_insert_stmt(mut p: Parser) -> Stmt fails { ParseError } {
+    let is_replace = p.eat_kw("REPLACE")
+    if !is_replace {
+        p.expect_kw("INSERT")?
+    }
+    let _ = p.eat_kw("LOW_PRIORITY") || p.eat_kw("HIGH_PRIORITY")
+    let ignore = p.eat_kw("IGNORE")
+    let _ = p.eat_kw("INTO")
+    let dt = p.parse_db_table()?
+    let cols: Vec<str> = []
+    if p.eat_kind(.LParen) {
+        while p.peek().kind != .RParen && p.peek().kind != .Eof {
+            cols.push(p.parse_ident()?)
+            if !p.eat_kind(.Comma) { break }
+        }
+        p.expect_kind(.RParen, ")")?
+    }
+    let rows: Vec<Vec<Expr>> = []
+    let select_src: Option<SelectStmt> = .None
+    if p.eat_kw("VALUES") || p.eat_kw("VALUE") {
+        loop {
+            p.expect_kind(.LParen, "(")?
+            let row: Vec<Expr> = []
+            while p.peek().kind != .RParen && p.peek().kind != .Eof {
+                row.push(p.parse_expr()?)
+                if !p.eat_kind(.Comma) { break }
+            }
+            p.expect_kind(.RParen, ")")?
+            rows.push(row)
+            if !p.eat_kind(.Comma) { break }
+        }
+    } else if p.is_kw("SELECT") || p.is_kw("WITH") || p.peek().kind == .LParen {
+        select_src = .Some(p.parse_select_stmt()?)
+    } else if p.eat_kw("SET") {
+        let row: Vec<Expr> = []
+        loop {
+            cols.push(p.parse_ident()?)
+            p.expect_kind(.Eq, "=")?
+            row.push(p.parse_expr()?)
+            if !p.eat_kind(.Comma) { break }
+        }
+        rows.push(row)
+    }
+    let on_dup: Vec<Assignment> = []
+    if p.eat_kw("ON") {
+        p.expect_kw("DUPLICATE")?
+        p.expect_kw("KEY")?
+        p.expect_kw("UPDATE")?
+        loop {
+            let asgn = p.parse_assignment()?
+            on_dup.push(asgn)
+            if !p.eat_kind(.Comma) { break }
+        }
+    }
+    .Insert { db: dt.0, table: dt.1, ignore, replace: is_replace, cols, rows, select_src, on_dup }
+}
+
+priv fn Parser.parse_assignment(mut p: Parser) -> Assignment fails { ParseError } {
+    let first = p.parse_ident()?
+    let table = ""
+    let col = first
+    if p.eat_kind(.Dot) {
+        table = col
+        col = p.parse_ident()?
+    }
+    p.expect_kind(.Eq, "=")?
+    let expr = p.parse_expr()?
+    Assignment { table, col, expr }
+}
+
+priv fn Parser.parse_update_stmt(mut p: Parser) -> Stmt fails { ParseError } {
+    p.advance() // UPDATE
+    let _ = p.eat_kw("LOW_PRIORITY")
+    let ignore = p.eat_kw("IGNORE")
+    let target = p.parse_table_factor()?
+    let joins = p.parse_joins()?
+    p.expect_kw("SET")?
+    let sets: Vec<Assignment> = []
+    loop {
+        sets.push(p.parse_assignment()?)
+        if !p.eat_kind(.Comma) { break }
+    }
+    let where_expr: Option<Expr> = if p.eat_kw("WHERE") { .Some(p.parse_expr()?) } else { .None }
+    let order_by = p.parse_order_by()?
+    let limit: Option<Expr> = if p.eat_kw("LIMIT") { .Some(p.parse_expr()?) } else { .None }
+    .Update { ignore, target, joins, sets, where_expr, order_by, limit }
+}
+
+priv fn Parser.parse_delete_stmt(mut p: Parser) -> Stmt fails { ParseError } {
+    p.advance() // DELETE
+    let _ = p.eat_kw("LOW_PRIORITY") || p.eat_kw("QUICK")
+    let ignore = p.eat_kw("IGNORE")
+    let delete_targets: Vec<str> = []
+    if !p.is_kw("FROM") {
+        loop {
+            let t = p.parse_ident()?
+            if p.eat_kind(.Dot) {
+                let _ = p.eat_kind(.Star)
+            }
+            delete_targets.push(t)
+            if !p.eat_kind(.Comma) { break }
+        }
+    }
+    p.expect_kw("FROM")?
+    let from = p.parse_table_factor()?
+    let joins = p.parse_joins()?
+    let where_expr: Option<Expr> = if p.eat_kw("WHERE") { .Some(p.parse_expr()?) } else { .None }
+    let order_by = p.parse_order_by()?
+    let limit: Option<Expr> = if p.eat_kw("LIMIT") { .Some(p.parse_expr()?) } else { .None }
+    .Delete { ignore, delete_targets, from, joins, where_expr, order_by, limit }
+}
+
+// ─── SELECT ───────────────────────────────────────────────────────────────────
+
+priv fn Parser.parse_select_stmt(mut p: Parser) -> SelectStmt fails { ParseError } {
+    let ctes: Vec<CteDef> = []
+    if p.eat_kw("WITH") {
+        let _ = p.eat_kw("RECURSIVE")
+        loop {
+            let name = p.parse_ident()?
+            p.expect_kw("AS")?
+            p.expect_kind(.LParen, "(")?
+            let q = p.parse_select_stmt()?
+            p.expect_kind(.RParen, ")")?
+            ctes.push(CteDef { name, query: q })
+            if !p.eat_kind(.Comma) { break }
+        }
+    }
+    let wrapped = p.eat_kind(.LParen)
+    p.expect_kw("SELECT")?
+    let _ = p.eat_kw("SQL_CALC_FOUND_ROWS") || p.eat_kw("SQL_NO_CACHE") || p.eat_kw("ALL")
+    let distinct = p.eat_kw("DISTINCT") || p.eat_kw("DISTINCTROW")
+    let items: Vec<SelectItem> = []
+    loop {
+        let expr: Expr = if p.eat_kind(.Star) {
+            .Star { table: "" }
+        } else {
+            p.parse_expr()?
+        }
+        let alias = ""
+        if p.eat_kw("AS") {
+            let t = p.peek()
+            if t.kind == .Str {
+                alias = p.advance().text
+            } else {
+                alias = p.parse_ident()?
+            }
+        } else if (p.peek().kind == .Ident && !is_clause_kw(p.peek().text)) || p.peek().kind == .QuotedIdent {
+            alias = p.parse_ident()?
+        }
+        items.push(SelectItem { expr, alias })
+        if !p.eat_kind(.Comma) { break }
+    }
+
+    let from: Option<TableFactor> = .None
+    let joins: Vec<JoinClause> = []
+    if p.eat_kw("FROM") {
+        from = .Some(p.parse_table_factor()?)
+        joins = p.parse_joins()?
+    }
+    let where_expr: Option<Expr> = if p.eat_kw("WHERE") { .Some(p.parse_expr()?) } else { .None }
+    let group_by: Vec<Expr> = []
+    if p.eat_kw("GROUP") {
+        p.expect_kw("BY")?
+        loop {
+            group_by.push(p.parse_expr()?)
+            let _ = p.eat_kw("ASC") || p.eat_kw("DESC")
+            if !p.eat_kind(.Comma) { break }
+        }
+    }
+    let having: Option<Expr> = if p.eat_kw("HAVING") { .Some(p.parse_expr()?) } else { .None }
+    let order_by = p.parse_order_by()?
+    let limit: Option<Expr> = .None
+    let offset: Option<Expr> = .None
+    if p.eat_kw("LIMIT") {
+        let first = p.parse_expr()?
+        if p.eat_kind(.Comma) {
+            // MySQL LIMIT offset, count
+            offset = .Some(first)
+            limit = .Some(p.parse_expr()?)
+        } else {
+            limit = .Some(first)
+            if p.eat_kw("OFFSET") {
+                offset = .Some(p.parse_expr()?)
+            }
+        }
+    }
+    let lock_mode = LockMode.None
+    if p.eat_kw("FOR") {
+        if p.eat_kw("UPDATE") {
+            if p.eat_kw("NOWAIT") { lock_mode = .ForUpdateNoWait }
+            else if p.eat_kw("SKIP") {
+                let _ = p.eat_kw("LOCKED")
+                lock_mode = .ForUpdateSkipLocked
+            } else {
+                lock_mode = .ForUpdate
+            }
+        } else if p.eat_kw("SHARE") {
+            lock_mode = .ForShare
+        }
+    } else if p.eat_kw("LOCK") {
+        let _ = p.eat_kw("IN")
+        let _ = p.eat_kw("SHARE")
+        let _ = p.eat_kw("MODE")
+        lock_mode = .ForShare
+    }
+    if wrapped {
+        let _ = p.eat_kind(.RParen)
+    }
+    let union_all = false
+    let union_next: Option<SelectStmt> = .None
+    if p.eat_kw("UNION") {
+        if p.eat_kw("ALL") { union_all = true }
+        else { let _ = p.eat_kw("DISTINCT") }
+        union_next = .Some(p.parse_select_stmt()?)
+    }
+    SelectStmt {
+        ctes,
+        distinct,
+        items,
+        from,
+        joins,
+        where_expr,
+        group_by,
+        having,
+        order_by,
+        limit,
+        offset,
+        lock_mode,
+        union_all,
+        union_next,
+    }
+}
+
+priv fn Parser.parse_table_factor(mut p: Parser) -> TableFactor fails { ParseError } {
+    if p.eat_kind(.LParen) {
+        if p.is_kw("SELECT") || p.is_kw("WITH") {
+            let q = p.parse_select_stmt()?
+            p.expect_kind(.RParen, ")")?
+            let _ = p.eat_kw("AS")
+            let alias = if p.peek().kind == .Ident && !is_clause_kw(p.peek().text) || p.peek().kind == .QuotedIdent {
+                p.parse_ident()?
+            } else {
+                "__subq"
+            }
+            return .Subquery { query: q, alias }
+        }
+        // Grouped join: (b JOIN c ON ...)
+        let left = p.parse_table_factor()?
+        let joins = p.parse_joins()?
+        p.expect_kind(.RParen, ")")?
+        return .Grouped { left, joins }
+    }
+    let dt = p.parse_db_table()?
+    let alias = ""
+    if p.eat_kw("AS") {
+        alias = p.parse_ident()?
+    } else if (p.peek().kind == .Ident && !is_clause_kw(p.peek().text)) || p.peek().kind == .QuotedIdent {
+        alias = p.parse_ident()?
+    }
+    // Optional index hint USE/FORCE/IGNORE INDEX (...)
+    while p.is_kw("USE") || p.is_kw("FORCE") || p.is_kw("IGNORE") {
+        if p.is_kw_at(1u64, "INDEX") || p.is_kw_at(1u64, "KEY") {
+            p.advance()
+            p.advance()
+            if p.eat_kind(.LParen) {
+                while p.peek().kind != .RParen && p.peek().kind != .Eof { p.advance() }
+                let _ = p.eat_kind(.RParen)
+            }
+        } else {
+            break
+        }
+    }
+    .Base { db: dt.0, name: dt.1, alias }
+}
+
+priv fn Parser.parse_joins(mut p: Parser) -> Vec<JoinClause> fails { ParseError } {
+    let joins: Vec<JoinClause> = []
+    loop {
+        let kind: Option<JoinKind> = .None
+        if p.eat_kind(.Comma) {
+            kind = .Some(.Cross)
+        } else if p.eat_kw("INNER") || p.eat_kw("STRAIGHT_JOIN") {
+            let _ = p.eat_kw("JOIN")
+            kind = .Some(.Inner)
+        } else if p.eat_kw("LEFT") {
+            let _ = p.eat_kw("OUTER")
+            p.expect_kw("JOIN")?
+            kind = .Some(.Left)
+        } else if p.eat_kw("RIGHT") {
+            let _ = p.eat_kw("OUTER")
+            p.expect_kw("JOIN")?
+            kind = .Some(.Right)
+        } else if p.eat_kw("CROSS") {
+            p.expect_kw("JOIN")?
+            kind = .Some(.Cross)
+        } else if p.eat_kw("JOIN") {
+            kind = .Some(.Inner)
+        }
+        if kind is .Some(jk) {
+            let right = p.parse_table_factor()?
+            let on_expr: Option<Expr> = .None
+            let using_cols: Vec<str> = []
+            if p.eat_kw("ON") {
+                on_expr = .Some(p.parse_expr()?)
+            } else if p.eat_kw("USING") {
+                using_cols = p.parse_index_col_list()?
+            }
+            joins.push(JoinClause { kind: jk, right, on_expr, using_cols })
+        } else {
+            break
+        }
+    }
+    joins
+}
+
+priv fn Parser.parse_order_by(mut p: Parser) -> Vec<OrderItem> fails { ParseError } {
+    let out: Vec<OrderItem> = []
+    if p.eat_kw("ORDER") {
+        p.expect_kw("BY")?
+        loop {
+            let expr = p.parse_expr()?
+            let desc = false
+            if p.eat_kw("DESC") { desc = true }
+            else { let _ = p.eat_kw("ASC") }
+            out.push(OrderItem { expr, desc })
+            if !p.eat_kind(.Comma) { break }
+        }
+    }
+    out
+}
+
+// ─── Expressions (precedence climbing) ────────────────────────────────────────
+
+priv fn Parser.parse_expr(mut p: Parser) -> Expr fails { ParseError } {
+    p.parse_or_expr()?
+}
+
+priv fn Parser.parse_or_expr(mut p: Parser) -> Expr fails { ParseError } {
+    let left = p.parse_and_expr()?
+    while p.eat_kw("OR") || p.eat_kind(.OrOr) {
+        let right = p.parse_and_expr()?
+        left = .Binary { op: .Or, left, right }
+    }
+    left
+}
+
+priv fn Parser.parse_and_expr(mut p: Parser) -> Expr fails { ParseError } {
+    let left = p.parse_not_expr()?
+    while p.eat_kw("AND") || p.eat_kind(.AndAnd) {
+        let right = p.parse_not_expr()?
+        left = .Binary { op: .And, left, right }
+    }
+    left
+}
+
+priv fn Parser.parse_not_expr(mut p: Parser) -> Expr fails { ParseError } {
+    if p.eat_kw("NOT") {
+        if p.eat_kw("EXISTS") {
+            p.expect_kind(.LParen, "(")?
+            let q = p.parse_select_stmt()?
+            p.expect_kind(.RParen, ")")?
+            return .Exists { query: q, negated: true }
+        }
+        let inner = p.parse_not_expr()?
+        return .Unary { op: .Not, expr: inner }
+    }
+    p.parse_cmp_expr()?
+}
+
+priv fn Parser.parse_cmp_expr(mut p: Parser) -> Expr fails { ParseError } {
+    let left = p.parse_bit_expr()?
+    loop {
+        if p.eat_kind(.Eq) {
+            let right = p.parse_bit_expr()?
+            left = .Binary { op: .Eq, left, right }
+        } else if p.eat_kind(.Neq) {
+            let right = p.parse_bit_expr()?
+            left = .Binary { op: .Neq, left, right }
+        } else if p.eat_kind(.NullSafeEq) {
+            let right = p.parse_bit_expr()?
+            left = .Binary { op: .NullSafeEq, left, right }
+        } else if p.eat_kind(.Lt) {
+            let right = p.parse_bit_expr()?
+            left = .Binary { op: .Lt, left, right }
+        } else if p.eat_kind(.Le) {
+            let right = p.parse_bit_expr()?
+            left = .Binary { op: .Le, left, right }
+        } else if p.eat_kind(.Gt) {
+            let right = p.parse_bit_expr()?
+            left = .Binary { op: .Gt, left, right }
+        } else if p.eat_kind(.Ge) {
+            let right = p.parse_bit_expr()?
+            left = .Binary { op: .Ge, left, right }
+        } else if p.eat_kw("IS") {
+            let neg = p.eat_kw("NOT")
+            if p.eat_kw("NULL") {
+                left = .IsNull { expr: left, negated: neg }
+            } else if p.eat_kw("TRUE") {
+                let cmp: Expr = .Binary { op: .Eq, left, right: .Lit(.Int(1)) }
+                left = if neg { .Unary { op: .Not, expr: cmp } } else { cmp }
+            } else if p.eat_kw("FALSE") {
+                let cmp: Expr = .Binary { op: .Eq, left, right: .Lit(.Int(0)) }
+                left = if neg { .Unary { op: .Not, expr: cmp } } else { cmp }
+            } else {
+                fail ParseError { msg: "Expected NULL/TRUE/FALSE after IS", pos: p.peek().pos }
+            }
+        } else if p.is_kw("NOT") && (p.is_kw_at(1u64, "IN") || p.is_kw_at(1u64, "BETWEEN") || p.is_kw_at(1u64, "LIKE") || p.is_kw_at(1u64, "REGEXP")) {
+            p.advance()
+            left = p.parse_postfix_pred(move left, true)?
+        } else if p.is_kw("IN") || p.is_kw("BETWEEN") || p.is_kw("LIKE") || p.is_kw("REGEXP") {
+            left = p.parse_postfix_pred(move left, false)?
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn Parser.parse_postfix_pred(mut p: Parser, move left: Expr, neg: bool) -> Expr fails { ParseError } {
+    if p.eat_kw("IN") {
+        p.expect_kind(.LParen, "(")?
+        if p.is_kw("SELECT") || p.is_kw("WITH") {
+            let q = p.parse_select_stmt()?
+            p.expect_kind(.RParen, ")")?
+            return .InSubquery { expr: left, query: q, negated: neg }
+        }
+        let list: Vec<Expr> = []
+        while p.peek().kind != .RParen && p.peek().kind != .Eof {
+            list.push(p.parse_expr()?)
+            if !p.eat_kind(.Comma) { break }
+        }
+        p.expect_kind(.RParen, ")")?
+        return .InList { expr: left, list, negated: neg }
+    }
+    if p.eat_kw("BETWEEN") {
+        let lo = p.parse_bit_expr()?
+        p.expect_kw("AND")?
+        let hi = p.parse_bit_expr()?
+        return .Between { expr: left, lo, hi, negated: neg }
+    }
+    if p.eat_kw("LIKE") || p.eat_kw("REGEXP") {
+        let pat = p.parse_bit_expr()?
+        if p.eat_kw("ESCAPE") { let _ = p.parse_primary_expr()? }
+        return .Like { expr: left, pattern: pat, negated: neg }
+    }
+    left
+}
+
+priv fn Parser.parse_bit_expr(mut p: Parser) -> Expr fails { ParseError } {
+    let left = p.parse_add_expr()?
+    loop {
+        if p.eat_kind(.Pipe) {
+            left = .Binary { op: .BitOr, left, right: p.parse_add_expr()? }
+        } else if p.eat_kind(.Amp) {
+            left = .Binary { op: .BitAnd, left, right: p.parse_add_expr()? }
+        } else if p.eat_kind(.Caret) {
+            left = .Binary { op: .BitXor, left, right: p.parse_add_expr()? }
+        } else if p.eat_kind(.Arrow) {
+            left = .Binary { op: .JsonExtract, left, right: p.parse_add_expr()? }
+        } else if p.eat_kind(.Arrow2) {
+            left = .Binary { op: .JsonExtractText, left, right: p.parse_add_expr()? }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn Parser.parse_add_expr(mut p: Parser) -> Expr fails { ParseError } {
+    let left = p.parse_mul_expr()?
+    loop {
+        if p.eat_kind(.Plus) {
+            left = .Binary { op: .Add, left, right: p.parse_mul_expr()? }
+        } else if p.eat_kind(.Minus) {
+            left = .Binary { op: .Sub, left, right: p.parse_mul_expr()? }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn Parser.parse_mul_expr(mut p: Parser) -> Expr fails { ParseError } {
+    let left = p.parse_unary_expr()?
+    loop {
+        if p.eat_kind(.Star) {
+            left = .Binary { op: .Mul, left, right: p.parse_unary_expr()? }
+        } else if p.eat_kind(.Slash) || p.eat_kw("DIV") {
+            left = .Binary { op: .Div, left, right: p.parse_unary_expr()? }
+        } else if p.eat_kind(.Percent) || p.eat_kw("MOD") {
+            left = .Binary { op: .Mod, left, right: p.parse_unary_expr()? }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn Parser.parse_unary_expr(mut p: Parser) -> Expr fails { ParseError } {
+    if p.eat_kind(.Minus) {
+        return .Unary { op: .Neg, expr: p.parse_unary_expr()? }
+    }
+    if p.eat_kind(.Plus) {
+        return p.parse_unary_expr()?
+    }
+    if p.eat_kind(.Bang) {
+        return .Unary { op: .Not, expr: p.parse_unary_expr()? }
+    }
+    if p.eat_kind(.Tilde) {
+        return .Unary { op: .BitNot, expr: p.parse_unary_expr()? }
+    }
+    if p.eat_kw("BINARY") {
+        return p.parse_unary_expr()?
+    }
+    let e = p.parse_primary_expr()?
+    // Optional COLLATE <name>
+    if p.eat_kw("COLLATE") {
+        let _ = p.parse_ident()?
+    }
+    e
+}
+
+priv fn Parser.parse_primary_expr(mut p: Parser) -> Expr fails { ParseError } {
+    let t = p.peek()
+    if t.kind == .IntLit {
+        p.advance()
+        let n = std.num.parse_i64(t.text) catch { _ => 0 }
+        return .Lit(.Int(n))
+    }
+    if t.kind == .DecLit {
+        p.advance()
+        if Decimal.parse(t.text) is .Some(d) {
+            return .Lit(.Dec(d))
+        }
+        let f = std.num.parse_f64(t.text) catch { _ => 0.0 }
+        return .Lit(.Float(f))
+    }
+    if t.kind == .Str {
+        p.advance()
+        return .Lit(.Text(t.text))
+    }
+    if t.kind == .HexLit {
+        p.advance()
+        return .Lit(.Text(t.text))
+    }
+    if t.kind == .Question {
+        p.advance()
+        let idx = p.next_param
+        p.next_param = p.next_param + 1u64
+        return .Placeholder(idx)
+    }
+    if t.kind == .Var {
+        p.advance()
+        if p.eat_kind(.Assign) {
+            let rhs = p.parse_expr()?
+            return .AssignVar { name: t.text, expr: rhs }
+        }
+        return .UserVar(t.text)
+    }
+    if t.kind == .SysVar {
+        p.advance()
+        return .SysVar(t.text)
+    }
+    if t.kind == .LParen {
+        p.advance()
+        if p.is_kw("SELECT") || p.is_kw("WITH") {
+            let q = p.parse_select_stmt()?
+            p.expect_kind(.RParen, ")")?
+            return .Subquery(q)
+        }
+        let e = p.parse_expr()?
+        p.expect_kind(.RParen, ")")?
+        return e
+    }
+    if t.kind == .Ident {
+        let up = ascii_to_upper(t.text)
+        if up == "NULL" {
+            p.advance()
+            return .Lit(.Null)
+        }
+        if up == "TRUE" {
+            p.advance()
+            return .Lit(.Int(1))
+        }
+        if up == "FALSE" {
+            p.advance()
+            return .Lit(.Int(0))
+        }
+        if up == "DEFAULT" {
+            p.advance()
+            if p.eat_kind(.LParen) {
+                let _ = p.parse_ident()?
+                p.expect_kind(.RParen, ")")?
+            }
+            return .DefaultVal
+        }
+        if up == "CURRENT_TIMESTAMP" || up == "LOCALTIME" || up == "LOCALTIMESTAMP" {
+            p.advance()
+            if p.eat_kind(.LParen) {
+                while p.peek().kind != .RParen && p.peek().kind != .Eof { p.advance() }
+                let _ = p.eat_kind(.RParen)
+            }
+            return .Func { name: "NOW", args: [], distinct: false }
+        }
+        if up == "CURRENT_DATE" {
+            p.advance()
+            return .Func { name: "CURDATE", args: [], distinct: false }
+        }
+        if up == "EXISTS" {
+            p.advance()
+            p.expect_kind(.LParen, "(")?
+            let q = p.parse_select_stmt()?
+            p.expect_kind(.RParen, ")")?
+            return .Exists { query: q, negated: false }
+        }
+        if up == "CASE" {
+            return p.parse_case_expr()?
+        }
+        if up == "INTERVAL" {
+            p.advance()
+            let expr = p.parse_add_expr()?
+            let unit = ascii_to_upper(p.parse_ident()?)
+            return .Interval { expr, unit }
+        }
+        if up == "CAST" || up == "CONVERT" {
+            p.advance()
+            p.expect_kind(.LParen, "(")?
+            let expr = p.parse_expr()?
+            if p.eat_kw("AS") || p.eat_kind(.Comma) {
+                let ct = p.parse_col_type()?
+                p.expect_kind(.RParen, ")")?
+                return .Cast { expr, target: ct.0 }
+            }
+            // CONVERT(expr USING charset)
+            if p.eat_kw("USING") {
+                let _ = p.parse_ident()?
+            }
+            p.expect_kind(.RParen, ")")?
+            return expr
+        }
+        if up == "MATCH" && p.peek_at(1u64).kind == .LParen {
+            p.advance()
+            p.expect_kind(.LParen, "(")?
+            let mcols: Vec<Expr> = []
+            while p.peek().kind != .RParen && p.peek().kind != .Eof {
+                mcols.push(p.parse_expr()?)
+                if !p.eat_kind(.Comma) { break }
+            }
+            p.expect_kind(.RParen, ")")?
+            p.expect_kw("AGAINST")?
+            p.expect_kind(.LParen, "(")?
+            let qexpr = p.parse_primary_expr()?
+            let bool_mode = false
+            if p.eat_kw("IN") {
+                if p.eat_kw("BOOLEAN") { bool_mode = true }
+                else { let _ = p.eat_kw("NATURAL"); let _ = p.eat_kw("LANGUAGE") }
+                let _ = p.eat_kw("MODE")
+            }
+            if p.eat_kw("WITH") {
+                let _ = p.eat_kw("QUERY")
+                let _ = p.eat_kw("EXPANSION")
+            }
+            p.expect_kind(.RParen, ")")?
+            return .MatchAgainst { cols: mcols, query: qexpr, boolean_mode: bool_mode }
+        }
+        if up == "VALUES" && p.peek_at(1u64).kind == .LParen {
+            p.advance()
+            p.expect_kind(.LParen, "(")?
+            let cname = p.parse_ident()?
+            p.expect_kind(.RParen, ")")?
+            return .ValuesCol(cname)
+        }
+        // Function call
+        if p.peek_at(1u64).kind == .LParen {
+            p.advance()
+            p.expect_kind(.LParen, "(")?
+            let distinct = p.eat_kw("DISTINCT")
+            let args: Vec<Expr> = []
+            while p.peek().kind != .RParen && p.peek().kind != .Eof {
+                if p.eat_kind(.Star) {
+                    args.push(.Star { table: "" })
+                } else {
+                    args.push(p.parse_expr()?)
+                }
+                // Handle GROUP_CONCAT(... ORDER BY ... SEPARATOR '...')
+                if up == "GROUP_CONCAT" {
+                    if p.is_kw("ORDER") {
+                        let _ = p.parse_order_by()?
+                    }
+                    if p.eat_kw("SEPARATOR") {
+                        args.push(p.parse_expr()?)
+                    }
+                }
+                if !p.eat_kind(.Comma) { break }
+            }
+            p.expect_kind(.RParen, ")")?
+            return .Func { name: up, args, distinct }
+        }
+    }
+    // Identifier or table.col or table.*
+    if t.kind == .Ident || t.kind == .QuotedIdent {
+        let first = p.advance().text
+        if p.eat_kind(.Dot) {
+            if p.eat_kind(.Star) {
+                return .Star { table: first }
+            }
+            let second = p.parse_ident()?
+            return .Col { table: first, name: second }
+        }
+        return .Col { table: "", name: first }
+    }
+    fail ParseError { msg: "Unexpected token '${t.text}' in expression", pos: t.pos }
+}
+
+priv fn Parser.parse_case_expr(mut p: Parser) -> Expr fails { ParseError } {
+    p.advance() // CASE
+    let operand: Option<Expr> = if !p.is_kw("WHEN") {
+        .Some(p.parse_expr()?)
+    } else {
+        .None
+    }
+    let branches: Vec<WhenBranch> = []
+    while p.eat_kw("WHEN") {
+        let cond = p.parse_expr()?
+        p.expect_kw("THEN")?
+        let then_expr = p.parse_expr()?
+        branches.push(WhenBranch { cond, then_expr })
+    }
+    let else_expr: Option<Expr> = if p.eat_kw("ELSE") {
+        .Some(p.parse_expr()?)
+    } else {
+        .None
+    }
+    p.expect_kw("END")?
+    .Case { operand, branches, else_expr }
+}
+
+test "parser handles OLTP SQL" {
+    let s1 = parse_sql("CREATE TABLE products (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(255) NOT NULL, price DECIMAL(10,4) NOT NULL DEFAULT 0.0000, FULLTEXT KEY ft_name (name)) ENGINE=InnoDB") catch { e => { assert false; Stmt.Noop } }
+    assert s1 is .CreateTable { .. }
+
+    let s2 = parse_sql("SELECT o.id, COALESCE(o.total, 0) AS t FROM orders o LEFT JOIN customers c ON c.id = o.customer_id WHERE o.id = ? FOR UPDATE NOWAIT") catch { e => { assert false; Stmt.Noop } }
+    assert s2 is .Select(_)
+
+    let s3 = parse_sql("INSERT INTO invoice_sequences (sequence_name, current_value) VALUES ('global', 1) ON DUPLICATE KEY UPDATE current_value = current_value + 1") catch { e => { assert false; Stmt.Noop } }
+    assert s3 is .Insert { .. }
+}
