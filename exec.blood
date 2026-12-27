@@ -1355,31 +1355,55 @@ pub struct PreparedDdl {
     pub frame: Vec<u8>,
 }
 
-// Check whether a SET statement enables session-level autocommit (0 -> 1)
-// so the server can commit any active transaction via write-ahead group commit
-// BEFORE applying SET variables.
-pub fn set_vars_enables_autocommit(eng: Engine, sess: Session, stmt: Stmt, params: [Value]) -> bool needs { std.sys.Clock } {
-    if sess.autocommit || !sess.tx.active || sess.tx.ops.len() == 0u64 { return false }
-    if stmt is .SetVars(items) {
-        let empty = EvalRow.empty()
-        let i: u64 = 0u64
-        while i < items.len() {
-            let it = items[i]
-            if !it.is_user && !it.is_global && ascii_to_lower(it.name) == "autocommit" {
-                let v = eval_expr(eng, sess, it.expr, empty, params)
-                let new_ac = match it.expr {
-                    .Col { name: kw, .. } => {
-                        let up = ascii_to_upper(kw)
-                        if up == "ON" || up == "TRUE" { true }
-                        else if up == "OFF" || up == "FALSE" { false }
-                        else { Value.is_truthy(v) }
-                    }
-                    _ => Value.is_truthy(v),
-                }
-                if new_ac { return true }
+// Evaluate and apply ONE SET assignment left-to-right (evaluating its expression
+// exactly once). Returns true if this assignment requests a session autocommit
+// 0 -> 1 transition while an active transaction has buffered ops, WITHOUT
+// committing or flipping sess.autocommit yet so the server can run write-ahead
+// group commit first and flip sess.autocommit only on durable flush success.
+pub fn apply_single_set_var(
+    mut eng: Engine,
+    mut sess: Session,
+    it: SetVarItem,
+    params: [Value],
+) -> bool needs { std.sys.Clock } {
+    let empty = EvalRow.empty()
+    let v = eval_expr(eng, sess, it.expr, empty, params)
+    let low = ascii_to_lower(it.name)
+    if it.is_user {
+        sess.user_vars.insert(low, move v)
+        return false
+    }
+    if low == "autocommit" {
+        let new_ac = match it.expr {
+            .Col { name: kw, .. } => {
+                let up = ascii_to_upper(kw)
+                if up == "ON" || up == "TRUE" { true }
+                else if up == "OFF" || up == "FALSE" { false }
+                else { Value.is_truthy(v) }
             }
-            i = i + 1u64
+            _ => Value.is_truthy(v),
         }
+        if it.is_global {
+            eng.default_autocommit = new_ac
+            return false
+        }
+        if new_ac && !sess.autocommit && sess.tx.active && sess.tx.ops.len() > 0u64 {
+            return true
+        }
+        if new_ac && !sess.autocommit && sess.tx.active {
+            eng.locks.release_all(sess.tx.tx_id)
+            sess.tx.reset()
+        }
+        sess.autocommit = new_ac
+        return false
+    }
+    if low == "foreign_key_checks" { sess.fk_checks = Value.is_truthy(v) }
+    else if low == "innodb_lock_wait_timeout" {
+        let s = Value.as_i64(v) ?? 50
+        sess.lock_wait_timeout_ms = (if s < 0 { 0 } else { s }).to_u64() * 1000u64
+    } else if low == "max_statement_time" {
+        let s = Value.as_f64(v) ?? 0.0
+        sess.max_statement_time_ms = (if s < 0.0 { 0.0 } else { s * 1000.0 }).to_u64()
     }
     false
 }

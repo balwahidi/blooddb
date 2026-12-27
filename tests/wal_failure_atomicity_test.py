@@ -246,8 +246,139 @@ def test_ddl_explicit_tx_and_concurrent_batch_failures(port: int) -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_review_regressions_ordered_publish_and_set_vars(port: int) -> None:
+    d = tempfile.mkdtemp(prefix="blooddb-rev-reg-")
+    srv = start_srv(port, d)
+    try:
+        # 1. Left-to-right SET evaluation:
+        #    - SET @enable = 0, autocommit = @enable MUST NOT commit (ROLLBACK undoes write)
+        #    - SET @enable = 1, autocommit = @enable under RLIMIT_FSIZE MUST fail with 1021 and publish nothing
+        run_node(
+            f"""
+            const mysql = require('mysql2/promise');
+            (async () => {{
+              const c = await mysql.createConnection({{host:'127.0.0.1', port:{port}, user:'root', password:'{PW}'}});
+              await c.query('CREATE DATABASE sdb');
+              await c.query('USE sdb');
+              await c.query('CREATE TABLE t (id INT PRIMARY KEY, n INT)');
+              await c.query('CREATE TABLE noidx (n INT)');
+              await c.query('INSERT INTO t VALUES (1, 10)');
+              await c.query('SET @enable = 1');
+              await c.query('SET autocommit = 0');
+              await c.query('UPDATE t SET n = 55 WHERE id = 1');
+              await c.query('SET @enable = 0, autocommit = @enable');
+              await c.query('ROLLBACK');
+              const [[r1]] = await c.query('SELECT n FROM t WHERE id = 1');
+              if (Number(r1.n) !== 10) throw new Error('SET prematurely committed: ' + r1.n);
+              await c.end();
+            }})();
+            """
+        )
+
+        wal_path = os.path.join(d, "wal.bdb")
+        wal_sz = os.path.getsize(wal_path)
+        orig_soft, orig_hard = resource.prlimit(srv.pid, resource.RLIMIT_FSIZE)
+        resource.prlimit(srv.pid, resource.RLIMIT_FSIZE, (wal_sz + 5, orig_hard))
+        res_set = json.loads(
+            run_node(
+                f"""
+                const mysql = require('mysql2/promise');
+                (async () => {{
+                  const cfg = {{host:'127.0.0.1', port:{port}, user:'root', password:'{PW}', database:'sdb'}};
+                  const c = await mysql.createConnection(cfg);
+                  const c2 = await mysql.createConnection(cfg);
+                  await c.query('SET @enable = 0');
+                  await c.query('SET autocommit = 0');
+                  await c.query('UPDATE t SET n = 66 WHERE id = 1');
+                  let err = null;
+                  try {{ await c.query('SET @enable = 1, autocommit = @enable'); }} catch (e) {{ err = e.errno; }}
+                  const [[r]] = await c2.query('SELECT n FROM t WHERE id = 1');
+                  await c.end(); await c2.end();
+                  console.log(JSON.stringify({{err, seenByC2: Number(r.n)}}));
+                }})();
+                """
+            )
+        )
+        assert res_set["err"] == 1021 and res_set["seenByC2"] == 10, f"SET write-ahead failed: {res_set}"
+        resource.prlimit(srv.pid, resource.RLIMIT_FSIZE, (orig_soft, orig_hard))
+
+        # 2. Concurrent autocommit inserts + deletes on PK table & concurrent insert + TRUNCATE on no-index table
+        #    Must match exact state after SIGKILL + restart!
+        expected = json.loads(
+            run_node(
+                f"""
+                const mysql = require('mysql2/promise');
+                (async () => {{
+                  const cfg = {{host:'127.0.0.1', port:{port}, user:'root', password:'{PW}', database:'sdb'}};
+                  const c = await mysql.createConnection(cfg);
+                  await c.query('CREATE TABLE slots (id INT PRIMARY KEY, tag VARCHAR(32))');
+                  // 8 concurrent autocommit inserts
+                  await Promise.all(Array.from({{length: 8}}, async (_, i) => {{
+                    const w = await mysql.createConnection(cfg);
+                    for (let j = 0; j < 10; j++) {{
+                      const id = i * 100 + j + 1;
+                      await w.query('INSERT INTO slots VALUES (?, ?)', [id, 'v-' + id]);
+                    }}
+                    await w.end();
+                  }}));
+                  // Delete every even-indexed worker's rows and update odd rows
+                  await c.query('DELETE FROM slots WHERE id % 2 = 0');
+                  await c.query('UPDATE slots SET tag = CONCAT(tag, "-u") WHERE id % 3 = 0');
+                  // Concurrent inserts + TRUNCATE on no-index table
+                  await Promise.all([
+                    (async () => {{
+                      const w = await mysql.createConnection(cfg);
+                      for (let k = 1; k <= 15; k++) await w.query('INSERT INTO noidx VALUES (?)', [k]);
+                      await w.end();
+                    }})(),
+                    (async () => {{
+                      const w = await mysql.createConnection(cfg);
+                      await new Promise(r => setTimeout(r, 15));
+                      await w.query('TRUNCATE TABLE noidx');
+                      await w.end();
+                    }})(),
+                  ]);
+                  const [slotsPre] = await c.query('SELECT id, tag FROM slots ORDER BY id');
+                  const [noidxPre] = await c.query('SELECT n FROM noidx ORDER BY n');
+                  await c.end();
+                  console.log(JSON.stringify({{slotsPre, noidxPre}}));
+                }})();
+                """
+            )
+        )
+        srv.send_signal(signal.SIGKILL)
+        srv.wait()
+
+        srv = start_srv(port, d)
+        actual = json.loads(
+            run_node(
+                f"""
+                const mysql = require('mysql2/promise');
+                (async () => {{
+                  const c = await mysql.createConnection({{host:'127.0.0.1', port:{port}, user:'root', password:'{PW}', database:'sdb'}});
+                  const [slotsPost] = await c.query('SELECT id, tag FROM slots ORDER BY id');
+                  const [noidxPost] = await c.query('SELECT n FROM noidx ORDER BY n');
+                  await c.end();
+                  console.log(JSON.stringify({{slotsPost, noidxPost}}));
+                }})();
+                """
+            )
+        )
+        assert actual["slotsPost"] == expected["slotsPre"], f"WAL slot order mismatch! pre={len(expected['slotsPre'])} post={len(actual['slotsPost'])}"
+        assert actual["noidxPost"] == expected["noidxPre"], f"TRUNCATE/insert WAL mismatch! pre={expected['noidxPre']} post={actual['noidxPost']}"
+        print(f"[PASS] review regressions: SET left-to-right + ordered slot publish ({len(actual['slotsPost'])} rows) + no-index TRUNCATE ({len(actual['noidxPost'])} rows)")
+    finally:
+        try:
+            srv.kill()
+            srv.wait()
+        except Exception:
+            pass
+        shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     for i in range(4):
         test_rlimit_fsize_autocommit_and_recovery(i, 3350 + i)
     test_ddl_explicit_tx_and_concurrent_batch_failures(3355)
+    test_review_regressions_ordered_publish_and_set_vars(3356)
     print("ALL WAL FAILURE ATOMICITY REGRESSION CHECKS PASSED!")

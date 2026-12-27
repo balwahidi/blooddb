@@ -248,14 +248,11 @@ priv fn maybe_auto_checkpoint(mut eng: Engine) needs { std.sys.Fs } {
 
 priv fn ensure_wal_counters(mut eng: Engine) needs { std.sys.Fs } {
     if eng.wal_counters_initialized || eng.wal_path.is_empty() { return }
-    let exists = std.sys.Fs.exists(eng.wal_path) catch { _ => false }
-    if exists {
-        let stat_result = try std.sys.Fs.stat(eng.wal_path)
-        if stat_result is .Ok(st) {
-            eng.wal_bytes_since_checkpoint = st.len
-        }
-        let raw = wal_read_raw(eng.wal_path)
-        eng.wal_frames_since_checkpoint = raw.records.len()
+    // Read-only stat ONLY: never invoke wal_read_raw at runtime while the
+    // group-commit flusher may be concurrently appending to wal_path.
+    let stat_result = try std.sys.Fs.stat(eng.wal_path)
+    if stat_result is .Ok(st) {
+        eng.wal_bytes_since_checkpoint = st.len
     }
     eng.wal_counters_initialized = true
 }
@@ -1294,6 +1291,14 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
         eng.next_checkpoint_id = highest_seen + 1u64
     }
     eng.checkpoint_meta_initialized = true
+    if !eng.wal_path.is_empty() {
+        let stat_result = try std.sys.Fs.stat(eng.wal_path)
+        if stat_result is .Ok(st) {
+            eng.wal_bytes_since_checkpoint = st.len
+        }
+        eng.wal_frames_since_checkpoint = applied
+        eng.wal_counters_initialized = true
+    }
     let _ = std.mem.trim_heap()
     applied
 }
