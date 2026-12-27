@@ -749,6 +749,7 @@ pub enum TxOpKind {
     Insert,
     Update,
     Delete,
+    AutoInc,
 }
 
 pub struct TxOp {

@@ -1159,10 +1159,6 @@ priv fn exec_stmt_with_lock_retry(
                     return res
                 }
                 .Err(err) => {
-                    if err is .Err { code: 0u16, .. } {
-                        // Same-tx temp-row update fallback: run standard commit path below
-                        break
-                    }
                     if err is .Err { code: 1205u16, .. } && std.sys.Clock.now() < deadline_ns {
                         std.sys.Clock.sleep(std.time.millis(backoff_ms))
                         if backoff_ms < 4 { backoff_ms = backoff_ms * 2 }

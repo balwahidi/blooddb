@@ -266,6 +266,7 @@ pub fn wal_encode_commit_frame(ops: [TxOp]) -> Vec<u8> {
             .Insert => 1u8,
             .Update => 2u8,
             .Delete => 3u8,
+            .AutoInc => 4u8,
         }
         buf.push_byte(k)
         encode_str(mut buf, op.db)
@@ -304,6 +305,7 @@ pub fn wal_log_commit(mut eng: Engine, ops: [TxOp]) needs { std.sys.Fs } {
             .Insert => 1u8,
             .Update => 2u8,
             .Delete => 3u8,
+            .AutoInc => 4u8,
         }
         buf.push_byte(k)
         encode_str(mut buf, op.db)
@@ -349,7 +351,17 @@ priv fn decode_commit_body(body: [u8]) -> Option<Vec<TxOp>> {
         if p >= body.len { return .None }
         let okind_b = body[p]
         p = p + 1u64
-        let okind: TxOpKind = if okind_b == 1u8 { .Insert } else if okind_b == 2u8 { .Update } else { .Delete }
+        let okind: TxOpKind = if okind_b == 1u8 {
+            .Insert
+        } else if okind_b == 2u8 {
+            .Update
+        } else if okind_b == 3u8 {
+            .Delete
+        } else if okind_b == 4u8 {
+            .AutoInc
+        } else {
+            return .None
+        }
         if decode_str(body, mut p) is .Some(db) {
             if decode_str(body, mut p) is .Some(tbl) {
                 if p + 12u64 > body.len { return .None }
@@ -1479,6 +1491,10 @@ priv fn apply_ops_direct(mut eng: Engine, ops: [TxOp]) {
                     .Insert => { let _ = t.insert_row_direct(op.vals.clone()) }
                     .Update => { let _ = t.update_row_direct(op.row_id, op.vals.clone()) }
                     .Delete => { t.delete_row_direct(op.row_id) }
+                    .AutoInc => {
+                        let nxt = op.row_id.to_i64()
+                        if nxt > t.auto_inc { t.auto_inc = nxt }
+                    }
                 }
                 d.tables.insert(tbl_k, move t)
             }

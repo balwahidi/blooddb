@@ -32,6 +32,10 @@ priv fn apply_committed_ops_direct(mut eng: Engine, ops: [TxOp]) {
                     .Insert => { let _ = t.insert_row_direct(op.vals.clone()) }
                     .Update => { let _ = t.update_row_direct(op.row_id, op.vals.clone()) }
                     .Delete => { t.delete_row_direct(op.row_id) }
+                    .AutoInc => {
+                        let nxt = op.row_id.to_i64()
+                        if nxt > t.auto_inc { t.auto_inc = nxt }
+                    }
                 }
                 d.tables.insert(tbl_k, move t)
             }
@@ -950,6 +954,9 @@ priv fn canonicalize_tx_ops(ops: [TxOp]) -> Vec<TxOp> {
                     canon.push(TxOp { kind: .Delete, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, vals: [] })
                 }
             }
+            .AutoInc => {
+                canon.push(op.clone())
+            }
         }
         i = i + 1u64
     }
@@ -960,6 +967,84 @@ priv fn canonicalize_tx_ops(ops: [TxOp]) -> Vec<TxOp> {
             out.push(canon[ci].clone())
         }
         ci = ci + 1u64
+    }
+    out
+}
+
+// Preserve generated AUTO_INCREMENT high-water marks in the WAL commit frame even
+// when an inserted temp row is deleted within the same committed transaction
+// (so canonicalize_tx_ops elides both row ops). Zero overhead on normal txns that
+// do not delete a temp row.
+priv fn canonicalize_tx_ops_with_autoinc(eng: Engine, ops: [TxOp]) -> Vec<TxOp> {
+    let out = canonicalize_tx_ops(ops)
+    let has_temp_del = false
+    let i: u64 = 0u64
+    while i < ops.len {
+        if ops[i].kind == .Delete && ops[i].row_id >= TEMP_ROW_BASE {
+            has_temp_del = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !has_temp_del {
+        return out
+    }
+    let hw_keys: Vec<str> = []
+    let hw_dbs: Vec<str> = []
+    let hw_tbls: Vec<str> = []
+    let hw_vals: Vec<i64> = []
+    let oi: u64 = 0u64
+    while oi < ops.len {
+        let op = ops[oi]
+        if op.kind == .Insert {
+            let db_k = ascii_to_lower(op.db)
+            let tbl_k = ascii_to_lower(op.table)
+            if eng.dbs.get_view(db_k) is .Some(d) {
+                if d.tables.get_view(tbl_k) is .Some(t) {
+                    let ci: u64 = 0u64
+                    while ci < t.cols.len() {
+                        if t.cols[ci].auto_increment && ci < op.vals.len() {
+                            if Value.as_i64(op.vals[ci]) is .Some(v) {
+                                let nxt = v + 1
+                                let k = "${db_k.len()}:${db_k}:${tbl_k.len()}:${tbl_k}"
+                                let found_idx: Option<u64> = .None
+                                let hi: u64 = 0u64
+                                while hi < hw_keys.len() {
+                                    if hw_keys[hi] == k {
+                                        found_idx = .Some(hi)
+                                        break
+                                    }
+                                    hi = hi + 1u64
+                                }
+                                if found_idx is .Some(idx) {
+                                    if nxt > hw_vals[idx] { hw_vals[idx] = nxt }
+                                } else {
+                                    hw_keys.push(k)
+                                    hw_dbs.push(db_k.clone())
+                                    hw_tbls.push(tbl_k.clone())
+                                    hw_vals.push(nxt)
+                                }
+                            }
+                        }
+                        ci = ci + 1u64
+                    }
+                }
+            }
+        }
+        oi = oi + 1u64
+    }
+    let hi: u64 = 0u64
+    while hi < hw_keys.len() {
+        if hw_vals[hi] > 1 {
+            out.push(TxOp {
+                kind: .AutoInc,
+                db: hw_dbs[hi].clone(),
+                table: hw_tbls[hi].clone(),
+                row_id: hw_vals[hi].to_u64(),
+                vals: [],
+            })
+        }
+        hi = hi + 1u64
     }
     out
 }
@@ -1199,6 +1284,10 @@ priv fn apply_canonical_ops(mut eng: Engine, canon: [TxOp]) {
                     .Insert => { let _ = t.insert_row_direct(op.vals.clone()) }
                     .Update => { let _ = t.update_row_direct(op.row_id, op.vals.clone()) }
                     .Delete => { t.delete_row_direct(op.row_id) }
+                    .AutoInc => {
+                        let nxt = op.row_id.to_i64()
+                        if nxt > t.auto_inc { t.auto_inc = nxt }
+                    }
                 }
                 d.tables.insert(op.table.clone(), move t)
             }
@@ -1213,7 +1302,7 @@ priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResu
         return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
     }
     let tx_id = sess.tx.tx_id
-    let canon = canonicalize_tx_ops(sess.tx.ops.view_of())
+    let canon = canonicalize_tx_ops_with_autoinc(eng, sess.tx.ops.view_of())
     // Atomic preflight: validate the whole transaction against a simulated view before
     // touching any base table, so a conflict rejects with ZERO partial mutations.
     if preflight_validate_and_lock(mut eng, sess) is .Some(err) {
@@ -1244,7 +1333,7 @@ pub fn prepare_commit_wal(mut eng: Engine, sess: Session) -> Result<Vec<u8>, Exe
     if eng.wal_path.is_empty() {
         return .Ok([])
     }
-    let canon = canonicalize_tx_ops(sess.tx.ops.view_of())
+    let canon = canonicalize_tx_ops_with_autoinc(eng, sess.tx.ops.view_of())
     let frame = wal_encode_commit_frame(canon)
     if frame.len() > 0u64 {
         eng.in_flight_wal_commits = eng.in_flight_wal_commits + 1u64
@@ -1271,7 +1360,7 @@ pub fn finalize_commit_apply(mut eng: Engine, mut sess: Session, flush_ok: bool,
     if flushed_bytes > 0u64 {
         wal_record_flushed_frame(mut eng, flushed_bytes)
     }
-    let canon = canonicalize_tx_ops(sess.tx.ops.view_of())
+    let canon = canonicalize_tx_ops_with_autoinc(eng, sess.tx.ops.view_of())
     apply_canonical_ops(mut eng, canon.view_of())
     eng.locks.release_all(tx_id)
     sess.tx.reset()
@@ -1321,6 +1410,7 @@ priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) ->
                                     out[idx].vals = [] // tombstone
                                 }
                             }
+                            .AutoInc => {}
                         }
                     }
                     oi = oi + 1u64
@@ -4944,5 +5034,62 @@ test "trigger rejection inside explicit tx leaves commit atomic and correct" {
         assert execute_sql(mut eng, mut s1, "ROLLBACK", []) is .Ok { .. }
         let r = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM t", [])
         assert r is .Rows { rows, .. } && rows[0][0] == .Int(0)
+    }
+}
+
+test "committed insert-then-delete auto_increment high-water survives WAL replay" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memautoinc_elide", true)
+        let s1 = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut s1, "CREATE DATABASE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "USE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(32))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t (v) VALUES ('ephemeral')", []) is .Ok { last_insert_id: 1u64, .. }
+        assert execute_sql(mut eng, mut s1, "DELETE FROM t WHERE id = 1", []) is .Ok { .. }
+        let prep = prepare_commit_wal(mut eng, s1)
+        assert prep is .Ok(frame) && frame.len() > 0u64
+        if prep is .Ok(frame) {
+            let flen = frame.len()
+            let _ = try {
+                let fd = std.sys.Fs.open(eng.wal_path, std.sys.OpenHow.Append)?
+                let _ = try { std.sys.Fs.write_all(fd, frame.view_of())? } catch { _ => () }
+                std.sys.Fs.close(move fd)?
+            } catch { _ => () }
+            assert finalize_commit_apply(mut eng, mut s1, true, flen) is .Ok { .. }
+        }
+
+        // Fresh engine recovering only from WAL (before any checkpoint) must not reuse id=1
+        let eng2 = Engine.new("/memautoinc_elide", true)
+        let _ = recover_from_wal(mut eng2)
+        let s2 = Session.new(2u64, "d1")
+        let ins2 = execute_sql(mut eng2, mut s2, "INSERT INTO t (v) VALUES ('durable')", [])
+        assert ins2 is .Ok { last_insert_id: 2u64, .. }
+        let cnt = execute_sql(mut eng2, mut s2, "SELECT COUNT(*) FROM t", [])
+        assert cnt is .Rows { rows, .. } && rows[0][0] == .Int(1)
+    }
+}
+
+test "integer primary key swap through spare key preserves PK lookups" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/mempkswap", true)
+        let s1 = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut s1, "CREATE DATABASE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "USE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(16))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (1, 'a'), (2, 'b')", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "UPDATE t SET id = 99 WHERE id = 1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "UPDATE t SET id = 1 WHERE id = 2", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "UPDATE t SET id = 2 WHERE id = 99", []) is .Ok { .. }
+        let prep = prepare_commit_wal(mut eng, s1)
+        assert prep is .Ok(frame) && frame.len() > 0u64
+        if prep is .Ok(frame) {
+            assert finalize_commit_apply(mut eng, mut s1, true, frame.len()) is .Ok { .. }
+        }
+        let r1 = execute_sql(mut eng, mut s1, "SELECT v FROM t WHERE id = 1", [])
+        assert r1 is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Text("b")
+        let r2 = execute_sql(mut eng, mut s1, "SELECT v FROM t WHERE id = 2", [])
+        assert r2 is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Text("a")
     }
 }
