@@ -895,81 +895,321 @@ priv fn add_index_to_table(mut t: Table, idef: IndexDef) {
 
 // ─── Transaction commit ───────────────────────────────────────────────────────
 
-priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResult needs { std.sys.Fs } {
-    if !sess.tx.active {
-        return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
-    }
-    let tx_id = sess.tx.tx_id
-    let ops = sess.tx.ops.clone()
-    let wal_ops: Vec<TxOp> = []
+// ─── Atomic transaction commit: canonicalization, simulation preflight, ordered apply ───
 
-    // Apply each buffered op to base tables
+// Collapse per-row op chains so the WAL/apply sequence never references a temp row in
+// an Update/Delete: insert+update becomes one insert with final vals, insert+delete
+// vanishes, update+update keeps only the final image, update+delete becomes delete.
+// The output order is what finalize applies and what the WAL encodes, so crash
+// recovery reconstructs byte-identical row state.
+priv fn canonicalize_tx_ops(ops: [TxOp]) -> Vec<TxOp> {
+    let canon: Vec<TxOp> = []
+    let pos_of: Map<str, u64> = Map.new()
+    let elided: Map<u64, bool> = Map.new()
     let i: u64 = 0u64
-    let temp_map: Map<u64, u64> = Map.new()
-    while i < ops.len() {
+    while i < ops.len {
         let op = ops[i]
+        let ident = "${op.db}.${op.table}:${op.row_id}"
         match op.kind {
             .Insert => {
-                if eng.dbs.remove(op.db) is .Some(d) {
-                    let dup_err = false
-                    if d.tables.remove(op.table) is .Some(t) {
-                        let dup = try { t.check_unique(op.vals.view_of(), .None)? } catch { _ => .Some(0u64) }
-                        if dup is .Some(_) {
-                            dup_err = true
-                        } else {
-                            let real_rid = t.insert_row_direct(op.vals.clone())
-                            temp_map.insert(op.row_id, real_rid)
-                            wal_ops.push(TxOp { kind: .Insert, db: op.db.clone(), table: op.table.clone(), row_id: real_rid, vals: op.vals.clone() })
-                        }
-                        d.tables.insert(op.table.clone(), move t)
-                    }
-                    eng.dbs.insert(op.db.clone(), move d)
-                    if dup_err {
-                        eng.locks.release_all(tx_id)
-                        sess.tx.reset()
-                        return .Err { code: 1062u16, sqlstate: "23000", msg: "Duplicate entry on commit" }
-                    }
-                }
+                pos_of.insert(ident, canon.len())
+                canon.push(TxOp { kind: .Insert, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, vals: op.vals.clone() })
             }
             .Update => {
-                let real_rid = temp_map.lookup(op.row_id) ?? op.row_id
-                if eng.dbs.remove(op.db) is .Some(d) {
-                    let dup_err = false
-                    if d.tables.remove(op.table) is .Some(t) {
-                        let dup = try { t.check_unique(op.vals.view_of(), .Some(real_rid))? } catch { _ => .Some(0u64) }
-                        if dup is .Some(_) {
-                            dup_err = true
-                        } else {
-                            let _ = t.update_row_direct(real_rid, op.vals.clone())
-                            wal_ops.push(TxOp { kind: .Update, db: op.db.clone(), table: op.table.clone(), row_id: real_rid, vals: op.vals.clone() })
-                        }
-                        d.tables.insert(op.table.clone(), move t)
-                    }
-                    eng.dbs.insert(op.db.clone(), move d)
-                    if dup_err {
-                        eng.locks.release_all(tx_id)
-                        sess.tx.reset()
-                        return .Err { code: 1062u16, sqlstate: "23000", msg: "Duplicate entry on update commit" }
-                    }
+                if pos_of.lookup(ident) is .Some(pos) {
+                    canon[pos].vals = op.vals.clone()
+                } else {
+                    pos_of.insert(ident, canon.len())
+                    canon.push(TxOp { kind: .Update, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, vals: op.vals.clone() })
                 }
             }
             .Delete => {
-                let real_rid = temp_map.lookup(op.row_id) ?? op.row_id
-                if eng.dbs.remove(op.db) is .Some(d) {
-                    if d.tables.remove(op.table) is .Some(t) {
-                        t.delete_row_direct(real_rid)
-                        wal_ops.push(TxOp { kind: .Delete, db: op.db.clone(), table: op.table.clone(), row_id: real_rid, vals: [] })
-                        d.tables.insert(op.table.clone(), move t)
+                if pos_of.lookup(ident) is .Some(pos) {
+                    if canon[pos].kind == .Insert {
+                        elided.insert(pos, true)
+                        let _ = pos_of.remove(ident)
+                    } else {
+                        canon[pos] = TxOp { kind: .Delete, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, vals: [] }
                     }
-                    eng.dbs.insert(op.db.clone(), move d)
+                } else {
+                    pos_of.insert(ident, canon.len())
+                    canon.push(TxOp { kind: .Delete, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, vals: [] })
                 }
             }
         }
         i = i + 1u64
     }
+    let out: Vec<TxOp> = []
+    let ci: u64 = 0u64
+    while ci < canon.len() {
+        if !elided.contains(ci) {
+            out.push(canon[ci].clone())
+        }
+        ci = ci + 1u64
+    }
+    out
+}
 
-    if log_wal && wal_ops.len() > 0u64 {
-        wal_log_commit(mut eng, wal_ops)
+priv fn str_vec_contains(haystack: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < haystack.len {
+        if haystack[i] == needle { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn str_vec_remove_first(mut v: Vec<str>, needle: str) {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == needle {
+            let last_idx = v.len() - 1u64
+            v[i] = v[last_idx].clone()
+            let _ = try { let _ = v.pop()? } catch { _ => () }
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+// Exact same key identity as the statement-execution unique-key lock (UK:db.table:idx:bytes),
+// so commit-time preflight mutually excludes with concurrent inserters/updaters.
+priv fn row_uk_lock_keys(t: Table, db: str, table: str, vals: [Value]) -> Vec<str> {
+    let out: Vec<str> = []
+    let ui: u64 = 0u64
+    while ui < t.indexes.len() {
+        let idx_kind = t.indexes[ui].def.kind
+        if idx_kind == .Primary || idx_kind == .Unique {
+            let kv = extract_key_vals(vals, t.indexes[ui].col_idxs.view_of())
+            if idx_kind == .Primary || !kv.1 {
+                let ukey = encode_index_key(kv.0.view_of())
+                out.push("UK:${db}.${table}:${ui}:${ukey}")
+            }
+        }
+        ui = ui + 1u64
+    }
+    out
+}
+
+// Does this row image conflict with the simulated commit state? Mirrors Table.check_unique
+// (integer-PK fast path, covered-index skip, NULL-in-unique exemption) but aware of the
+// keys earlier ops of this same transaction added or freed.
+priv fn sim_key_conflicts(t: Table, db: str, table: str, vals: [Value], sim_added: [str], sim_freed: [str]) -> bool {
+    let ui: u64 = 0u64
+    while ui < t.indexes.len() {
+        let idx_kind = t.indexes[ui].def.kind
+        if idx_kind == .Primary || idx_kind == .Unique {
+            let kv = extract_key_vals(vals, t.indexes[ui].col_idxs.view_of())
+            if idx_kind == .Primary || !kv.1 {
+                let ukey = encode_index_key(kv.0.view_of())
+                let keystr = "UK:${db}.${table}:${ui}:${ukey}"
+                if str_vec_contains(sim_added, keystr) { return true }
+                // Base presence: integer primary keys live in pk_int_idx only.
+                let covered = false
+                if idx_kind == .Primary && t.indexes[ui].col_idxs.len() == 1u64 {
+                    if t.pk_int_col is .Some(pk_ci) {
+                        if t.indexes[ui].col_idxs[0] == pk_ci && pk_ci < vals.len {
+                            if Value.as_i64(vals[pk_ci]).is_some() {
+                                covered = true
+                            }
+                        }
+                    }
+                }
+                let base_has = false
+                if covered {
+                    if t.pk_int_col is .Some(pk_ci2) {
+                        if Value.as_i64(vals[pk_ci2]) is .Some(pkv) {
+                            if t.pk_int_idx.lookup(pkv) is .Some(_) { base_has = true }
+                        }
+                    }
+                } else {
+                    if t.indexes[ui].entries.get_view(ukey) is .Some(rids) {
+                        if rids.len() > 0u64 { base_has = true }
+                    }
+                }
+                if base_has && !str_vec_contains(sim_freed, keystr) { return true }
+            }
+        }
+        ui = ui + 1u64
+    }
+    false
+}
+
+// Phase-1 preflight: validate every op in original order against a simulated view of the
+// transaction (freed keys of deletes/updates, added keys of inserts/updates, repeated ops
+// on one row), then lock every touched unique key — added and freed alike — so concurrent
+// writers serialize behind this commit across the async fsync window. Returns Some(err)
+// on conflict/lock failure with ZERO mutations; on success returns None with locks held.
+priv fn preflight_validate_and_lock(mut eng: Engine, sess: Session) -> Option<ExecResult> {
+    let sim_added: Vec<str> = []
+    let sim_freed: Vec<str> = []
+    let lock_keys: Vec<str> = []
+    let eff_keys: Vec<str> = []
+    let eff_vals: Vec<Vec<Value>> = []
+
+    let oi: u64 = 0u64
+    while oi < sess.tx.ops.len() {
+        let op = sess.tx.ops[oi]
+        let ident = "${op.db}.${op.table}:${op.row_id}"
+
+        // 1. For update/delete: determine effective old row image and free its keys.
+        if op.kind == .Update || op.kind == .Delete {
+            let old_vals: Vec<Value> = []
+            let found = false
+            let ei: u64 = 0u64
+            while ei < eff_keys.len() {
+                if eff_keys[ei] == ident {
+                    old_vals = eff_vals[ei].clone()
+                    found = true
+                    break
+                }
+                ei = ei + 1u64
+            }
+            if !found && op.row_id < TEMP_ROW_BASE {
+                if eng.dbs.get_view(op.db) is .Some(d) {
+                    if d.tables.get_view(op.table) is .Some(t) {
+                        if op.row_id < t.rows.len() && t.rows[op.row_id].alive {
+                            old_vals = t.rows[op.row_id].vals.clone()
+                            found = true
+                        }
+                    }
+                }
+            }
+            if found {
+                if eng.dbs.get_view(op.db) is .Some(d) {
+                    if d.tables.get_view(op.table) is .Some(t) {
+                        let old_keys = row_uk_lock_keys(t, op.db, op.table, old_vals.view_of())
+                        let ki: u64 = 0u64
+                        while ki < old_keys.len() {
+                            let kstr = old_keys[ki].clone()
+                            if str_vec_contains(sim_added, kstr) {
+                                str_vec_remove_first(mut sim_added, kstr)
+                            } else if !str_vec_contains(sim_freed, kstr) {
+                                sim_freed.push(kstr.clone())
+                            }
+                            if !str_vec_contains(lock_keys, kstr) {
+                                lock_keys.push(kstr)
+                            }
+                            ki = ki + 1u64
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. For insert/update: validate new row image keys, then post them.
+        if op.kind == .Insert || op.kind == .Update {
+            if eng.dbs.get_view(op.db) is .Some(d) {
+                if d.tables.get_view(op.table) is .Some(t) {
+                    if sim_key_conflicts(t, op.db, op.table, op.vals.view_of(), sim_added.view_of(), sim_freed.view_of()) {
+                        return .Some(.Err { code: 1062u16, sqlstate: "23000", msg: "Duplicate entry on commit" })
+                    }
+                    let new_keys = row_uk_lock_keys(t, op.db, op.table, op.vals.view_of())
+                    let ki: u64 = 0u64
+                    while ki < new_keys.len() {
+                        let kstr = new_keys[ki].clone()
+                        if !str_vec_contains(sim_added, kstr) {
+                            sim_added.push(kstr.clone())
+                        }
+                        if !str_vec_contains(lock_keys, kstr) {
+                            lock_keys.push(kstr)
+                        }
+                        ki = ki + 1u64
+                    }
+                }
+            }
+        }
+
+        // 3. Track effective row image for later ops in this transaction.
+        if op.kind == .Insert {
+            eff_keys.push(ident)
+            eff_vals.push(op.vals.clone())
+        } else if op.kind == .Update {
+            let ei: u64 = 0u64
+            let upd = false
+            while ei < eff_keys.len() {
+                if eff_keys[ei] == ident {
+                    eff_vals[ei] = op.vals.clone()
+                    upd = true
+                    break
+                }
+                ei = ei + 1u64
+            }
+            if !upd {
+                eff_keys.push(ident)
+                eff_vals.push(op.vals.clone())
+            }
+        } else {
+            let ei: u64 = 0u64
+            while ei < eff_keys.len() {
+                if eff_keys[ei] == ident {
+                    let last_idx = eff_keys.len() - 1u64
+                    eff_keys[ei] = eff_keys[last_idx].clone()
+                    eff_vals[ei] = eff_vals[last_idx].clone()
+                    let _ = try { let _ = eff_keys.pop()? } catch { _ => () }
+                    let _ = try { let _ = eff_vals.pop()? } catch { _ => () }
+                    break
+                }
+                ei = ei + 1u64
+            }
+        }
+        oi = oi + 1u64
+    }
+
+    // 4. Acquire every unique-key lock in sorted order (deadlock-avoidant), deduped.
+    lock_keys.sort()
+    let tx_id = sess.tx.tx_id
+    let li: u64 = 0u64
+    while li < lock_keys.len() {
+        if li == 0u64 || lock_keys[li] != lock_keys[li - 1u64] {
+            match eng.locks.try_acquire(tx_id, lock_keys[li].clone()) {
+                .Acquired => {}
+                .Blocked(_) => return .Some(.Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout on unique key" }),
+                .Deadlock => return .Some(.Err { code: 1213u16, sqlstate: "40001", msg: "Deadlock found on unique key" }),
+            }
+        }
+        li = li + 1u64
+    }
+    .None
+}
+
+// Apply canonical ops in exact order with no validation: the preflight proved them valid
+// and the held locks froze every conflicting key for the whole fsync window.
+priv fn apply_canonical_ops(mut eng: Engine, canon: [TxOp]) {
+    let i: u64 = 0u64
+    while i < canon.len {
+        let op = canon[i]
+        if eng.dbs.remove(op.db) is .Some(d) {
+            if d.tables.remove(op.table) is .Some(t) {
+                match op.kind {
+                    .Insert => { let _ = t.insert_row_direct(op.vals.clone()) }
+                    .Update => { let _ = t.update_row_direct(op.row_id, op.vals.clone()) }
+                    .Delete => { t.delete_row_direct(op.row_id) }
+                }
+                d.tables.insert(op.table.clone(), move t)
+            }
+            eng.dbs.insert(op.db.clone(), move d)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResult needs { std.sys.Fs } {
+    if !sess.tx.active {
+        return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+    }
+    let tx_id = sess.tx.tx_id
+    let canon = canonicalize_tx_ops(sess.tx.ops.view_of())
+    // Atomic preflight: validate the whole transaction against a simulated view before
+    // touching any base table, so a conflict rejects with ZERO partial mutations.
+    if preflight_validate_and_lock(mut eng, sess) is .Some(err) {
+        eng.locks.release_all(tx_id)
+        sess.tx.reset()
+        return err
+    }
+    apply_canonical_ops(mut eng, canon.view_of())
+    if log_wal && canon.len() > 0u64 {
+        wal_log_commit(mut eng, canon)
     }
     eng.locks.release_all(tx_id)
     sess.tx.reset()
@@ -977,71 +1217,21 @@ priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResu
 }
 
 // ─── True Write-Ahead Group-Commit helpers (WAL fsync BEFORE visibility) ─────
-// Phase 1: validate unique constraints & lock inserted unique keys without mutating
-// base tables, returning pre-encoded WAL frame bytes (or Err on conflict/lock wait).
+// Phase 1: full ordered simulation preflight (repeated ops, same-row chains,
+// unique-key swaps, deletes, temp rows) + unique-key locking + canonical WAL frame.
+// Every explicit transaction goes through here; there is no synchronous fallback.
 pub fn prepare_commit_wal(mut eng: Engine, sess: Session) -> Result<Vec<u8>, ExecResult> {
     if !sess.tx.active || sess.tx.ops.len() == 0u64 {
         return .Ok([])
     }
-    let tx_id = sess.tx.tx_id
-    let ops = sess.tx.ops.view_of()
-    // If any op deletes a row, mutates a temp row inserted earlier in the same tx,
-    // or modifies the same table more than once (where earlier ops can free or
-    // change unique keys for later ops), fall back to synchronous commit_tx so
-    // ops apply in exact sequential order.
-    let seen_tables: Map<str, bool> = Map.new()
-    let ci_chk: u64 = 0u64
-    while ci_chk < ops.len {
-        let op = ops[ci_chk]
-        if op.kind == .Delete || (op.row_id >= TEMP_ROW_BASE && op.kind != .Insert) {
-            return .Err(.Err { code: 0u16, sqlstate: "00000", msg: "FALLBACK_SYNC" })
-        }
-        let tk = "${op.db}.${op.table}"
-        if seen_tables.contains(tk) {
-            return .Err(.Err { code: 0u16, sqlstate: "00000", msg: "FALLBACK_SYNC" })
-        }
-        seen_tables.insert(tk, true)
-        ci_chk = ci_chk + 1u64
-    }
-    let i: u64 = 0u64
-    while i < ops.len {
-        let op = ops[i]
-        if op.kind == .Insert || op.kind == .Update {
-            if eng.dbs.get_view(op.db) is .Some(d) {
-                if d.tables.get_view(op.table) is .Some(t) {
-                    let excl: Option<u64> = if op.kind == .Update { .Some(op.row_id) } else { .None }
-                    let dup = try { t.check_unique(op.vals.view_of(), excl)? } catch { _ => .Some(0u64) }
-                    if dup is .Some(_) {
-                        return .Err(.Err { code: 1062u16, sqlstate: "23000", msg: "Duplicate entry on commit" })
-                    }
-                    // Acquire unique-key locks across the async fsync window so no two
-                    // concurrent commits can write conflicting unique keys to the WAL.
-                    let ui: u64 = 0u64
-                    while ui < t.indexes.len() {
-                        let idx_kind = t.indexes[ui].def.kind
-                        if idx_kind == .Primary || idx_kind == .Unique {
-                            let kv = extract_key_vals(op.vals.view_of(), t.indexes[ui].col_idxs.view_of())
-                            if idx_kind == .Primary || !kv.1 {
-                                let ukey = encode_index_key(kv.0.view_of())
-                                let lk = "UK:${op.db}.${op.table}:${ui}:${ukey}"
-                                match eng.locks.try_acquire(tx_id, lk) {
-                                    .Acquired => {}
-                                    .Blocked(_) => return .Err(.Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout on unique key" })
-                                    .Deadlock => return .Err(.Err { code: 1213u16, sqlstate: "40001", msg: "Deadlock found on unique key" })
-                                }
-                            }
-                        }
-                        ui = ui + 1u64
-                    }
-                }
-            }
-        }
-        i = i + 1u64
+    if preflight_validate_and_lock(mut eng, sess) is .Some(err) {
+        return .Err(err)
     }
     if eng.wal_path.is_empty() {
         return .Ok([])
     }
-    let frame = wal_encode_commit_frame(ops)
+    let canon = canonicalize_tx_ops(sess.tx.ops.view_of())
+    let frame = wal_encode_commit_frame(canon)
     if frame.len() > 0u64 {
         eng.in_flight_wal_commits = eng.in_flight_wal_commits + 1u64
     }
@@ -1049,7 +1239,8 @@ pub fn prepare_commit_wal(mut eng: Engine, sess: Session) -> Result<Vec<u8>, Exe
 }
 
 // Phase 3: called AFTER WAL fsync completes. If flush_ok is false, aborts cleanly
-// with ZERO in-memory mutations. If true, applies ops to base tables & releases locks.
+// with ZERO in-memory mutations. If true, applies the exact canonical op sequence
+// the WAL encodes & releases locks, so recovery state equals committed state.
 pub fn finalize_commit_apply(mut eng: Engine, mut sess: Session, flush_ok: bool, flushed_bytes: u64) -> ExecResult needs { std.sys.Fs } {
     if flushed_bytes > 0u64 && eng.in_flight_wal_commits > 0u64 {
         eng.in_flight_wal_commits = eng.in_flight_wal_commits - 1u64
@@ -1057,15 +1248,20 @@ pub fn finalize_commit_apply(mut eng: Engine, mut sess: Session, flush_ok: bool,
     if !sess.tx.active {
         return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
     }
+    let tx_id = sess.tx.tx_id
     if !flush_ok {
-        eng.locks.release_all(sess.tx.tx_id)
+        eng.locks.release_all(tx_id)
         sess.tx.reset()
         return .Err { code: 1021u16, sqlstate: "HY000", msg: "WAL group-commit flush failed; transaction aborted cleanly" }
     }
     if flushed_bytes > 0u64 {
         wal_record_flushed_frame(mut eng, flushed_bytes)
     }
-    commit_tx(mut eng, mut sess, false)
+    let canon = canonicalize_tx_ops(sess.tx.ops.view_of())
+    apply_canonical_ops(mut eng, canon.view_of())
+    eng.locks.release_all(tx_id)
+    sess.tx.reset()
+    .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
 }
 
 // ─── Effective row view (base table + uncommitted tx overlay) ─────────────────
@@ -3837,6 +4033,47 @@ priv fn recompute_generated_cols(
     }
 }
 
+// True when two row images share any primary/unique key value (exact index-key equality).
+priv fn rows_share_unique_key(t: Table, a: [Value], b: [Value]) -> bool {
+    if t.pk_int_col is .Some(pk_ci) {
+        if pk_ci < a.len && pk_ci < b.len {
+            if !Value.is_null(a[pk_ci]) && Value.cmp(a[pk_ci], b[pk_ci]) == Ordering.Equal { return true }
+        }
+    }
+    let ui: u64 = 0u64
+    while ui < t.indexes.len() {
+        let idx_kind = t.indexes[ui].def.kind
+        if idx_kind == .Unique || idx_kind == .Primary {
+            let ka = extract_key_vals(a, t.indexes[ui].col_idxs.view_of())
+            let kb = extract_key_vals(b, t.indexes[ui].col_idxs.view_of())
+            if (idx_kind == .Primary || !ka.1) && (idx_kind == .Primary || !kb.1) {
+                if encode_index_key(ka.0.view_of()) == encode_index_key(kb.0.view_of()) { return true }
+            }
+        }
+        ui = ui + 1u64
+    }
+    false
+}
+
+// A base-table key hit is not a real conflict when this transaction's overlay deletes
+// the row (freed key) or updates it to an image no longer sharing the key.
+priv fn base_hit_still_conflicts(sess: Session, db_k: str, tbl_k: str, t: Table, rid: u64, vals: [Value]) -> bool {
+    if sess.tx.active {
+        let li = sess.tx.ops.len()
+        while li > 0u64 {
+            let idx = li - 1u64
+            let op = sess.tx.ops[idx]
+            if op.db == db_k && op.table == tbl_k && op.row_id == rid {
+                if op.kind == .Delete { return false }
+                if op.kind == .Update { return rows_share_unique_key(t, vals, op.vals.view_of()) }
+                return true
+            }
+            li = idx
+        }
+    }
+    true
+}
+
 priv fn find_duplicate_row(
     eng: Engine,
     sess: Session,
@@ -3851,7 +4088,9 @@ priv fn find_duplicate_row(
             if t.pk_int_col is .Some(pk_ci) {
                 if Value.as_i64(vals[pk_ci]) is .Some(pkv) {
                     if t.pk_int_idx.lookup(pkv) is .Some(rid) {
-                        return .Some(rid)
+                        if base_hit_still_conflicts(sess, db_k, tbl_k, t, rid, vals) {
+                            return .Some(rid)
+                        }
                     }
                 }
             }
@@ -3863,7 +4102,13 @@ priv fn find_duplicate_row(
                     if !kv.1 {
                         let key = encode_index_key(kv.0.view_of())
                         if t.indexes[ii].entries.get_view(key) is .Some(rids) {
-                            if rids.len() > 0u64 { return .Some(rids[0]) }
+                            let ri2: u64 = 0u64
+                            while ri2 < rids.len() {
+                                if base_hit_still_conflicts(sess, db_k, tbl_k, t, rids[ri2], vals) {
+                                    return .Some(rids[ri2])
+                                }
+                                ri2 = ri2 + 1u64
+                            }
                         }
                     }
                 }
@@ -4462,5 +4707,228 @@ test "autocommit=0, __blooddb_meta hidden, trigger splitter, and CI vs _bin deri
         } else { assert false }
         let sch = execute_sql(mut eng, mut sess, "SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME = '__blooddb_meta'", [])
         assert sch is .Rows { rows, .. } && rows.len() == 0u64
+    }
+}
+
+// Test helper: append a pre-encoded commit frame to the WAL exactly like the
+// group-commit flusher would, returning the durable byte count.
+priv fn test_flush_commit_frame(eng: Engine, move frame: Vec<u8>) -> u64 needs { std.sys.Fs } {
+    if eng.wal_path.is_empty() { return 0u64 }
+    let flen = frame.len()
+    let written: u64 = 0u64
+    let _ = try {
+        let fd = std.sys.Fs.open(eng.wal_path, std.sys.OpenHow.Append)?
+        let _ = try {
+            let sz = std.sys.Fs.size(fd)?
+            if sz == 0u64 {
+                let hdr = wal_file_header()
+                std.sys.Fs.write_all(fd, hdr.view_of())?
+                written = written + hdr.len()
+            }
+            std.sys.Fs.write_all(fd, frame.view_of())?
+            written = written + flen
+        } catch { _ => () }
+        std.sys.Fs.close(move fd)?
+    } catch { _ => () }
+    written
+}
+
+test "canonicalize collapses same-row chains and elides temp insert delete" {
+    let ops: Vec<TxOp> = [
+        TxOp { kind: .Insert, db: "d", table: "t", row_id: TEMP_ROW_BASE, vals: [.Int(1), .Int(10)] },
+        TxOp { kind: .Update, db: "d", table: "t", row_id: TEMP_ROW_BASE, vals: [.Int(1), .Int(20)] },
+        TxOp { kind: .Update, db: "d", table: "t", row_id: 5u64, vals: [.Int(5), .Int(50)] },
+        TxOp { kind: .Update, db: "d", table: "t", row_id: 5u64, vals: [.Int(5), .Int(60)] },
+    ]
+    let canon = canonicalize_tx_ops(ops)
+    assert canon.len() == 2u64
+    assert canon[0].kind == .Insert && canon[0].vals[1] == .Int(20)
+    assert canon[1].kind == .Update && canon[1].row_id == 5u64 && canon[1].vals[1] == .Int(60)
+
+    // insert -> update -> delete of one temp row vanishes entirely
+    let ops2: Vec<TxOp> = [
+        TxOp { kind: .Insert, db: "d", table: "t", row_id: TEMP_ROW_BASE, vals: [.Int(1)] },
+        TxOp { kind: .Update, db: "d", table: "t", row_id: TEMP_ROW_BASE, vals: [.Int(2)] },
+        TxOp { kind: .Delete, db: "d", table: "t", row_id: TEMP_ROW_BASE, vals: [] },
+    ]
+    assert canonicalize_tx_ops(ops2).len() == 0u64
+
+    // update then delete of a real row collapses to a bare delete
+    let ops3: Vec<TxOp> = [
+        TxOp { kind: .Update, db: "d", table: "t", row_id: 7u64, vals: [.Int(7), .Int(1)] },
+        TxOp { kind: .Delete, db: "d", table: "t", row_id: 7u64, vals: [] },
+    ]
+    let canon3 = canonicalize_tx_ops(ops3)
+    assert canon3.len() == 1u64 && canon3[0].kind == .Delete && canon3[0].row_id == 7u64
+}
+
+test "atomic commit repeated ops one row delete reinsert and wal parity" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/mematomic1", true)
+        let s1 = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut s1, "CREATE DATABASE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "USE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (1, 10), (2, 20)", []) is .Ok { affected_rows: 2u64, .. }
+
+        // delete row 1 then reinsert same PK with new image + update row 2 twice: multi-op same-table commit
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "DELETE FROM t WHERE id = 1", []) is .Ok { affected_rows: 1u64, .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (1, 111)", []) is .Ok { affected_rows: 1u64, .. }
+        assert execute_sql(mut eng, mut s1, "UPDATE t SET v = 21 WHERE id = 2", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "UPDATE t SET v = 22 WHERE id = 2", []) is .Ok { .. }
+        // group-commit phases: must NOT fall back for deletes / same-table multi-op / temp rows
+        let prep = prepare_commit_wal(mut eng, s1)
+        assert prep is .Ok(_)
+        let flushed: u64 = 0u64
+        if prep is .Ok(frame) {
+            assert frame.len() > 0u64
+            flushed = test_flush_commit_frame(eng, move frame)
+        } else { assert false }
+        assert finalize_commit_apply(mut eng, mut s1, true, flushed) is .Ok { .. }
+
+        let r = execute_sql(mut eng, mut s1, "SELECT id, v FROM t", [])
+        assert r is .Rows { rows, .. } && rows.len() == 2u64
+        let r1 = execute_sql(mut eng, mut s1, "SELECT v FROM t WHERE id = 1", [])
+        assert r1 is .Rows { rows, .. } && rows[0][0] == .Int(111)
+        let r2 = execute_sql(mut eng, mut s1, "SELECT v FROM t WHERE id = 2", [])
+        assert r2 is .Rows { rows, .. } && rows[0][0] == .Int(22)
+
+        // WAL replay into a fresh engine reconstructs exactly the same state
+        let eng2 = Engine.new("/mematomic1", true)
+        let _ = recover_from_wal(mut eng2)
+        let s2 = Session.new(2u64, "")
+        assert execute_sql(mut eng2, mut s2, "USE d1", []) is .Ok { .. }
+        let rec1 = execute_sql(mut eng2, mut s2, "SELECT v FROM t WHERE id = 1", [])
+        assert rec1 is .Rows { rows, .. } && rows[0][0] == .Int(111)
+        let rec2 = execute_sql(mut eng2, mut s2, "SELECT v FROM t WHERE id = 2", [])
+        assert rec2 is .Rows { rows, .. } && rows[0][0] == .Int(22)
+    }
+}
+
+test "atomic commit unique key swap and intra-tx duplicate zero partial writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/mematomic2", true)
+        let s1 = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut s1, "CREATE DATABASE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "USE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE u (id INT PRIMARY KEY, email VARCHAR(64) UNIQUE)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO u VALUES (1, 'a@x'), (2, 'b@x')", []) is .Ok { affected_rows: 2u64, .. }
+
+        // unique-key swap inside one tx: row1 takes b@x after row2 frees it
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "UPDATE u SET email = 'c@x' WHERE id = 2", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "UPDATE u SET email = 'b@x' WHERE id = 1", []) is .Ok { .. }
+        assert prepare_commit_wal(mut eng, s1) is .Ok(_)
+        assert finalize_commit_apply(mut eng, mut s1, true, 64u64) is .Ok { .. }
+        let sw = execute_sql(mut eng, mut s1, "SELECT email FROM u WHERE id = 1", [])
+        assert sw is .Rows { rows, .. } && rows[0][0] == .Text("b@x")
+
+        // free a key by delete, then a new row takes it in the same commit
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "DELETE FROM u WHERE id = 1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO u VALUES (3, 'b@x')", []) is .Ok { .. }
+        assert prepare_commit_wal(mut eng, s1) is .Ok(_)
+        assert finalize_commit_apply(mut eng, mut s1, true, 64u64) is .Ok { .. }
+        let fr = execute_sql(mut eng, mut s1, "SELECT id FROM u WHERE email = 'b@x'", [])
+        assert fr is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(3)
+
+        // intra-tx duplicate against base state crafted directly into the overlay:
+        // commit validation must reject with 1062 and mutate NOTHING
+        let before = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM u", [])
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        sess_inject_test_op(mut s1)
+        assert execute_sql(mut eng, mut s1, "INSERT INTO u VALUES (9, 'zz@x')", []) is .Ok { .. }
+        // overlay now: valid insert of id 9 plus a hand-injected duplicate of existing key c@x
+        if eng.dbs.get_view("d1") is .Some(d) {
+            if d.tables.get_view("u") is .Some(t) {
+                let dup_vals: Vec<Value> = [.Int(10), .Text("c@x")]
+                s1.tx.ops.push(TxOp { kind: .Insert, db: "d1", table: "u", row_id: s1.tx.alloc_temp_id(), vals: dup_vals })
+                let _ = t
+            }
+        }
+        let prep = prepare_commit_wal(mut eng, s1)
+        if prep is .Err(perr) {
+            assert perr is .Err { code: 1062u16, .. }
+            // wire-protocol contract: caller releases locks and aborts the tx on prepare failure
+            eng.locks.release_all(s1.tx.tx_id)
+            s1.tx.reset()
+        } else { assert false }
+        // nothing applied: row count unchanged and neither id 9 nor id 10 exists
+        let after = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM u", [])
+        assert before is .Rows { rows: rb, .. } && after is .Rows { rows: ra, .. } && rb[0][0] == ra[0][0]
+        let gone9 = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM u WHERE id IN (9, 10)", [])
+        assert gone9 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+    }
+}
+
+priv fn sess_inject_test_op(mut s: Session) {
+    // ensure the session has an active transaction regardless of caller ordering
+    if !s.tx.active { s.tx.begin(1u64) }
+}
+
+test "savepoint rollback then atomic group commit applies surviving ops only" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/mematomic3", true)
+        let s1 = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut s1, "CREATE DATABASE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "USE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (1, 1)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "SAVEPOINT sp1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (2, 2)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "ROLLBACK TO SAVEPOINT sp1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (3, 3)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "RELEASE SAVEPOINT sp1", []) is .Ok { .. }
+        assert prepare_commit_wal(mut eng, s1) is .Ok(_)
+        assert finalize_commit_apply(mut eng, mut s1, true, 64u64) is .Ok { .. }
+        let r = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM t", [])
+        assert r is .Rows { rows, .. } && rows[0][0] == .Int(2)
+        let missing = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM t WHERE id = 2", [])
+        assert missing is .Rows { rows, .. } && rows[0][0] == .Int(0)
+    }
+}
+
+test "multi-op fsync failure aborts with zero base mutation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/mematomic4", true)
+        let s1 = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut s1, "CREATE DATABASE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "USE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "UPDATE t SET v = 11 WHERE id = 1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "DELETE FROM t WHERE id = 2", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (4, 40)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "UPDATE t SET v = 31 WHERE id = 3", []) is .Ok { .. }
+        assert prepare_commit_wal(mut eng, s1) is .Ok(_)
+        assert finalize_commit_apply(mut eng, mut s1, false, 128u64) is .Err { code: 1021u16, .. }
+        // every row exactly as before the transaction
+        let r = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM t", [])
+        assert r is .Rows { rows, .. } && rows[0][0] == .Int(3)
+        let v1 = execute_sql(mut eng, mut s1, "SELECT v FROM t WHERE id = 1", [])
+        assert v1 is .Rows { rows, .. } && rows[0][0] == .Int(10)
+        let v3 = execute_sql(mut eng, mut s1, "SELECT v FROM t WHERE id = 3", [])
+        assert v3 is .Rows { rows, .. } && rows[0][0] == .Int(30)
+    }
+}
+
+test "trigger rejection inside explicit tx leaves commit atomic and correct" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/mematomic5", true)
+        let s1 = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut s1, "CREATE DATABASE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "USE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'no inserts'", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        // trigger fires at statement time: rejected statement, tx stays alive but empty of this op
+        let trig = execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (1, 1)", [])
+        assert trig is .Err { .. }
+        assert execute_sql(mut eng, mut s1, "ROLLBACK", []) is .Ok { .. }
+        let r = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM t", [])
+        assert r is .Rows { rows, .. } && rows[0][0] == .Int(0)
     }
 }
