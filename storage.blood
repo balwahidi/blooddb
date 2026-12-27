@@ -893,6 +893,8 @@ pub struct Engine {
     pub next_checkpoint_id: u64,
     pub schema_ddls: Vec<SchemaDdl>,
     pub checkpoint_meta_initialized: bool,
+    pub last_snapshot_bytes: u64,
+    pub last_snapshot_live_rows: u64,
 }
 
 pub fn Engine.snapshot_path(eng: Engine) -> str {
@@ -924,6 +926,8 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         next_checkpoint_id: 1u64,
         schema_ddls: [],
         checkpoint_meta_initialized: false,
+        last_snapshot_bytes: 0u64,
+        last_snapshot_live_rows: 0u64,
     }
 }
 
