@@ -499,8 +499,8 @@ priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResu
                 if eng.dbs.remove(op.db) is .Some(d) {
                     let dup_err = false
                     if d.tables.remove(op.table) is .Some(t) {
-                        let ok = try { t.check_unique(op.vals.view_of(), .None)?; true } catch { _ => false }
-                        if !ok {
+                        let dup = try { t.check_unique(op.vals.view_of(), .None)? } catch { _ => .Some(0u64) }
+                        if dup is .Some(_) {
                             dup_err = true
                         } else {
                             let real_rid = t.insert_row_direct(op.vals.clone())
@@ -522,8 +522,8 @@ priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResu
                 if eng.dbs.remove(op.db) is .Some(d) {
                     let dup_err = false
                     if d.tables.remove(op.table) is .Some(t) {
-                        let ok = try { t.check_unique(op.vals.view_of(), .Some(real_rid))?; true } catch { _ => false }
-                        if !ok {
+                        let dup = try { t.check_unique(op.vals.view_of(), .Some(real_rid))? } catch { _ => .Some(0u64) }
+                        if dup is .Some(_) {
                             dup_err = true
                         } else {
                             let _ = t.update_row_direct(real_rid, op.vals.clone())
@@ -577,10 +577,10 @@ pub fn prepare_commit_wal(mut eng: Engine, sess: Session) -> Result<Vec<u8>, Exe
         // If an op updates/deletes a temp row inserted in the same tx, fall back to
         // synchronous commit_tx (rare case) by returning empty marker? Actually we
         // can check unique keys here cleanly for all ops on base rows.
+        if op.row_id >= TEMP_ROW_BASE && op.kind != .Insert {
+            return .Err(.Err { code: 0u16, sqlstate: "00000", msg: "FALLBACK_SYNC" })
+        }
         if op.kind == .Insert || op.kind == .Update {
-            if op.row_id >= TEMP_ROW_BASE && op.kind != .Insert {
-                return .Err(.Err { code: 0u16, sqlstate: "00000", msg: "FALLBACK_SYNC" })
-            }
             if eng.dbs.get_view(op.db) is .Some(d) {
                 if d.tables.get_view(op.table) is .Some(t) {
                     let excl: Option<u64> = if op.kind == .Update { .Some(op.row_id) } else { .None }
@@ -764,6 +764,48 @@ priv fn try_indexed_scan(
                 }
             }
         }
+        if extract_range_pred(w, eng, sess, params) is .Some((col_name, lo_val, hi_val)) {
+            if Value.as_i64(lo_val) is .Some(lo_i) && Value.as_i64(hi_val) is .Some(hi_i) {
+                if hi_i >= lo_i && (hi_i - lo_i) <= 4096 {
+                    if eng.dbs.get_view(db_k) is .Some(d) {
+                        if d.tables.get_view(tbl_k) is .Some(t) {
+                            if t.col_index(col_name) is .Some(ci) {
+                                // Check whether ci has an index (int PK or secondary index)
+                                let has_idx = if t.pk_int_col is .Some(pk_ci) { pk_ci == ci } else { false }
+                                if !has_idx {
+                                    let ii: u64 = 0u64
+                                    while ii < t.indexes.len() {
+                                        if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci {
+                                            has_idx = true
+                                            break
+                                        }
+                                        ii = ii + 1u64
+                                    }
+                                }
+                                if has_idx {
+                                    let out: Vec<LiveRow> = []
+                                    let k = lo_i
+                                    while k <= hi_i {
+                                        if t.lookup_by_col(ci, .Int(k)) is .Some(rids) {
+                                            let ri: u64 = 0u64
+                                            while ri < rids.len() {
+                                                let rid = rids[ri]
+                                                if rid < t.rows.len() && t.rows[rid].alive {
+                                                    out.push(LiveRow { row_id: rid, vals: t.rows[rid].vals.clone() })
+                                                }
+                                                ri = ri + 1u64
+                                            }
+                                        }
+                                        k = k + 1
+                                    }
+                                    return .Some((t.cols.clone(), out))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if extract_match_query(w, eng, sess, params) is .Some(q_text) {
             if eng.dbs.get_view(db_k) is .Some(d) {
                 if d.tables.get_view(tbl_k) is .Some(t) {
@@ -807,6 +849,43 @@ priv fn extract_eq_pred(e: Expr, eng: Engine, sess: Session, params: [Value]) ->
             if op == .And {
                 if extract_eq_pred(left, eng, sess, params) is .Some(p) { return .Some(p) }
                 return extract_eq_pred(right, eng, sess, params)
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn extract_range_pred(e: Expr, eng: Engine, sess: Session, params: [Value]) -> Option<(str, Value, Value)> needs { std.sys.Clock } {
+    match e {
+        .Between { expr, lo, hi, negated } => {
+            if !negated {
+                if expr is .Col { name, .. } {
+                    if is_const_expr(lo) && is_const_expr(hi) {
+                        let lv = eval_expr(eng, sess, lo, EvalRow.empty(), params)
+                        let hv = eval_expr(eng, sess, hi, EvalRow.empty(), params)
+                        return .Some((name.clone(), lv, hv))
+                    }
+                }
+            }
+            .None
+        }
+        .Binary { op, left, right } => {
+            if op == .And {
+                // Match (col >= lo AND col <= hi) or (col <= hi AND col >= lo)
+                if left is .Binary { op: lop, left: ll, right: lr } && right is .Binary { op: rop, left: rl, right: rr } {
+                    if lop == .Ge && rop == .Le {
+                        if ll is .Col { name: n1, .. } && rl is .Col { name: n2, .. } {
+                            if ascii_to_lower(n1) == ascii_to_lower(n2) && is_const_expr(lr) && is_const_expr(rr) {
+                                let lv = eval_expr(eng, sess, lr, EvalRow.empty(), params)
+                                let hv = eval_expr(eng, sess, rr, EvalRow.empty(), params)
+                                return .Some((n1.clone(), lv, hv))
+                            }
+                        }
+                    }
+                }
+                if extract_range_pred(left, eng, sess, params) is .Some(p) { return .Some(p) }
+                return extract_range_pred(right, eng, sess, params)
             }
             .None
         }
@@ -2580,7 +2659,7 @@ priv fn exec_update(
         } else { true }
 
         if matched {
-            let lock_key = "$db_k.$tbl_k#${lrows[ri].row_id}"
+            let lock_key = make_row_lock_key(db_k, tbl_k, lrows[ri].row_id)
             match eng.locks.try_acquire(sess.tx.tx_id, lock_key) {
                 .Acquired => {}
                 .Deadlock => {
@@ -2697,7 +2776,7 @@ priv fn exec_delete(
         } else { true }
 
         if matched {
-            let lock_key = "$db_k.$tbl_k#${lrows[ri].row_id}"
+            let lock_key = make_row_lock_key(db_k, tbl_k, lrows[ri].row_id)
             match eng.locks.try_acquire(sess.tx.tx_id, lock_key) {
                 .Acquired => {}
                 .Deadlock => {

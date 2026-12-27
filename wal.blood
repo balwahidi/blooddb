@@ -925,6 +925,126 @@ pub fn Engine.checkpoint(mut eng: Engine) -> u64 needs { std.sys.Fs } {
     cpid
 }
 
+pub struct PreparedCheckpoint {
+    pub cpid: u64,
+    pub tmp_path: str,
+    pub snap_path: str,
+    pub wal_tail_offset: u64,
+    pub image: Vec<u8>,
+}
+
+// Phase 1 (under Engine mutex): encode snapshot image in memory and write the
+// checkpoint marker frame to WAL, returning the exact WAL byte offset after the
+// marker so concurrent writes during Phase 2 disk I/O are preserved on rotation.
+pub fn Engine.prepare_checkpoint_image(mut eng: Engine) -> Option<PreparedCheckpoint> needs { std.sys.Fs } {
+    if eng.wal_path.is_empty() || eng.data_dir.is_empty() { return .None }
+    let highest_seen: u64 = 0u64
+    let existing_snap_path = Engine.snapshot_path(eng)
+    if read_snapshot(existing_snap_path) is .Some(old_snap) {
+        if old_snap.cpid > highest_seen { highest_seen = old_snap.cpid }
+    }
+    let existing_raw = wal_read_raw(eng.wal_path)
+    let mpi: u64 = 0u64
+    while mpi < existing_raw.marks.len() {
+        if existing_raw.marks[mpi].cpid > highest_seen { highest_seen = existing_raw.marks[mpi].cpid }
+        mpi = mpi + 1u64
+    }
+    if eng.next_checkpoint_id <= highest_seen {
+        eng.next_checkpoint_id = highest_seen + 1u64
+    }
+    let _ = Engine.compact_storage(mut eng)
+    let cpid = eng.next_checkpoint_id
+    let ddls = collect_schema_ddls(eng)
+    let image = encode_snapshot(eng, cpid, ddls.view_of())
+    let snap_path = Engine.snapshot_path(eng)
+    if snap_path.is_empty() { return .None }
+
+    let payload = checkpoint_payload(cpid)
+    let saved_defer = eng.defer_wal_flush
+    eng.defer_wal_flush = false
+    let marker_written = append_wal_frame(mut eng, WAL_KIND_CHECKPOINT, payload.view_of())
+    eng.defer_wal_flush = saved_defer
+    if marker_written == 0u64 { return .None }
+
+    let wal_tail_offset: u64 = match try std.sys.Fs.stat(eng.wal_path) {
+        .Ok(st) => st.len,
+        .Err(_) => 0u64,
+    }
+    // Bump next_checkpoint_id and reset counters immediately so no second worker
+    // triggers a duplicate checkpoint while Phase 2 disk write runs outside the mutex.
+    eng.next_checkpoint_id = cpid + 1u64
+    eng.wal_frames_since_checkpoint = 0u64
+    eng.wal_bytes_since_checkpoint = 0u64
+    .Some(PreparedCheckpoint {
+        cpid,
+        tmp_path: "${snap_path}.tmp",
+        snap_path,
+        wal_tail_offset,
+        image: move image,
+    })
+}
+
+// Phase 3 (under Engine mutex after Phase 2 write_durable succeeded): atomically
+// publish snapshot.bdbs, preserve any WAL tail appended during Phase 2, rotate
+// wal.bdb, and adapt checkpoint_wal_bytes to avoid excessive full-snapshot churn
+// on large multi-year datasets.
+pub fn Engine.finish_checkpoint_rotate(
+    mut eng: Engine,
+    cpid: u64,
+    tmp_path: str,
+    snap_path: str,
+    wal_tail_offset: u64,
+    image_len: u64,
+) -> u64 needs { std.sys.Fs } {
+    let published = try {
+        std.sys.Fs.rename(tmp_path, snap_path)?
+        if !eng.no_fsync {
+            let parent = std.path.parent(snap_path) catch { _ => "" }
+            if !parent.is_empty() { sync_dir_quiet(parent) }
+        }
+        true
+    } catch { _ => false }
+    if !published { return 0u64 }
+
+    // Preserve any WAL frames written concurrently during Phase 2 disk I/O
+    let tail_bytes: Vec<u8> = []
+    if wal_tail_offset > 0u64 {
+        let cur = std.sys.Fs.read(eng.wal_path) catch { _ => [] }
+        if cur.len() > wal_tail_offset {
+            let ti = wal_tail_offset
+            while ti < cur.len() {
+                tail_bytes.push(cur[ti])
+                ti = ti + 1u64
+            }
+        }
+    }
+
+    let payload = checkpoint_payload(cpid)
+    let marker = encode_frame(WAL_KIND_CHECKPOINT, payload.view_of())
+    let compact = std.bytes.Bytes.with_capacity(8u64 + marker.len() + tail_bytes.len())
+    let hdr = wal_file_header()
+    compact.push_bytes(hdr.view_of())
+    compact.push_bytes(marker.view_of())
+    if tail_bytes.len() > 0u64 {
+        compact.push_bytes(tail_bytes.view_of())
+    }
+    let rotated = try {
+        std.sys.Fs.write_durable(eng.wal_path, compact.view_of(), std.os.SyncMode.Ordered)?
+        true
+    } catch { _ => false }
+    if !rotated { return 0u64 }
+
+    // Adaptive WAL checkpoint threshold: scale with dataset size (2 MiB .. 16 MiB)
+    // to cut snapshot write amplification on 1M+ row loads while keeping fast recovery.
+    let target_bytes = image_len / 2u64
+    let min_bytes: u64 = 2u64 * 1024u64 * 1024u64
+    let max_bytes: u64 = 16u64 * 1024u64 * 1024u64
+    let clamped = if target_bytes < min_bytes { min_bytes } else if target_bytes > max_bytes { max_bytes } else { target_bytes }
+    eng.checkpoint_wal_bytes = clamped
+    eng.wal_bytes_since_checkpoint = tail_bytes.len()
+    cpid
+}
+
 priv fn apply_ops_direct(mut eng: Engine, ops: [TxOp]) {
     let i: u64 = 0u64
     while i < ops.len {

@@ -8,8 +8,8 @@ pub fn main() fails { std.sys.IoError } {
         let data_dir: str = "./blooddb-data"
         let no_fsync: bool = false
         let default_db: str = ""
-        let auth_user: str = "root"
-        let auth_password: str = ""
+        let auth_user: str = std.sys.Env.var("BLOODDB_USER") ?? "root"
+        let auth_password: str = std.sys.Env.var("BLOODDB_PASSWORD") ?? ""
         let worker_count: u64 = 32u64
 
         let i: u64 = 0u64
