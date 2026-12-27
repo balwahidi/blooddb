@@ -305,6 +305,42 @@ priv fn ensure_rx_bytes(fd: std.os.Fd, mut cb: ConnBuf, need: u64) -> bool needs
     true
 }
 
+priv fn ensure_rx_bytes_deadline(fd: std.os.Fd, mut cb: ConnBuf, need: u64, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let sleep_ms: u64 = 1u64
+    while cb.rx.len() - cb.rx_pos < need {
+        if cb.rx_pos > 0u64 {
+            let rem = cb.rx.view_of()[cb.rx_pos..cb.rx.len()].to_vec()
+            cb.rx.clear()
+            cb.rx.push_bytes(rem.view_of())
+            cb.rx_pos = 0u64
+        }
+        let avail = std.sys.Net.readable(fd) catch { _ => 1u64 }
+        if avail == 0u64 {
+            if std.sys.Clock.now() >= deadline_ns { return false }
+            std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+            if sleep_ms < 10u64 { sleep_ms = sleep_ms * 2u64 }
+            continue
+        }
+        let n = std.sys.Net.recv_upto(fd, mut cb.rx, 16384u64) catch { _ => return false }
+        if n == 0u64 { return false }
+    }
+    true
+}
+
+pub fn read_mysql_packet_timeout(fd: std.os.Fd, mut cb: ConnBuf, timeout_ms: u64) -> Option<(u8, Vec<u8>)> needs { std.sys.Net, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    if !ensure_rx_bytes_deadline(fd, mut cb, 4u64, deadline_ns) { return .None }
+    let hdr = cb.rx.view_of()
+    let p = cb.rx_pos
+    let plen = hdr[p].to_u64() | (hdr[p + 1u64].to_u64() << 8u64) | (hdr[p + 2u64].to_u64() << 16u64)
+    let seq = hdr[p + 3u64]
+    cb.rx_pos = p + 4u64
+    if !ensure_rx_bytes_deadline(fd, mut cb, plen, deadline_ns) { return .None }
+    let payload = cb.rx.view_of()[cb.rx_pos..cb.rx_pos + plen].to_vec()
+    cb.rx_pos = cb.rx_pos + plen
+    .Some((seq, move payload))
+}
+
 pub fn read_mysql_packet(fd: std.os.Fd, mut cb: ConnBuf) -> Option<(u8, Vec<u8>)> needs { std.sys.Net } {
     if !ensure_rx_bytes(fd, mut cb, 4u64) { return .None }
     let hdr = cb.rx.view_of()
@@ -878,8 +914,9 @@ pub fn handle_mysql_client(
     queue_packet(mut cb, 0u8, hs.view_of())
     if !flush_tx(fd, mut cb) { return }
 
-    // 2. Read HandshakeResponse41 & verify mysql_native_password credentials
-    let auth_pkt = read_mysql_packet(fd, mut cb)
+    // 2. Read HandshakeResponse41 with a 5s deadline so idle unauthenticated
+    // connections cannot exhaust worker threads, then verify credentials.
+    let auth_pkt = read_mysql_packet_timeout(fd, mut cb, 5000u64)
     if auth_pkt is .None { return }
     let (auth_seq, auth_payload) = if auth_pkt is .Some(p) { p } else { return }
     let auth = parse_handshake_response(auth_payload.view_of())
@@ -1139,13 +1176,31 @@ priv fn exec_stmt_with_lock_retry(
         }
     }
 
+    let is_ddl = match stmt {
+        .CreateDb { .. } | .DropDb { .. } | .CreateTable { .. } | .CreateTableLike { .. }
+        | .DropTable { .. } | .TruncateTable { .. } | .AlterTable { .. } | .CreateIndex { .. }
+        | .CreateView { .. } | .DropView { .. } | .CreateTrigger { .. } | .DropTrigger { .. } => true,
+        _ => false,
+    }
+
     while true {
-        let (res, pending_wal) = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+        let (res, pending_wal, ddl_flushed_err) = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
             let r = execute_stmt(mut eng, mut sess, stmt, raw_sql, params, true)
             let pw = eng.take_pending_wal()
-            (r, move pw)
+            if is_ddl && pw.len() > 0u64 {
+                // Flush DDL WAL synchronously BEFORE releasing Engine mutex so no
+                // concurrent DML can ever enqueue a dependent commit ahead of DDL.
+                let ok = gc_sink.submit_and_wait(move pw)
+                let empty_wal: Vec<u8> = []
+                (r, move empty_wal, !ok)
+            } else {
+                (r, move pw, false)
+            }
         }
-        // Flush any remaining WAL frame(s) (DDL / autocommit) OUTSIDE the Engine mutex
+        if ddl_flushed_err {
+            return .Err { code: 1021u16, sqlstate: "HY000", msg: "WAL DDL group-commit flush failed" }
+        }
+        // Flush any remaining WAL frame(s) (autocommit) OUTSIDE the Engine mutex
         if pending_wal.len() > 0u64 {
             let flush_ok = gc_sink.submit_and_wait(move pending_wal)
             if !flush_ok {

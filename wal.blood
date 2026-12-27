@@ -421,16 +421,19 @@ priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
         }
         pos = 8u64
     }
+    let valid_end: u64 = pos
     while pos + 16u64 <= buf.len {
+        let frame_start = pos
         let magic = read_u32_le(buf, pos)
         if magic != WAL_MAGIC { break }
         let body_len = read_u32_le(buf, pos + 4u64).to_u64()
         let expected_csum = read_u64_le(buf, pos + 8u64)
         pos = pos + 16u64
-        if body_len == 0u64 || pos + body_len > buf.len { break }
+        if body_len == 0u64 || pos + body_len > buf.len { pos = frame_start; break }
         let body = buf[pos..pos + body_len]
-        if fnv1a_64(body) != expected_csum { break }
+        if fnv1a_64(body) != expected_csum { pos = frame_start; break }
         pos = pos + body_len
+        valid_end = pos
 
         let kind = body[0]
         if kind == WAL_KIND_DDL {
@@ -450,6 +453,21 @@ priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
                 marks.push(WalCheckpointMark { cpid, record_index: out.len() })
             }
         }
+    }
+    // If a torn/corrupt tail was encountered, truncate and durably fsync the WAL
+    // at valid_end BEFORE any new frames can be appended, so subsequent commits
+    // remain reachable across future restarts.
+    if valid_end < buf.len {
+        let clean = buf[0u64..valid_end]
+        let tmp_wal = "${wal_path}.trunc.tmp"
+        let ok = try {
+            std.sys.Fs.write_durable(tmp_wal, clean, std.os.SyncMode.Ordered)?
+            std.sys.Fs.rename(tmp_wal, wal_path)?
+            let parent = std.path.parent(wal_path) catch { _ => "" }
+            if !parent.is_empty() { sync_dir_quiet(parent) }
+            true
+        } catch { _ => false }
+        let _ = ok
     }
     RawWalRead { records: out, marks }
 }
@@ -1002,6 +1020,11 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
                 while ai < new_rows.len() {
                     if new_rows[ai].alive {
                         t.index_row_add(ai, new_rows[ai].vals.view_of())
+                        if _auto_col != 0xFFFF_FFFFu32 && _auto_col.to_u64() < new_rows[ai].vals.len() {
+                            if Value.as_i64(new_rows[ai].vals[_auto_col.to_u64()]) is .Some(v) {
+                                if v >= t.auto_inc { t.auto_inc = v + 1 }
+                            }
+                        }
                         t.live_count = t.live_count + 1u64
                     }
                     ai = ai + 1u64
@@ -1511,5 +1534,47 @@ test "legacy unversioned wal is migrated into versioned wal" {
         let migrated = std.sys.Fs.read("/legacydb/wal.bdb")?
         assert migrated.len() > 8u64
         assert read_u32_le(migrated.view_of(), 0u64) == WAL_FILE_MAGIC
+    }
+}
+
+test "torn WAL tail truncation allows subsequent durable commits to survive second restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let dir = "/torntaildb"
+        let eng1 = Engine.new(dir, true)
+        let s1 = Session.new(1u64, "")
+        assert execute_sql(mut eng1, mut s1, "CREATE DATABASE tdb", []) is .Ok { .. }
+        assert execute_sql(mut eng1, mut s1, "USE tdb", []) is .Ok { .. }
+        assert execute_sql(mut eng1, mut s1, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng1, mut s1, "INSERT INTO t VALUES (1, 100)", []) is .Ok { .. }
+
+        // Append corrupt torn tail bytes simulating a crash mid-frame
+        let wal_before = std.sys.Fs.read(eng1.wal_path)?
+        let corrupt = std.bytes.Bytes.with_capacity(wal_before.len() + 20u64)
+        corrupt.push_bytes(wal_before.view_of())
+        corrupt.push_u32_le(WAL_MAGIC)
+        corrupt.push_u32_le(999u32) // declared body_len exceeds EOF
+        corrupt.push_u64_le(0xDEADBEEFu64)
+        corrupt.push_u32_le(0x12345678u32)
+        std.sys.Fs.write_durable(eng1.wal_path, corrupt.view_of(), std.os.SyncMode.Ordered)?
+
+        // Restart #1: recover_snapshot_and_wal must recover row 1 AND truncate torn tail
+        let eng2 = Engine.new(dir, true)
+        let _ = recover_snapshot_and_wal(mut eng2)
+        let wal_after_r1 = std.sys.Fs.read(eng2.wal_path)?
+        assert wal_after_r1.len() == wal_before.len()
+
+        let s2 = Session.new(2u64, "tdb")
+        let q1 = execute_sql(mut eng2, mut s2, "SELECT v FROM t WHERE id = 1", [])
+        assert q1 is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(100)
+
+        // Append a NEW durable commit after torn-tail recovery
+        assert execute_sql(mut eng2, mut s2, "INSERT INTO t VALUES (2, 200)", []) is .Ok { .. }
+
+        // Restart #2: BOTH pre-tear row 1 AND post-tear row 2 must survive
+        let eng3 = Engine.new(dir, true)
+        let _ = recover_snapshot_and_wal(mut eng3)
+        let s3 = Session.new(3u64, "tdb")
+        let q2 = execute_sql(mut eng3, mut s3, "SELECT COUNT(*), SUM(v) FROM t", [])
+        assert q2 is .Rows { rows, .. } && rows[0][0] == .Int(2) && rows[0][1] == .Int(300)
     }
 }

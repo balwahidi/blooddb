@@ -218,25 +218,39 @@ priv fn drop_trigger_meta(mut eng: Engine, db: str, name: str) -> bool {
 }
 
 priv fn before_trigger_error(eng: Engine, db: str, table: str, event: TriggerEvent, cols: [ColDef], vals: [Value]) -> Option<(u16, str, str)> {
-    if find_before_signal_trigger(eng, db, table, event) is .Some(meta) {
-        let fires = true
-        if !meta.condition_col.is_empty() {
-            let ci_opt: Option<u64> = .None
-            let ci: u64 = 0u64
-            while ci < cols.len() {
-                if ascii_to_lower(cols[ci].name) == meta.condition_col { ci_opt = .Some(ci); break }
-                ci = ci + 1u64
+    // Evaluate ALL matching BEFORE triggers for (db, table, event), not just the first.
+    if eng.dbs.get_view("__blooddb_meta") is .Some(d) {
+        let db_l = ascii_to_lower(db)
+        let tbl_l = ascii_to_lower(table)
+        let keys = d.views.keys_view()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            if d.views.get_view(keys[ki]) is .Some(vd) {
+                if read_trigger_meta(vd.query) is .Some(meta) {
+                    if meta.db == db_l && meta.table == tbl_l && meta.event == event {
+                        let fires = true
+                        if !meta.condition_col.is_empty() {
+                            let ci_opt: Option<u64> = .None
+                            let ci: u64 = 0u64
+                            while ci < cols.len() {
+                                if ascii_to_lower(cols[ci].name) == meta.condition_col { ci_opt = .Some(ci); break }
+                                ci = ci + 1u64
+                            }
+                            if ci_opt is .Some(cix) && cix < vals.len() {
+                                let is_null = Value.is_null(vals[cix])
+                                fires = if meta.condition_negated { !is_null } else { is_null }
+                            } else {
+                                fires = false
+                            }
+                        }
+                        if fires {
+                            let errno = if meta.mysql_errno == 0u16 { 1644u16 } else { meta.mysql_errno }
+                            return .Some((errno, meta.sqlstate.clone(), meta.message.clone()))
+                        }
+                    }
+                }
             }
-            if ci_opt is .Some(cix) && cix < vals.len() {
-                let is_null = Value.is_null(vals[cix])
-                fires = if meta.condition_negated { !is_null } else { is_null }
-            } else {
-                fires = false
-            }
-        }
-        if fires {
-            let errno = if meta.mysql_errno == 0u16 { 1644u16 } else { meta.mysql_errno }
-            return .Some((errno, meta.sqlstate.clone(), meta.message.clone()))
+            ki = ki + 1u64
         }
     }
     .None
@@ -597,6 +611,18 @@ pub fn execute_stmt(
         .TruncateTable { db, name } => {
             let target_db = resolve_db(db, sess)
             let tbl_k = ascii_to_lower(name)
+            // TRUNCATE TABLE is DDL: discard any buffered uncommitted ops for this table
+            if sess.tx.active {
+                let kept: Vec<TxOp> = []
+                let oi: u64 = 0u64
+                while oi < sess.tx.ops.len() {
+                    if !(sess.tx.ops[oi].db == target_db && sess.tx.ops[oi].table == tbl_k) {
+                        kept.push(sess.tx.ops[oi].clone())
+                    }
+                    oi = oi + 1u64
+                }
+                sess.tx.ops = move kept
+            }
             let found = false
             if eng.dbs.remove(target_db) is .Some(d) {
                 if d.tables.remove(tbl_k) is .Some(t) {
@@ -771,11 +797,21 @@ pub fn execute_stmt(
                     sess.user_vars.insert(low, move v)
                 } else {
                     if low == "autocommit" {
-                        let new_ac = Value.is_truthy(v)
-                        if new_ac && !sess.autocommit && sess.tx.active {
-                            let _ = commit_tx(mut eng, mut sess, log_wal)
+                        if !it.is_global {
+                            let new_ac = match it.expr {
+                                .Col { name: kw, .. } => {
+                                    let up = ascii_to_upper(kw)
+                                    if up == "ON" || up == "TRUE" { true }
+                                    else if up == "OFF" || up == "FALSE" { false }
+                                    else { Value.is_truthy(v) }
+                                }
+                                _ => Value.is_truthy(v),
+                            }
+                            if new_ac && !sess.autocommit && sess.tx.active {
+                                let _ = commit_tx(mut eng, mut sess, log_wal)
+                            }
+                            sess.autocommit = new_ac
                         }
-                        sess.autocommit = new_ac
                     }
                     else if low == "foreign_key_checks" { sess.fk_checks = Value.is_truthy(v) }
                     else if low == "innodb_lock_wait_timeout" {
@@ -1161,9 +1197,17 @@ priv fn try_indexed_scan(
                     if eng.dbs.get_view(db_k) is .Some(d) {
                         if d.tables.get_view(tbl_k) is .Some(t) {
                             if t.col_index(col_name) is .Some(ci) {
+                                // Only use integer-key range probing on integer-typed columns
+                                // so decimal/float/text ranges never drop fractional rows.
+                                let is_int_col = match t.cols[ci].ty {
+                                    .Int | .BigInt | .TinyInt | .SmallInt => true,
+                                    _ => false,
+                                }
                                 // Check whether ci has an index (int PK or secondary index)
-                                let has_idx = if t.pk_int_col is .Some(pk_ci) { pk_ci == ci } else { false }
-                                if !has_idx {
+                                let has_idx = if is_int_col {
+                                    if t.pk_int_col is .Some(pk_ci) { pk_ci == ci } else { false }
+                                } else { false }
+                                if is_int_col && !has_idx {
                                     let ii: u64 = 0u64
                                     while ii < t.indexes.len() {
                                         if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci {
@@ -1945,7 +1989,7 @@ priv fn try_fast_group_select(
 
     if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
-            // If the table is large and WHERE matches a PK/secondary equality or range
+            // If the table is large and WHERE matches an integer PK/secondary equality or range
             // index, defer to try_indexed_scan instead of full-scanning t.rows.
             if sel.where_expr is .Some(w_idx) && t.rows.len() > 256u64 {
                 let indexed_col: Option<str> = if extract_eq_pred(w_idx, eng, sess, params) is .Some((col_eq, _)) {
@@ -1957,13 +2001,19 @@ priv fn try_fast_group_select(
                 }
                 if indexed_col is .Some(cname) {
                     if t.col_index(ascii_to_lower(cname)) is .Some(ci_idx) {
-                        if t.pk_int_col is .Some(pk_ci) && pk_ci == ci_idx { return .None }
-                        let ix: u64 = 0u64
-                        while ix < t.indexes.len() {
-                            if t.indexes[ix].col_idxs.len() >= 1u64 && t.indexes[ix].col_idxs[0] == ci_idx {
-                                return .None
+                        let is_int_col = match t.cols[ci_idx].ty {
+                            .Int | .BigInt | .TinyInt | .SmallInt => true,
+                            _ => false,
+                        }
+                        if is_int_col {
+                            if t.pk_int_col is .Some(pk_ci) && pk_ci == ci_idx { return .None }
+                            let ix: u64 = 0u64
+                            while ix < t.indexes.len() {
+                                if t.indexes[ix].col_idxs.len() >= 1u64 && t.indexes[ix].col_idxs[0] == ci_idx {
+                                    return .None
+                                }
+                                ix = ix + 1u64
                             }
-                            ix = ix + 1u64
                         }
                     }
                 }
@@ -2794,9 +2844,20 @@ priv fn encode_all_vals_key(vals: [Value]) -> Vec<u8> {
                 out.push_u64_be(n.to_u64() ^ 0x8000_0000_0000_0000u64)
             }
             .Dec(d) => {
-                let norm = Decimal.rescale(d, 6u8)
+                // Strip trailing fractional zeros so 1.50 == 1.5 without losing arbitrary scale precision
+                let v = d.val
+                let s = d.scale
+                if v == 0 {
+                    s = 0u8
+                } else {
+                    while s > 0u8 && (v % 10) == 0 {
+                        v = v / 10
+                        s = s - 1u8
+                    }
+                }
                 out.push_byte(2u8)
-                out.push_u64_be(norm.val.to_u64() ^ 0x8000_0000_0000_0000u64)
+                out.push_byte(s)
+                out.push_u64_be(v.to_u64() ^ 0x8000_0000_0000_0000u64)
             }
             .Float(f) => {
                 out.push_byte(3u8)
@@ -3541,6 +3602,7 @@ priv fn exec_insert(
         sess.tx.begin(tid)
     }
 
+    let ops_mark = sess.tx.ops.len()
     let affected: u64 = 0u64
     let last_id: u64 = explicit_val_last_id
     let next_ai = t_auto_inc
@@ -3549,6 +3611,7 @@ priv fn exec_insert(
     while ri < raw_rows.len() {
         let full_vals = build_full_insert_row(eng, sess, tcols, cols, raw_rows[ri], mut next_ai, params)
         if before_trigger_error(eng, db_k, tbl_k, .Insert, tcols, full_vals) is .Some((trg_code, trg_state, trg_msg)) {
+            while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
             if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
             return .Err { code: trg_code, sqlstate: trg_state, msg: trg_msg }
         }
@@ -3806,12 +3869,23 @@ priv fn find_duplicate_row(
                 }
                 ii = ii + 1u64
             }
-            // Also check uncommitted tx inserts/updates for same table across PK & all UNIQUE indexes
+            // Also check uncommitted tx inserts/updates for same table using LATEST op per row_id
+            // (so superseded updates and deleted rows cannot match obsolete keys).
             if sess.tx.active {
+                let latest_idx: Map<u64, u64> = Map.new()
+                let li: u64 = 0u64
+                while li < sess.tx.ops.len() {
+                    let op = sess.tx.ops[li]
+                    if op.db == db_k && op.table == tbl_k {
+                        latest_idx.insert(op.row_id, li)
+                    }
+                    li = li + 1u64
+                }
                 let oi: u64 = 0u64
                 while oi < sess.tx.ops.len() {
                     let op = sess.tx.ops[oi]
-                    if (op.kind == .Insert || op.kind == .Update) && op.db == db_k && op.table == tbl_k {
+                    let is_latest = if latest_idx.get_view(op.row_id) is .Some(last_i) { last_i == oi } else { false }
+                    if is_latest && (op.kind == .Insert || op.kind == .Update) && op.db == db_k && op.table == tbl_k {
                         if t.pk_int_col is .Some(pk_ci) {
                             if !Value.is_null(vals[pk_ci]) && Value.cmp(vals[pk_ci], op.vals[pk_ci]) == Ordering.Equal {
                                 return .Some(op.row_id)
@@ -3996,6 +4070,7 @@ priv fn exec_update(
         ci = ci + 1u64
     }
 
+    let upd_ops_mark = sess.tx.ops.len()
     let affected: u64 = 0u64
     let update_last_id: u64 = 0u64
     let ri: u64 = 0u64
@@ -4048,6 +4123,7 @@ priv fn exec_update(
             }
             recompute_generated_cols(eng, sess, tcols, mut new_vals, params)
             if before_trigger_error(eng, db_k, tbl_k, .Update, tcols, new_vals) is .Some((trg_code, trg_state, trg_msg)) {
+                while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
                 if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
                 return .Err { code: trg_code, sqlstate: trg_state, msg: trg_msg }
             }
@@ -4118,6 +4194,7 @@ priv fn exec_delete(
         ci = ci + 1u64
     }
 
+    let del_ops_mark = sess.tx.ops.len()
     let affected: u64 = 0u64
     let ri: u64 = 0u64
     while ri < lrows.len() {
@@ -4128,6 +4205,11 @@ priv fn exec_delete(
         } else { true }
 
         if matched {
+            if before_trigger_error(eng, db_k, tbl_k, .Delete, tcols, lrows[ri].vals.view_of()) is .Some((trg_code, trg_state, trg_msg)) {
+                while sess.tx.ops.len() > del_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                return .Err { code: trg_code, sqlstate: trg_state, msg: trg_msg }
+            }
             let lock_key = make_row_lock_key(db_k, tbl_k, lrows[ri].row_id)
             match eng.locks.try_acquire(sess.tx.tx_id, lock_key) {
                 .Acquired => {}
