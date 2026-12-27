@@ -1945,6 +1945,29 @@ priv fn try_fast_group_select(
 
     if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
+            // If the table is large and WHERE matches a PK/secondary equality or range
+            // index, defer to try_indexed_scan instead of full-scanning t.rows.
+            if sel.where_expr is .Some(w_idx) && t.rows.len() > 256u64 {
+                let indexed_col: Option<str> = if extract_eq_pred(w_idx, eng, sess, params) is .Some((col_eq, _)) {
+                    .Some(col_eq)
+                } else if extract_range_pred(w_idx, eng, sess, params) is .Some((col_rg, _, _)) {
+                    .Some(col_rg)
+                } else {
+                    .None
+                }
+                if indexed_col is .Some(cname) {
+                    if t.col_index(ascii_to_lower(cname)) is .Some(ci_idx) {
+                        if t.pk_int_col is .Some(pk_ci) && pk_ci == ci_idx { return .None }
+                        let ix: u64 = 0u64
+                        while ix < t.indexes.len() {
+                            if t.indexes[ix].col_idxs.len() >= 1u64 && t.indexes[ix].col_idxs[0] == ci_idx {
+                                return .None
+                            }
+                            ix = ix + 1u64
+                        }
+                    }
+                }
+            }
             if fast_group_plan(sel, t, tbl_k, alias) is .Some(plan) {
                 let accs: Vec<FastGroupAcc> = []
                 let key_to_g: Map<Vec<u8>, u64> = Map.new()
