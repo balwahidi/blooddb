@@ -825,7 +825,7 @@ pub fn execute_stmt(
                 let _ = commit_tx(mut eng, mut sess, log_wal)
             }
             let tid = eng.alloc_tx_id()
-            sess.tx.begin(tid)
+            sess.begin_tx(tid)
             .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
         }
 
@@ -834,11 +834,36 @@ pub fn execute_stmt(
                 let _ = commit_tx(mut eng, mut sess, log_wal)
             }
             let tid = eng.alloc_tx_id()
-            sess.tx.begin(tid)
-            if eng.ensure_tx_read_view(tid, std.sys.Clock.now()) is .Err(emsg) {
-                eng.locks.release_all(tid)
-                sess.tx.reset()
-                return .Err { code: 1021u16, sqlstate: "HY000", msg: emsg }
+            sess.begin_tx(tid)
+            if sess.tx.isolation_level == "REPEATABLE READ" {
+                if eng.ensure_tx_read_view(tid, std.sys.Clock.now()) is .Err(emsg) {
+                    eng.locks.release_all(tid)
+                    sess.tx.reset()
+                    return .Err { code: 1021u16, sqlstate: "HY000", msg: emsg }
+                }
+            }
+            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        }
+
+        .SetTxIsolation { is_global, is_next_only, level } => {
+            let norm = ascii_to_upper(level.trim())
+            let canon_lvl = if norm == "REPEATABLE READ" || norm == "REPEATABLE-READ" {
+                "REPEATABLE READ"
+            } else if norm == "READ COMMITTED" || norm == "READ-COMMITTED" {
+                "READ COMMITTED"
+            } else {
+                return .Err {
+                    code: 1235u16,
+                    sqlstate: "42000",
+                    msg: "Unsupported transaction isolation level '$level'; BloodDB supports REPEATABLE READ and READ COMMITTED",
+                }
+            }
+            if is_global {
+                eng.default_isolation_level = canon_lvl
+            } else if is_next_only {
+                sess.next_tx_isolation = canon_lvl
+            } else {
+                sess.isolation_level = canon_lvl
             }
             .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
         }
@@ -1056,7 +1081,7 @@ priv fn canonicalize_tx_ops(ops: [TxOp]) -> Vec<TxOp> {
         match op.kind {
             .Insert => {
                 pos_of.insert(ident, canon.len())
-                canon.push(TxOp { kind: .Insert, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, vals: op.vals.clone() })
+                canon.push(TxOp { kind: .Insert, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, row_gen: op.row_gen, table_id: op.table_id, vals: op.vals.clone() })
             }
             .Update => {
                 if pos_of.lookup(ident) is .Some(pos) {
@@ -1067,11 +1092,11 @@ priv fn canonicalize_tx_ops(ops: [TxOp]) -> Vec<TxOp> {
                         // through a spare key apply after intermediate frees.
                         elided.insert(pos, true)
                         pos_of.insert(ident, canon.len())
-                        canon.push(TxOp { kind: .Update, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, vals: op.vals.clone() })
+                        canon.push(TxOp { kind: .Update, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, row_gen: op.row_gen, table_id: op.table_id, vals: op.vals.clone() })
                     }
                 } else {
                     pos_of.insert(ident, canon.len())
-                    canon.push(TxOp { kind: .Update, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, vals: op.vals.clone() })
+                    canon.push(TxOp { kind: .Update, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, row_gen: op.row_gen, table_id: op.table_id, vals: op.vals.clone() })
                 }
             }
             .Delete => {
@@ -1080,11 +1105,11 @@ priv fn canonicalize_tx_ops(ops: [TxOp]) -> Vec<TxOp> {
                         elided.insert(pos, true)
                         let _ = pos_of.remove(ident)
                     } else {
-                        canon[pos] = TxOp { kind: .Delete, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, vals: [] }
+                        canon[pos] = TxOp { kind: .Delete, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, row_gen: op.row_gen, table_id: op.table_id, vals: [] }
                     }
                 } else {
                     pos_of.insert(ident, canon.len())
-                    canon.push(TxOp { kind: .Delete, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, vals: [] })
+                    canon.push(TxOp { kind: .Delete, db: op.db.clone(), table: op.table.clone(), row_id: op.row_id, row_gen: op.row_gen, table_id: op.table_id, vals: [] })
                 }
             }
             .AutoInc => {
@@ -1176,6 +1201,8 @@ priv fn canonicalize_tx_ops_with_autoinc(eng: Engine, ops: [TxOp]) -> Vec<TxOp> 
                 db: hw_dbs[hi].clone(),
                 table: hw_tbls[hi].clone(),
                 row_id: hw_vals[hi].to_u64(),
+                row_gen: 0u64,
+                table_id: 0u64,
                 vals: [],
             })
         }
@@ -1434,11 +1461,18 @@ priv fn apply_canonical_ops(mut eng: Engine, canon: [TxOp]) {
     }
 }
 
-priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResult needs { std.sys.Fs } {
+priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
     if !sess.tx.active {
         return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
     }
     let tx_id = sess.tx.tx_id
+    let _ = eng.reap_aborted_tx_views(std.sys.Clock.now())
+    if eng.aborted_tx_views.contains(tx_id) {
+        eng.release_tx_view(tx_id)
+        eng.locks.release_all(tx_id)
+        sess.tx.reset()
+        return .Err { code: 1021u16, sqlstate: "HY000", msg: "Transaction snapshot expired or cancelled under retention pressure; transaction rolled back" }
+    }
     let canon = canonicalize_tx_ops_with_autoinc(eng, sess.tx.ops.view_of())
     // Atomic preflight: validate the whole transaction against a simulated view before
     // touching any base table, so a conflict rejects with ZERO partial mutations.
@@ -1990,6 +2024,13 @@ pub fn prepare_commit_wal(mut eng: Engine, mut sess: Session) -> Result<Vec<u8>,
     }
     let now_ns = std.sys.Clock.now()
     let _ = eng.reap_aborted_tx_views(now_ns)
+    if eng.aborted_tx_views.contains(sess.tx.tx_id) {
+        let tx_id = sess.tx.tx_id
+        eng.release_tx_view(tx_id)
+        eng.locks.release_all(tx_id)
+        sess.tx.reset()
+        return .Err(.Err { code: 1021u16, sqlstate: "HY000", msg: "Transaction snapshot expired or cancelled under retention pressure; transaction rolled back" })
+    }
     let canon = canonicalize_tx_ops_with_autoinc(eng, sess.tx.ops.view_of())
     let est_ret = estimate_tx_retention_bytes(eng, canon.view_of())
     let tbl_growth = estimate_tx_table_growth(eng, canon.view_of())
@@ -2090,20 +2131,22 @@ pub fn finalize_commit_apply(mut eng: Engine, mut sess: Session, flush_ok: bool,
 
 pub struct LiveRow {
     pub row_id: u64,
+    pub row_gen: u64,
     pub vals: Vec<Value>,
 }
 
 priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
     let cols: Vec<ColDef> = []
     let out: Vec<LiveRow> = []
-    let rid_to_idx: Map<u64, u64> = Map.new()
+    let rid_to_idx: Map<str, u64> = Map.new()
     let found_table = false
+    let scanned_table_id: u64 = 0u64
 
     // Repeatable Read consistent snapshot: when inside an active explicit transaction
     // and NOT executing a locking read or DML (tx_current_read == false), read the
     // pinned multi-table TxReadView first (immune to concurrent commits & DDL!).
     let used_tx_view = false
-    if sess.tx.active && !sess.tx_current_read {
+    if sess.tx.active && !sess.tx_current_read && sess.tx.isolation_level == "REPEATABLE READ" {
         let vv = eng.tx_views.view_linear()
         let vi: u64 = 0u64
         while vi < vv.len {
@@ -2115,6 +2158,7 @@ priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) ->
                         found_table = true
                         cols = vv[vi].metas[mi].cols.clone()
                         let target_ptid = vv[vi].metas[mi].table_id
+                        scanned_table_id = target_ptid
                         let pts = vv[vi].snap.tables.view_linear()
                         let pti: u64 = 0u64
                         while pti < pts.len {
@@ -2128,8 +2172,9 @@ priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) ->
                                         let si: u64 = 0u64
                                         while si < pg.slots.len() && seen < rc {
                                             if pg.slots[si].alive {
-                                                rid_to_idx.insert(seen, out.len())
-                                                out.push(LiveRow { row_id: seen, vals: pg.slots[si].vals.clone() })
+                                                let rg = if si < pg.gens.len() { pg.gens[si] } else { 0u64 }
+                                                rid_to_idx.insert("${seen}:${rg}", out.len())
+                                                out.push(LiveRow { row_id: seen, row_gen: rg, vals: pg.slots[si].vals.clone() })
                                             }
                                             seen = seen + 1u64
                                             si = si + 1u64
@@ -2156,6 +2201,7 @@ priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) ->
             if d.tables.get_view(tbl_k) is .Some(t) {
                 found_table = true
                 cols = t.cols.clone()
+                scanned_table_id = t.page_table_id
                 if !used_tx_view {
                     let rc = eng.page_store.row_count(t.page_table_id)
                     if t.page_table_id < eng.page_store.tables.len_linear() {
@@ -2170,8 +2216,9 @@ priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) ->
                                 let si: u64 = 0u64
                                 while si < pg.slots.len() && seen < rc {
                                     if pg.slots[si].alive {
-                                        rid_to_idx.insert(seen, out.len())
-                                        out.push(LiveRow { row_id: seen, vals: pg.slots[si].vals.clone() })
+                                        let rg = if si < pg.gens.len() { pg.gens[si] } else { 0u64 }
+                                        rid_to_idx.insert("${seen}:${rg}", out.len())
+                                        out.push(LiveRow { row_id: seen, row_gen: rg, vals: pg.slots[si].vals.clone() })
                                     }
                                     seen = seen + 1u64
                                     si = si + 1u64
@@ -2193,22 +2240,23 @@ priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) ->
         let oi: u64 = 0u64
         while oi < sess.tx.ops.len() {
             let op = sess.tx.ops[oi]
-            if op.db == db_k && op.table == tbl_k {
+            if op.db == db_k && op.table == tbl_k && (op.table_id == 0u64 || op.table_id == scanned_table_id) {
+                let op_key = "${op.row_id}:${op.row_gen}"
                 match op.kind {
                     .Insert => {
-                        rid_to_idx.insert(op.row_id, out.len())
-                        out.push(LiveRow { row_id: op.row_id, vals: op.vals.clone() })
+                        rid_to_idx.insert(op_key, out.len())
+                        out.push(LiveRow { row_id: op.row_id, row_gen: op.row_gen, vals: op.vals.clone() })
                     }
                     .Update => {
-                        if rid_to_idx.lookup(op.row_id) is .Some(idx) {
+                        if rid_to_idx.lookup(op_key) is .Some(idx) {
                             out[idx].vals = op.vals.clone()
                         } else {
-                            rid_to_idx.insert(op.row_id, out.len())
-                            out.push(LiveRow { row_id: op.row_id, vals: op.vals.clone() })
+                            rid_to_idx.insert(op_key, out.len())
+                            out.push(LiveRow { row_id: op.row_id, row_gen: op.row_gen, vals: op.vals.clone() })
                         }
                     }
                     .Delete => {
-                        if rid_to_idx.lookup(op.row_id) is .Some(idx) {
+                        if rid_to_idx.lookup(op_key) is .Some(idx) {
                             out[idx].vals = [] // tombstone
                         }
                     }
@@ -2267,7 +2315,7 @@ priv fn try_indexed_scan(
     where_opt: Option<Expr>,
     params: [Value],
 ) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
-    if (sess.tx.active && !sess.tx_current_read) || tx_touches_table(sess.tx, db_k, tbl_k) { return .None }
+    if (sess.tx.active && !sess.tx_current_read && sess.tx.isolation_level == "REPEATABLE READ") || tx_touches_table(sess.tx, db_k, tbl_k) { return .None }
     if where_opt is .Some(w) {
         if extract_eq_pred(w, eng, sess, params) is .Some((col_name, val)) {
             if eng.dbs.get_view(db_k) is .Some(d) {
@@ -2292,7 +2340,8 @@ priv fn try_indexed_scan(
                                     let rid = rids[i]
                                     if eng.page_store.read_slot(t.page_table_id, rid) is .Some(rs) {
                                         if rs.alive {
-                                            out.push(LiveRow { row_id: rid, vals: rs.vals.clone() })
+                                            let rg = eng.page_store.read_slot_gen(t.page_table_id, rid)
+                                            out.push(LiveRow { row_id: rid, row_gen: rg, vals: rs.vals.clone() })
                                         }
                                     }
                                     i = i + 1u64
@@ -2341,7 +2390,8 @@ priv fn try_indexed_scan(
                                                 let rid = rids[ri]
                                                 if eng.page_store.read_slot(t.page_table_id, rid) is .Some(rs) {
                                                     if rs.alive {
-                                                        out.push(LiveRow { row_id: rid, vals: rs.vals.clone() })
+                                                        let rg = eng.page_store.read_slot_gen(t.page_table_id, rid)
+                                                        out.push(LiveRow { row_id: rid, row_gen: rg, vals: rs.vals.clone() })
                                                     }
                                                 }
                                                 ri = ri + 1u64
@@ -2369,7 +2419,8 @@ priv fn try_indexed_scan(
                             let rid = rids[i]
                             if eng.page_store.read_slot(t.page_table_id, rid) is .Some(rs) {
                                 if rs.alive {
-                                    out.push(LiveRow { row_id: rid, vals: rs.vals.clone() })
+                                    let rg = eng.page_store.read_slot_gen(t.page_table_id, rid)
+                                    out.push(LiveRow { row_id: rid, row_gen: rg, vals: rs.vals.clone() })
                                 }
                             }
                             i = i + 1u64
@@ -2717,12 +2768,17 @@ priv fn exec_select(
     sel: SelectStmt,
     params: [Value],
 ) -> ExecResult needs { std.sys.Clock } {
+    // Implicit transaction start when autocommit=0 and reading from a table
+    if !sess.tx.active && !sess.autocommit && sel.from is .Some(_) {
+        let tid = eng.alloc_tx_id()
+        sess.begin_tx(tid)
+    }
     // Handle lock acquisition for FOR UPDATE / FOR SHARE
     let lock_mode = sel.lock_mode
     let needs_lock = lock_mode != .None && sess.tx.active
     let prev_cr = sess.tx_current_read
     if sess.tx.active {
-        if needs_lock {
+        if needs_lock || sess.tx.isolation_level != "REPEATABLE READ" {
             sess.tx_current_read = true
         } else {
             sess.tx_current_read = false
@@ -3144,7 +3200,7 @@ priv fn try_fast_group_select(
     let db_k = resolve_db(db, sess)
     let tbl_k = ascii_to_lower(name)
     let alias = if alias_raw.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias_raw) }
-    if sess.tx.active && !sess.tx_current_read { return .None }
+    if sess.tx.active && !sess.tx_current_read && sess.tx.isolation_level == "REPEATABLE READ" { return .None }
     if db_k == "information_schema" || tx_touches_table(sess.tx, db_k, tbl_k) { return .None }
 
     if eng.dbs.get_view(db_k) is .Some(d) {
@@ -4877,6 +4933,9 @@ priv fn exec_insert(
         }
 
         // Check UNIQUE / PK conflict (against both base table and uncommitted overlay)
+        let tbl_page_id: u64 = if eng.dbs.get_view(db_k) is .Some(d) {
+            if d.tables.get_view(tbl_k) is .Some(t) { t.page_table_id } else { 0u64 }
+        } else { 0u64 }
         let dup_rid = find_duplicate_row(eng, sess, db_k, tbl_k, tcols, full_vals)
         if dup_rid is .Some(existing_rid) {
             if ignore {
@@ -4884,7 +4943,8 @@ priv fn exec_insert(
                 continue
             }
             if replace {
-                sess.tx.ops.push(TxOp { kind: .Update, db: db_k.clone(), table: tbl_k.clone(), row_id: existing_rid, vals: full_vals })
+                let eg = if existing_rid < TEMP_ROW_BASE { eng.page_store.read_slot_gen(tbl_page_id, existing_rid) } else { 0u64 }
+                sess.tx.ops.push(TxOp { kind: .Update, db: db_k.clone(), table: tbl_k.clone(), row_id: existing_rid, row_gen: eg, table_id: tbl_page_id, vals: full_vals })
                 affected = affected + 2u64
                 ri = ri + 1u64
                 continue
@@ -4911,7 +4971,8 @@ priv fn exec_insert(
                     }
                     oi = oi + 1u64
                 }
-                sess.tx.ops.push(TxOp { kind: .Update, db: db_k.clone(), table: tbl_k.clone(), row_id: existing_rid, vals: updated })
+                let eg = if existing_rid < TEMP_ROW_BASE { eng.page_store.read_slot_gen(tbl_page_id, existing_rid) } else { 0u64 }
+                sess.tx.ops.push(TxOp { kind: .Update, db: db_k.clone(), table: tbl_k.clone(), row_id: existing_rid, row_gen: eg, table_id: tbl_page_id, vals: updated })
                 affected = affected + 2u64
                 ri = ri + 1u64
                 continue
@@ -4921,7 +4982,7 @@ priv fn exec_insert(
         }
 
         let temp_id = sess.tx.alloc_temp_id()
-        sess.tx.ops.push(TxOp { kind: .Insert, db: db_k.clone(), table: tbl_k.clone(), row_id: temp_id, vals: full_vals })
+        sess.tx.ops.push(TxOp { kind: .Insert, db: db_k.clone(), table: tbl_k.clone(), row_id: temp_id, row_gen: 0u64, table_id: tbl_page_id, vals: full_vals })
         affected = affected + 1u64
         ri = ri + 1u64
     }
@@ -5385,11 +5446,16 @@ priv fn exec_update(
                 if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
                 return .Err { code: trg_code, sqlstate: trg_state, msg: trg_msg }
             }
+            let upd_tid: u64 = if eng.dbs.get_view(db_k) is .Some(d) {
+                if d.tables.get_view(tbl_k) is .Some(t) { t.page_table_id } else { 0u64 }
+            } else { 0u64 }
             sess.tx.ops.push(TxOp {
                 kind: .Update,
                 db: db_k.clone(),
                 table: tbl_k.clone(),
                 row_id: lrows[ri].row_id,
+                row_gen: lrows[ri].row_gen,
+                table_id: upd_tid,
                 vals: new_vals,
             })
             affected = affected + 1u64
@@ -5482,11 +5548,16 @@ priv fn exec_delete(
                     return .Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout exceeded" }
                 }
             }
+            let del_tid: u64 = if eng.dbs.get_view(db_k) is .Some(d) {
+                if d.tables.get_view(tbl_k) is .Some(t) { t.page_table_id } else { 0u64 }
+            } else { 0u64 }
             sess.tx.ops.push(TxOp {
                 kind: .Delete,
                 db: db_k.clone(),
                 table: tbl_k.clone(),
                 row_id: lrows[ri].row_id,
+                row_gen: lrows[ri].row_gen,
+                table_id: del_tid,
                 vals: [],
             })
             affected = affected + 1u64
@@ -5665,7 +5736,7 @@ pub fn try_pin_select_snapshot(
     params: [Value],
     now_ns: u64,
 ) -> Result<Option<PinnedSelectSnapshot>, ExecResult> needs { std.sys.Clock } {
-    if sess.tx.active || sel.lock_mode != .None || sel.ctes.len() > 0u64 || sel.union_next is .Some(_) || eng.page_store.pin_gate_count > 0u64 {
+    if sess.tx.active || !sess.autocommit || sel.lock_mode != .None || sel.ctes.len() > 0u64 || sel.union_next is .Some(_) || eng.page_store.pin_gate_count > 0u64 {
         return .Ok(.None)
     }
     let from_tf = match sel.from {
@@ -6085,10 +6156,10 @@ priv fn test_flush_commit_frame(eng: Engine, move frame: Vec<u8>) -> u64 needs {
 
 test "canonicalize collapses same-row chains and elides temp insert delete" {
     let ops: Vec<TxOp> = [
-        TxOp { kind: .Insert, db: "d", table: "t", row_id: TEMP_ROW_BASE, vals: [.Int(1), .Int(10)] },
-        TxOp { kind: .Update, db: "d", table: "t", row_id: TEMP_ROW_BASE, vals: [.Int(1), .Int(20)] },
-        TxOp { kind: .Update, db: "d", table: "t", row_id: 5u64, vals: [.Int(5), .Int(50)] },
-        TxOp { kind: .Update, db: "d", table: "t", row_id: 5u64, vals: [.Int(5), .Int(60)] },
+        TxOp { kind: .Insert, db: "d", table: "t", row_id: TEMP_ROW_BASE, row_gen: 0u64, table_id: 0u64, vals: [.Int(1), .Int(10)] },
+        TxOp { kind: .Update, db: "d", table: "t", row_id: TEMP_ROW_BASE, row_gen: 0u64, table_id: 0u64, vals: [.Int(1), .Int(20)] },
+        TxOp { kind: .Update, db: "d", table: "t", row_id: 5u64, row_gen: 0u64, table_id: 0u64, vals: [.Int(5), .Int(50)] },
+        TxOp { kind: .Update, db: "d", table: "t", row_id: 5u64, row_gen: 0u64, table_id: 0u64, vals: [.Int(5), .Int(60)] },
     ]
     let canon = canonicalize_tx_ops(ops)
     assert canon.len() == 2u64
@@ -6097,16 +6168,16 @@ test "canonicalize collapses same-row chains and elides temp insert delete" {
 
     // insert -> update -> delete of one temp row vanishes entirely
     let ops2: Vec<TxOp> = [
-        TxOp { kind: .Insert, db: "d", table: "t", row_id: TEMP_ROW_BASE, vals: [.Int(1)] },
-        TxOp { kind: .Update, db: "d", table: "t", row_id: TEMP_ROW_BASE, vals: [.Int(2)] },
-        TxOp { kind: .Delete, db: "d", table: "t", row_id: TEMP_ROW_BASE, vals: [] },
+        TxOp { kind: .Insert, db: "d", table: "t", row_id: TEMP_ROW_BASE, row_gen: 0u64, table_id: 0u64, vals: [.Int(1)] },
+        TxOp { kind: .Update, db: "d", table: "t", row_id: TEMP_ROW_BASE, row_gen: 0u64, table_id: 0u64, vals: [.Int(2)] },
+        TxOp { kind: .Delete, db: "d", table: "t", row_id: TEMP_ROW_BASE, row_gen: 0u64, table_id: 0u64, vals: [] },
     ]
     assert canonicalize_tx_ops(ops2).len() == 0u64
 
     // update then delete of a real row collapses to a bare delete
     let ops3: Vec<TxOp> = [
-        TxOp { kind: .Update, db: "d", table: "t", row_id: 7u64, vals: [.Int(7), .Int(1)] },
-        TxOp { kind: .Delete, db: "d", table: "t", row_id: 7u64, vals: [] },
+        TxOp { kind: .Update, db: "d", table: "t", row_id: 7u64, row_gen: 0u64, table_id: 0u64, vals: [.Int(7), .Int(1)] },
+        TxOp { kind: .Delete, db: "d", table: "t", row_id: 7u64, row_gen: 0u64, table_id: 0u64, vals: [] },
     ]
     let canon3 = canonicalize_tx_ops(ops3)
     assert canon3.len() == 1u64 && canon3[0].kind == .Delete && canon3[0].row_id == 7u64
@@ -6196,7 +6267,7 @@ test "atomic commit unique key swap and intra-tx duplicate zero partial writes" 
         if eng.dbs.get_view("d1") is .Some(d) {
             if d.tables.get_view("u") is .Some(t) {
                 let dup_vals: Vec<Value> = [.Int(10), .Text("c@x")]
-                s1.tx.ops.push(TxOp { kind: .Insert, db: "d1", table: "u", row_id: s1.tx.alloc_temp_id(), vals: dup_vals })
+                s1.tx.ops.push(TxOp { kind: .Insert, db: "d1", table: "u", row_id: s1.tx.alloc_temp_id(), row_gen: 0u64, table_id: 0u64, vals: dup_vals })
                 let _ = t
             }
         }
@@ -7023,10 +7094,84 @@ test "Repeatable Read idle snapshot expiry and pressure cancellation reclaim pag
         assert eng.page_store.active_pins.len() == 0u64
         assert eng.page_store.retained_bytes == 0u64
 
-        // When idle client A next runs SELECT, it gets explicit 1021!
+        // When idle client A next runs SELECT or COMMIT, it gets explicit 1021; ROLLBACK is clean!
         let r = execute_sql(mut eng, mut sa, "SELECT v FROM t WHERE id = 1", [])
         assert r is .Err { code: 1021u16, .. }
-        assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
+        let cr = execute_sql(mut eng, mut sa, "COMMIT", [])
+        assert cr is .Err { code: 1021u16, .. }
+        assert !sa.tx.active
         assert !eng.aborted_tx_views.contains(sa.tx.tx_id)
+
+        // Fresh tx after aborted commit can ROLLBACK cleanly when expired too
+        assert execute_sql(mut eng, mut sa, "START TRANSACTION WITH CONSISTENT SNAPSHOT", []) is .Ok { .. }
+        eng.page_store.mark_oldest_pin_cancelled()
+        let _ = eng.reap_aborted_tx_views(std.sys.Clock.now())
+        assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
+        assert !sa.tx.active
+    }
+}
+
+test "Repeatable Read autocommit=0, READ COMMITTED, unsupported levels, slot reuse, drop/recreate, and pin_gate_count" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_rr_edge", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        let sb = Session.new(2u64, "default")
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE t (id INT PRIMARY KEY, n INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO t VALUES (1, 1)", []) is .Ok { .. }
+
+        // 1. autocommit=0 implicit tx start pins RR snapshot on first SELECT
+        assert execute_sql(mut eng, mut sa, "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "SET autocommit = 0", []) is .Ok { .. }
+        let r1 = execute_sql(mut eng, mut sa, "SELECT n FROM t WHERE id = 1", [])
+        assert r1 is .Rows { rows, .. } && rows[0][0] == .Int(1)
+        assert sa.tx.active
+        assert execute_sql(mut eng, mut sb, "UPDATE t SET n = 2 WHERE id = 1", []) is .Ok { .. }
+        let r2 = execute_sql(mut eng, mut sa, "SELECT n FROM t WHERE id = 1", [])
+        assert r2 is .Rows { rows, .. } && rows[0][0] == .Int(1)
+        assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "SET autocommit = 1", []) is .Ok { .. }
+
+        // 2. READ COMMITTED sees concurrent commits; unsupported levels return 1235
+        assert execute_sql(mut eng, mut sa, "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE", []) is .Err { code: 1235u16, .. }
+        assert execute_sql(mut eng, mut sa, "SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED", []) is .Err { code: 1235u16, .. }
+        assert execute_sql(mut eng, mut sa, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "BEGIN", []) is .Ok { .. }
+        let rc1 = execute_sql(mut eng, mut sa, "SELECT n FROM t WHERE id = 1", [])
+        assert rc1 is .Rows { rows, .. } && rows[0][0] == .Int(2)
+        assert execute_sql(mut eng, mut sb, "UPDATE t SET n = 3 WHERE id = 1", []) is .Ok { .. }
+        let rc2 = execute_sql(mut eng, mut sa, "SELECT n FROM t WHERE id = 1", [])
+        assert rc2 is .Rows { rows, .. } && rows[0][0] == .Int(3)
+        assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ", []) is .Ok { .. }
+
+        // 3. Slot reuse: B deletes id=1 and inserts id=2 into freed slot 0; A updates id=2 -> A sees BOTH id=1 (snapshot) AND id=2 (own write)!
+        assert execute_sql(mut eng, mut sa, "START TRANSACTION WITH CONSISTENT SNAPSHOT", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sb, "DELETE FROM t WHERE id = 1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sb, "INSERT INTO t VALUES (2, 20)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "UPDATE t SET n = 200 WHERE id = 2", []) is .Ok { .. }
+        let sr = execute_sql(mut eng, mut sa, "SELECT id, n FROM t ORDER BY id", [])
+        assert sr is .Rows { rows, .. } && rows.len() == 2u64
+            && rows[0][0] == .Int(1) && rows[0][1] == .Int(3)
+            && rows[1][0] == .Int(2) && rows[1][1] == .Int(200)
+        assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
+
+        // 4. Table drop/recreate identity: B drops & recreates t; A updates new t -> A's snapshot of old t is not corrupted!
+        assert execute_sql(mut eng, mut sa, "START TRANSACTION WITH CONSISTENT SNAPSHOT", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sb, "DROP TABLE t", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sb, "CREATE TABLE t (id INT PRIMARY KEY, n INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sb, "INSERT INTO t VALUES (9, 99)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "UPDATE t SET n = 999 WHERE id = 9", []) is .Ok { .. }
+        let dr = execute_sql(mut eng, mut sa, "SELECT id, n FROM t ORDER BY id", [])
+        assert dr is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(2) && rows[0][1] == .Int(20)
+        assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
+
+        // 5. pin_gate_count blocks new RR multi-table pins during high-budget WAL windows
+        eng.page_store.pin_gate_count = 1u64
+        let gp = execute_sql(mut eng, mut sa, "START TRANSACTION WITH CONSISTENT SNAPSHOT", [])
+        assert gp is .Err { code: 1021u16, .. }
+        eng.page_store.pin_gate_count = 0u64
+        assert execute_sql(mut eng, mut sa, "START TRANSACTION WITH CONSISTENT SNAPSHOT", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
     }
 }

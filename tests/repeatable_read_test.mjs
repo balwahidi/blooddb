@@ -5,13 +5,15 @@ import { spawn } from "child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { fileURLToPath } from "url";
 
 const PORT = 13411;
 const USER = "root";
 const PASS = "rrtestpass";
+const BIN = process.env.BLOODDB_BIN || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "blooddb");
 
 function startServer(dir) {
-  return spawn("/home/ubuntu/repos/blooddb/blooddb", ["--port", String(PORT), "--data", dir], {
+  return spawn(BIN, ["--port", String(PORT), "--data", dir], {
     env: { ...process.env, BLOODDB_USER: USER, BLOODDB_PASSWORD: PASS },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -142,8 +144,59 @@ function assertEq(actual, expected, label) {
     const [postLed] = await cA.query("SELECT id, amt FROM ledger ORDER BY id");
     assertEq(JSON.stringify(postAccts), JSON.stringify(preAccts), "SIGKILL accts parity");
     assertEq(JSON.stringify(postLed), JSON.stringify(preLed), "SIGKILL ledger parity");
-    console.log("[6/6] SIGKILL crash recovery parity passed");
-    console.log("ALL 6/6 REPEATABLE READ E2E CHECKS PASSED!");
+    console.log("[6/9] SIGKILL crash recovery parity passed");
+
+    // 7. SET autocommit=0 implicit RR snapshot + READ COMMITTED + unsupported level rejection
+    cB = await connect();
+    await cB.query("USE rrdb");
+    await cA.query("CREATE TABLE iso_t (id INT PRIMARY KEY, n INT)");
+    await cA.query("INSERT INTO iso_t VALUES (1, 1)");
+    await cA.query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    await cA.query("SET autocommit = 0");
+    const [[iso1]] = await cA.query("SELECT n FROM iso_t WHERE id = 1");
+    assertEq(Number(iso1.n), 1, "autocommit=0 first SELECT sees 1");
+    await cB.query("UPDATE iso_t SET n = 2 WHERE id = 1");
+    const [[iso2]] = await cA.query("SELECT n FROM iso_t WHERE id = 1");
+    assertEq(Number(iso2.n), 1, "autocommit=0 second SELECT still sees 1 (RR)");
+    await cA.query("ROLLBACK");
+    await cA.query("SET autocommit = 1");
+
+    let rejErr = null;
+    try { await cA.query("SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"); } catch (e) { rejErr = e; }
+    if (!rejErr || rejErr.errno !== 1235) throw new Error("Expected 1235 for SERIALIZABLE, got " + rejErr);
+
+    await cA.query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    await cA.query("BEGIN");
+    const [[rc1]] = await cA.query("SELECT n FROM iso_t WHERE id = 1");
+    assertEq(Number(rc1.n), 2, "READ COMMITTED first SELECT sees 2");
+    await cB.query("UPDATE iso_t SET n = 3 WHERE id = 1");
+    const [[rc2]] = await cA.query("SELECT n FROM iso_t WHERE id = 1");
+    assertEq(Number(rc2.n), 3, "READ COMMITTED second SELECT sees 3");
+    await cA.query("ROLLBACK");
+    await cA.query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    console.log("[7/9] autocommit=0 implicit RR, READ COMMITTED, and unsupported level 1235 passed");
+
+    // 8. Slot reuse under RR: B deletes id=1 & inserts id=2 into freed slot; A updates id=2 -> sees BOTH id=1 & id=2
+    await cA.query("START TRANSACTION WITH CONSISTENT SNAPSHOT");
+    await cB.query("DELETE FROM iso_t WHERE id = 1");
+    await cB.query("INSERT INTO iso_t VALUES (2, 20)");
+    await cA.query("UPDATE iso_t SET n = 200 WHERE id = 2");
+    const [srRows] = await cA.query("SELECT id, n FROM iso_t ORDER BY id");
+    assertEq(JSON.stringify(srRows.map((r) => [Number(r.id), Number(r.n)])), "[[1,3],[2,200]]", "RR slot reuse preserves snapshot id=1 + own updated id=2");
+    await cA.query("ROLLBACK");
+    console.log("[8/9] RR slot-reuse row_gen isolation passed");
+
+    // 9. Table drop/recreate identity isolation
+    await cA.query("START TRANSACTION WITH CONSISTENT SNAPSHOT");
+    await cB.query("DROP TABLE iso_t");
+    await cB.query("CREATE TABLE iso_t (id INT PRIMARY KEY, n INT)");
+    await cB.query("INSERT INTO iso_t VALUES (9, 99)");
+    await cA.query("UPDATE iso_t SET n = 999 WHERE id = 9");
+    const [drRows] = await cA.query("SELECT id, n FROM iso_t ORDER BY id");
+    assertEq(JSON.stringify(drRows.map((r) => [Number(r.id), Number(r.n)])), "[[2,20]]", "RR drop/recreate table_id isolation");
+    await cA.query("ROLLBACK");
+    console.log("[9/9] RR table drop/recreate identity isolation passed");
+    console.log("ALL 9/9 REPEATABLE READ E2E CHECKS PASSED!");
   } finally {
     if (cA) await cA.end().catch(() => {});
     if (cB) await cB.end().catch(() => {});

@@ -934,7 +934,11 @@ pub fn handle_mysql_client(
     cb.deprecate_eof = (auth.caps & CAP_DEPRECATE_EOF) != 0u32
 
     let sess = Session.new(conn_id, ascii_to_lower(auth.db))
-    sess.autocommit = std.sync.Shared.with_mutex(eng_shared) { mut eng => eng.default_autocommit }
+    let (def_ac, def_iso) = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+        (eng.default_autocommit, eng.default_isolation_level.clone())
+    }
+    sess.autocommit = def_ac
+    sess.isolation_level = def_iso
     cb.autocommit = sess.autocommit
     if !sess.current_db.is_empty() {
         let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>

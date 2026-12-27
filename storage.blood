@@ -755,6 +755,8 @@ pub struct TxOp {
     pub db: str,
     pub table: str,
     pub row_id: u64,
+    pub row_gen: u64,
+    pub table_id: u64,
     pub vals: Vec<Value>,
 }
 
@@ -766,6 +768,7 @@ pub struct SavepointMark {
 pub struct TxOverlay {
     pub active: bool,
     pub tx_id: u64,
+    pub isolation_level: str,
     pub ops: Vec<TxOp>,
     pub savepoints: Vec<SavepointMark>,
     pub next_temp_row_id: u64,
@@ -777,6 +780,7 @@ pub fn TxOverlay.new() -> TxOverlay {
     TxOverlay {
         active: false,
         tx_id: 0u64,
+        isolation_level: "REPEATABLE READ",
         ops: [],
         savepoints: [],
         next_temp_row_id: TEMP_ROW_BASE,
@@ -786,6 +790,16 @@ pub fn TxOverlay.new() -> TxOverlay {
 pub fn TxOverlay.begin(mut tx: TxOverlay, tx_id: u64) {
     tx.active = true
     tx.tx_id = tx_id
+    tx.isolation_level = "REPEATABLE READ"
+    tx.ops.clear()
+    tx.savepoints.clear()
+    tx.next_temp_row_id = TEMP_ROW_BASE
+}
+
+pub fn TxOverlay.begin_with_isolation(mut tx: TxOverlay, tx_id: u64, level: str) {
+    tx.active = true
+    tx.tx_id = tx_id
+    tx.isolation_level = level.clone()
     tx.ops.clear()
     tx.savepoints.clear()
     tx.next_temp_row_id = TEMP_ROW_BASE
@@ -852,6 +866,8 @@ pub struct Session {
     pub pending_table_growth: Vec<(u64, u64)>,
     pub pending_pin_gate: bool,
     pub tx_current_read: bool,
+    pub isolation_level: str,
+    pub next_tx_isolation: str,
 }
 
 pub fn Session.new(conn_id: u64, default_db: str) -> Session {
@@ -874,7 +890,20 @@ pub fn Session.new(conn_id: u64, default_db: str) -> Session {
         pending_table_growth: [],
         pending_pin_gate: false,
         tx_current_read: false,
+        isolation_level: "REPEATABLE READ",
+        next_tx_isolation: "",
     }
+}
+
+pub fn Session.begin_tx(mut sess: Session, tx_id: u64) {
+    let lvl = if !sess.next_tx_isolation.is_empty() {
+        let n = sess.next_tx_isolation.clone()
+        sess.next_tx_isolation = ""
+        n
+    } else {
+        sess.isolation_level.clone()
+    }
+    sess.tx.begin_with_isolation(tx_id, lvl)
 }
 
 pub struct TxPinnedTableMeta {
@@ -919,6 +948,7 @@ pub struct Engine {
     pub last_snapshot_bytes: u64,
     pub last_snapshot_live_rows: u64,
     pub default_autocommit: bool,
+    pub default_isolation_level: str,
     pub wal_repair_failed: bool,
     pub page_store: PageStore,
     pub tx_views: Vec<TxReadView>,
@@ -1071,6 +1101,7 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         last_snapshot_bytes: 0u64,
         last_snapshot_live_rows: 0u64,
         default_autocommit: true,
+        default_isolation_level: "REPEATABLE READ",
         wal_repair_failed: false,
         page_store: PageStore.new(RetentionPolicy.default()),
         tx_views: Vec.new_linear(),

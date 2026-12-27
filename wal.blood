@@ -413,7 +413,7 @@ priv fn decode_commit_body(body: [u8]) -> Option<Vec<TxOp>> {
                     vi = vi + 1u64
                 }
                 if !ok { return .None }
-                ops.push(TxOp { kind: okind, db, table: tbl, row_id: rid, vals })
+                ops.push(TxOp { kind: okind, db, table: tbl, row_id: rid, row_gen: 0u64, table_id: 0u64, vals })
             } else {
                 return .None
             }
@@ -981,7 +981,7 @@ priv fn snapshot_to_records(move snap: SnapshotData) -> Vec<WalRecord> {
         while reversed.len() > 0u64 {
             let row = reversed.pop() ?? SnapRow { alive: false, vals: [] }
             let vals = if row.alive { row.vals } else { dead_vals.clone() }
-            inserts.push(TxOp { kind: .Insert, db: db.clone(), table: table.clone(), row_id: ri, vals })
+            inserts.push(TxOp { kind: .Insert, db: db.clone(), table: table.clone(), row_id: ri, row_gen: 0u64, table_id: 0u64, vals })
             ri = ri + 1u64
         }
         if inserts.len() > 0u64 {
@@ -992,7 +992,7 @@ priv fn snapshot_to_records(move snap: SnapshotData) -> Vec<WalRecord> {
         let deletes: Vec<TxOp> = Vec.with_capacity(free_slots.len() + 1u64)
         let fi: u64 = 0u64
         while fi < free_slots.len() {
-            deletes.push(TxOp { kind: .Delete, db: db.clone(), table: table.clone(), row_id: free_slots[fi], vals: [] })
+            deletes.push(TxOp { kind: .Delete, db: db.clone(), table: table.clone(), row_id: free_slots[fi], row_gen: 0u64, table_id: 0u64, vals: [] })
             fi = fi + 1u64
         }
 
@@ -1002,8 +1002,8 @@ priv fn snapshot_to_records(move snap: SnapshotData) -> Vec<WalRecord> {
                 if ai < dummy.len() {
                     dummy[ai] = .Int(st.auto_inc - 1)
                     let dummy_rid = if free_slots.len() > 0u64 { free_slots[free_slots.len() - 1u64] } else { rows_len }
-                    deletes.push(TxOp { kind: .Insert, db: db.clone(), table: table.clone(), row_id: dummy_rid, vals: dummy })
-                    deletes.push(TxOp { kind: .Delete, db: db.clone(), table: table.clone(), row_id: dummy_rid, vals: [] })
+                    deletes.push(TxOp { kind: .Insert, db: db.clone(), table: table.clone(), row_id: dummy_rid, row_gen: 0u64, table_id: 0u64, vals: dummy })
+                    deletes.push(TxOp { kind: .Delete, db: db.clone(), table: table.clone(), row_id: dummy_rid, row_gen: 0u64, table_id: 0u64, vals: [] })
                 }
             }
         }
@@ -1346,6 +1346,8 @@ priv fn clone_wal_record(r: WalRecord) -> WalRecord {
                     db: ops[i].db.clone(),
                     table: ops[i].table.clone(),
                     row_id: ops[i].row_id,
+                    row_gen: ops[i].row_gen,
+                    table_id: ops[i].table_id,
                     vals: ops[i].vals.clone(),
                 })
                 i = i + 1u64
@@ -1679,7 +1681,7 @@ test "wal roundtrip and torn-frame resilience" {
         defer eng.release()
         wal_log_ddl(mut eng, "app_db", "CREATE TABLE t (id INT PRIMARY KEY)")
         wal_log_commit(mut eng, [
-            TxOp { kind: .Insert, db: "app_db", table: "t", row_id: 0u64, vals: [.Int(1), .Dec(Decimal.parse("12.50") ?? Decimal.zero(2u8))] }
+            TxOp { kind: .Insert, db: "app_db", table: "t", row_id: 0u64, row_gen: 0u64, table_id: 0u64, vals: [.Int(1), .Dec(Decimal.parse("12.50") ?? Decimal.zero(2u8))] }
         ])
         // Append torn garbage bytes at tail
         let fd = std.sys.Fs.open(eng.wal_path, std.sys.OpenHow.Append)?
@@ -1719,7 +1721,7 @@ test "wal checkpoint snapshot compaction and exact slot recovery" {
             eng.dbs.insert("benchdb", move d)
         }
         wal_log_ddl(mut eng, "benchdb", "CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64))")
-        wal_log_commit(mut eng, [TxOp { kind: .Insert, db: "benchdb", table: "items", row_id: r1, vals: [.Int(1), .Text("one")] }])
+        wal_log_commit(mut eng, [TxOp { kind: .Insert, db: "benchdb", table: "items", row_id: r1, row_gen: 0u64, table_id: 0u64, vals: [.Int(1), .Text("one")] }])
         let cpid = Engine.checkpoint(mut eng)
         assert cpid == 1u64
         assert std.sys.Fs.exists(Engine.snapshot_path(eng)) catch { _ => false }
@@ -1757,7 +1759,7 @@ test "streaming snapshot recovery preserves slots and replays post-checkpoint wa
         wal_log_ddl(mut eng, "benchdb", "CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64))")
         let cpid = Engine.checkpoint(mut eng)
         assert cpid == 1u64
-        wal_log_commit(mut eng, [TxOp { kind: .Update, db: "benchdb", table: "items", row_id: r1, vals: [.Int(1), .Text("updated")] }])
+        wal_log_commit(mut eng, [TxOp { kind: .Update, db: "benchdb", table: "items", row_id: r1, row_gen: 0u64, table_id: 0u64, vals: [.Int(1), .Text("updated")] }])
 
         let recovered = Engine.new("/streamcp", true)
         defer recovered.release()
@@ -1789,10 +1791,10 @@ test "decoupled checkpoint rotation preserves exact concurrent wal tail" {
         defer eng.release()
         eng.ensure_db("benchdb")
         wal_log_ddl(mut eng, "benchdb", "CREATE TABLE items (id INT PRIMARY KEY, v INT)")
-        wal_log_commit(mut eng, [TxOp { kind: .Insert, db: "benchdb", table: "items", row_id: 0u64, vals: [.Int(1), .Int(10)] }])
+        wal_log_commit(mut eng, [TxOp { kind: .Insert, db: "benchdb", table: "items", row_id: 0u64, row_gen: 0u64, table_id: 0u64, vals: [.Int(1), .Int(10)] }])
         if Engine.prepare_checkpoint_image(mut eng) is .Some(pc) {
             // Simulate a commit appended while snapshot disk I/O is outside the mutex.
-            wal_log_commit(mut eng, [TxOp { kind: .Insert, db: "benchdb", table: "items", row_id: 1u64, vals: [.Int(2), .Int(20)] }])
+            wal_log_commit(mut eng, [TxOp { kind: .Insert, db: "benchdb", table: "items", row_id: 1u64, row_gen: 0u64, table_id: 0u64, vals: [.Int(2), .Int(20)] }])
             std.sys.Fs.write_durable(pc.tmp_path, pc.image.view_of(), std.os.SyncMode.Ordered)?
             assert Engine.finish_checkpoint_rotate(mut eng, pc.cpid, pc.tmp_path, pc.snap_path, pc.wal_tail_offset, pc.image.len()) == pc.cpid
             let raw = wal_read_raw(eng.wal_path)

@@ -303,7 +303,27 @@ priv fn Parser.parse_set_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         let inner = p.parse_stmt()?
         return .SetStatement { max_time_ms: max_ms, inner }
     }
-    if p.is_kw("NAMES") || p.is_kw("CHARACTER") || p.is_kw("CHARSET") || p.is_kw("TRANSACTION") || p.is_kw("SESSION") && p.is_kw_at(1u64, "TRANSACTION") || p.is_kw("GLOBAL") && p.is_kw_at(1u64, "TRANSACTION") {
+    if p.is_kw("NAMES") || p.is_kw("CHARACTER") || p.is_kw("CHARSET") {
+        while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+        return .Noop
+    }
+    if p.is_kw("TRANSACTION") || (p.is_kw("SESSION") && p.is_kw_at(1u64, "TRANSACTION")) || (p.is_kw("GLOBAL") && p.is_kw_at(1u64, "TRANSACTION")) {
+        let is_global = false
+        let is_next_only = false
+        if p.eat_kw("GLOBAL") { is_global = true }
+        else if p.eat_kw("SESSION") {}
+        else { is_next_only = true }
+        p.expect_kw("TRANSACTION")?
+        if p.eat_kw("ISOLATION") {
+            p.expect_kw("LEVEL")?
+            let level = ""
+            while p.peek().kind != .Semi && p.peek().kind != .Eof && p.peek().kind != .Comma {
+                let tok_txt = ascii_to_upper(p.advance().text)
+                if !level.is_empty() { level = "$level $tok_txt" } else { level = tok_txt }
+            }
+            while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+            return .SetTxIsolation { is_global, is_next_only, level }
+        }
         while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
         return .Noop
     }
