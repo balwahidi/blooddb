@@ -847,6 +847,11 @@ pub fn Session.new(conn_id: u64, default_db: str) -> Session {
     }
 }
 
+pub struct SchemaDdl {
+    pub db: str,
+    pub sql: str,
+}
+
 pub struct Engine {
     pub dbs: Map<str, Database>,
     pub locks: LockManager,
@@ -864,6 +869,8 @@ pub struct Engine {
     pub checkpoint_wal_bytes: u64,
     pub checkpoint_every_frames: u64,
     pub next_checkpoint_id: u64,
+    pub schema_ddls: Vec<SchemaDdl>,
+    pub checkpoint_meta_initialized: bool,
 }
 
 pub fn Engine.snapshot_path(eng: Engine) -> str {
@@ -893,6 +900,8 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         checkpoint_wal_bytes: 2u64 * 1024u64 * 1024u64,
         checkpoint_every_frames: 2048u64,
         next_checkpoint_id: 1u64,
+        schema_ddls: [],
+        checkpoint_meta_initialized: false,
     }
 }
 

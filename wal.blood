@@ -6,9 +6,9 @@
 //   [magic: 4B "BDBW"] [frame_len: u32 LE] [checksum: u64 LE] [kind: u8] [payload]
 // Frame kinds: 1=DDL, 2=COMMIT_OPS, 3=CHECKPOINT.
 //
-// snapshot.bdbs is a versioned binary image with magic "BDBS", format u16=1,
+// snapshot.bdbs is a versioned binary image with magic "BDBS", format u16=1/2,
 // schema DDL history, exact row slots/free-list/auto-increment state, and a final
-// FNV-1a checksum. Torn WAL tails and invalid snapshots are ignored cleanly.
+// checksum (v1: FNV-1a, v2: CRC32C). Torn WAL tails and invalid snapshots are ignored cleanly.
 namespace blooddb;
 
 priv const WAL_MAGIC: u32 = 0x5742_4442u32; // "BDBW" LE
@@ -19,7 +19,8 @@ priv const WAL_KIND_COMMIT: u8 = 2u8;
 priv const WAL_KIND_CHECKPOINT: u8 = 3u8;
 
 priv const SNAP_MAGIC: u32 = 0x5342_4442u32; // "BDBS" LE
-priv const SNAP_VERSION: u16 = 1u16;
+priv const SNAP_VERSION_V1: u16 = 1u16;
+priv const SNAP_VERSION: u16 = 2u16;
 priv const SNAP_NO_AUTO_COL: u32 = 0xffff_ffffu32;
 
 @overflow(wrap)
@@ -245,6 +246,7 @@ priv fn ensure_wal_counters(mut eng: Engine) needs { std.sys.Fs } {
 pub fn wal_log_ddl(mut eng: Engine, db: str, sql: str) needs { std.sys.Fs } {
     if eng.wal_path.is_empty() { return }
     ensure_wal_counters(mut eng)
+    eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
     let buf = std.bytes.Bytes.with_capacity(sql.len() + db.len() + 16u64)
     encode_str(mut buf, db)
     encode_str(mut buf, sql)
@@ -472,11 +474,6 @@ priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
     RawWalRead { records: out, marks }
 }
 
-priv struct SnapDdl {
-    db: str,
-    sql: str,
-}
-
 priv struct SnapRow {
     alive: bool,
     vals: Vec<Value>,
@@ -494,7 +491,7 @@ priv struct SnapTable {
 
 priv struct SnapshotData {
     cpid: u64,
-    ddls: Vec<SnapDdl>,
+    ddls: Vec<SchemaDdl>,
     tables: Vec<SnapTable>,
 }
 
@@ -504,8 +501,71 @@ priv fn snapshot_path_for_wal(wal_path: str) -> str {
     if parent.is_empty() { "snapshot.bdbs" } else { std.path.join(parent, "snapshot.bdbs") }
 }
 
-priv fn encode_snapshot(eng: Engine, cpid: u64, ddls: [SnapDdl]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(1024u64)
+priv fn encoded_str_len(s: str) -> u64 {
+    let b: [u8] = s
+    4u64 + b.len
+}
+
+priv fn encoded_value_len(v: Value) -> u64 {
+    match v {
+        .Null => 1u64,
+        .Int(_) => 9u64,
+        .Float(f) => 1u64 + encoded_str_len(std.text.show(f)),
+        .Dec(_) => 10u64,
+        .Text(t) => 1u64 + encoded_str_len(t),
+        .Blob(b) => 5u64 + b.len(),
+    }
+}
+
+// Exact snapshot length precomputation avoids geometric growth copies of the
+// multi-megabyte image and bounds checkpoint-time RSS spikes.
+priv fn snapshot_encoded_size(eng: Engine, ddls: [SchemaDdl]) -> u64 {
+    let size: u64 = 16u64 + 4u64 + 8u64 // header + ddl count + final checksum
+    let di: u64 = 0u64
+    while di < ddls.len {
+        size = size + encoded_str_len(ddls[di].db) + encoded_str_len(ddls[di].sql)
+        di = di + 1u64
+    }
+    size = size + 4u64 // table count
+    let db_names = eng.dbs.keys_view()
+    let dbi: u64 = 0u64
+    while dbi < db_names.len {
+        if eng.dbs.get_view(db_names[dbi]) is .Some(d) {
+            let table_names = d.tables.keys_view()
+            let ti: u64 = 0u64
+            while ti < table_names.len {
+                if d.tables.get_view(table_names[ti]) is .Some(t) {
+                    size = size + encoded_str_len(db_names[dbi]) + encoded_str_len(table_names[ti])
+                    size = size + 16u64 + 4u64 + t.free_slots.len() * 8u64 + 4u64
+                    size = size + t.rows.len() // one alive byte per slot
+                    let ri: u64 = 0u64
+                    while ri < t.rows.len() {
+                        if t.rows[ri].alive {
+                            size = size + 4u64
+                            let vi: u64 = 0u64
+                            while vi < t.rows[ri].vals.len() {
+                                size = size + encoded_value_len(t.rows[ri].vals[vi])
+                                vi = vi + 1u64
+                            }
+                        }
+                        ri = ri + 1u64
+                    }
+                }
+                ti = ti + 1u64
+            }
+        }
+        dbi = dbi + 1u64
+    }
+    size
+}
+
+priv fn snapshot_checksum(version: u16, data: [u8]) -> u64 {
+    if version == SNAP_VERSION_V1 { return fnv1a_64(data) }
+    std.hash.crc32c(data).to_u64()
+}
+
+priv fn encode_snapshot(eng: Engine, cpid: u64, ddls: [SchemaDdl]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(snapshot_encoded_size(eng, ddls))
     out.push_u32_le(SNAP_MAGIC)
     out.push_u16_le(SNAP_VERSION)
     out.push_u16_le(0u16)
@@ -580,7 +640,7 @@ priv fn encode_snapshot(eng: Engine, cpid: u64, ddls: [SnapDdl]) -> Vec<u8> {
         dbi = dbi + 1u64
     }
 
-    let csum = fnv1a_64(out.view_of())
+    let csum = snapshot_checksum(SNAP_VERSION, out.view_of())
     out.push_u64_le(csum)
     out.into_vec()
 }
@@ -589,10 +649,11 @@ priv fn decode_snapshot_bytes(raw: Vec<u8>) -> Option<SnapshotData> {
     let buf = raw.view_of()
     if buf.len < 33u64 { return .None }
     if read_u32_le(buf, 0u64) != SNAP_MAGIC { return .None }
-    if read_u16_le(buf, 4u64) != SNAP_VERSION { return .None }
+    let version = read_u16_le(buf, 4u64)
+    if version != SNAP_VERSION_V1 && version != SNAP_VERSION { return .None }
     let end = buf.len - 8u64
     let expected = read_u64_le(buf, end)
-    if fnv1a_64(buf[0..end]) != expected { return .None }
+    if snapshot_checksum(version, buf[0..end]) != expected { return .None }
 
     let pos: u64 = 8u64
     if pos + 8u64 > end { return .None }
@@ -603,12 +664,12 @@ priv fn decode_snapshot_bytes(raw: Vec<u8>) -> Option<SnapshotData> {
     let ddl_count = read_u32_le(buf, pos).to_u64()
     pos = pos + 4u64
     if ddl_count > end { return .None }
-    let ddls: Vec<SnapDdl> = Vec.with_capacity(ddl_count)
+    let ddls: Vec<SchemaDdl> = Vec.with_capacity(ddl_count)
     let di: u64 = 0u64
     while di < ddl_count {
         if decode_str(buf, mut pos) is .Some(db) {
             if decode_str(buf, mut pos) is .Some(sql) {
-                ddls.push(SnapDdl { db, sql })
+                ddls.push(SchemaDdl { db, sql })
             } else {
                 return .None
             }
@@ -699,7 +760,7 @@ priv fn read_snapshot(path: str) -> Option<SnapshotData> needs { std.sys.Fs } {
 
 priv struct SnapshotMeta {
     cpid: u64,
-    ddls: Vec<SnapDdl>,
+    ddls: Vec<SchemaDdl>,
 }
 
 // Reads only checkpoint metadata and schema history. It still verifies the whole
@@ -715,12 +776,12 @@ priv fn decode_snapshot_meta(raw: Vec<u8>) -> Option<SnapshotMeta> {
     pos = pos + 8u64
     let ddl_count = read_u32_le(buf, pos).to_u64()
     pos = pos + 4u64
-    let ddls: Vec<SnapDdl> = Vec.with_capacity(ddl_count)
+    let ddls: Vec<SchemaDdl> = Vec.with_capacity(ddl_count)
     let di: u64 = 0u64
     while di < ddl_count {
         let db = decode_str(buf, mut pos) ?? ""
         let sql = decode_str(buf, mut pos) ?? ""
-        ddls.push(SnapDdl { db, sql })
+        ddls.push(SchemaDdl { db, sql })
         di = di + 1u64
     }
     if pos > end { return .None }
@@ -877,10 +938,11 @@ priv fn skip_value_bytes(buf: [u8], end: u64, mut pos: u64) -> bool {
 priv fn validate_snapshot_bytes(buf: [u8]) -> Option<u64> {
     if buf.len < 33u64 { return .None }
     if read_u32_le(buf, 0u64) != SNAP_MAGIC { return .None }
-    if read_u16_le(buf, 4u64) != SNAP_VERSION { return .None }
+    let version = read_u16_le(buf, 4u64)
+    if version != SNAP_VERSION_V1 && version != SNAP_VERSION { return .None }
     let end = buf.len - 8u64
     let expected = read_u64_le(buf, end)
-    if fnv1a_64(buf[0..end]) != expected { return .None }
+    if snapshot_checksum(version, buf[0..end]) != expected { return .None }
 
     let pos: u64 = 8u64
     if pos + 8u64 > end { return .None }
@@ -967,6 +1029,7 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
     let pos: u64 = 16u64
     let applied: u64 = 0u64
     let sess = Session.new(0u64, "")
+    eng.schema_ddls.clear()
 
     let ddl_count = read_u32_le(buf, pos).to_u64()
     pos = pos + 4u64
@@ -974,6 +1037,7 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
     while di < ddl_count {
         let db = decode_str(buf, mut pos) ?? ""
         let sql = decode_str(buf, mut pos) ?? ""
+        eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
         replay_snapshot_ddl(mut eng, mut sess, db, sql)
         applied = applied + 1u64
         di = di + 1u64
@@ -1042,7 +1106,10 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
 
 priv fn apply_recovery_record(mut eng: Engine, mut sess: Session, r: WalRecord) needs { std.sys.Fs, std.sys.Clock } {
     match r {
-        .Ddl { db, sql } => replay_snapshot_ddl(mut eng, mut sess, db, sql),
+        .Ddl { db, sql } => {
+            eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
+            replay_snapshot_ddl(mut eng, mut sess, db, sql)
+        }
         .Commit(ops) => apply_ops_direct(mut eng, ops.view_of()),
     }
 }
@@ -1094,6 +1161,17 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
         applied = applied + 1u64
         ri = ri + 1u64
     }
+    let highest_seen: u64 = 0u64
+    if has_snapshot { highest_seen = snap_cpid }
+    let mi: u64 = 0u64
+    while mi < raw.marks.len() {
+        if raw.marks[mi].cpid > highest_seen { highest_seen = raw.marks[mi].cpid }
+        mi = mi + 1u64
+    }
+    if eng.next_checkpoint_id <= highest_seen {
+        eng.next_checkpoint_id = highest_seen + 1u64
+    }
+    eng.checkpoint_meta_initialized = true
     let _ = std.mem.trim_heap()
     applied
 }
@@ -1155,24 +1233,47 @@ pub fn wal_read_all(wal_path: str) -> Vec<WalRecord> needs { std.sys.Fs } {
     raw.records
 }
 
-priv fn collect_schema_ddls(eng: Engine) -> Vec<SnapDdl> needs { std.sys.Fs } {
-    let out: Vec<SnapDdl> = []
-    let snap_path = Engine.snapshot_path(eng)
-    if read_snapshot_meta(snap_path) is .Some(old) {
+// Reconstructs checkpoint metadata only for direct Engine uses that bypassed
+// recovery. Server startup initializes this cache during recovery, so automatic
+// checkpoints perform no snapshot/WAL reads while client workers hold the mutex.
+priv fn ensure_checkpoint_meta(mut eng: Engine) needs { std.sys.Fs } {
+    if eng.checkpoint_meta_initialized { return }
+    eng.schema_ddls.clear()
+    let highest_seen: u64 = 0u64
+    if read_snapshot_meta(Engine.snapshot_path(eng)) is .Some(old_snap) {
+        if old_snap.cpid > highest_seen { highest_seen = old_snap.cpid }
         let i: u64 = 0u64
-        while i < old.ddls.len() {
-            out.push(SnapDdl { db: old.ddls[i].db.clone(), sql: old.ddls[i].sql.clone() })
+        while i < old_snap.ddls.len() {
+            eng.schema_ddls.push(SchemaDdl { db: old_snap.ddls[i].db.clone(), sql: old_snap.ddls[i].sql.clone() })
             i = i + 1u64
         }
     }
-    let raw = wal_read_raw(eng.wal_path)
+    let existing_raw = wal_read_raw(eng.wal_path)
+    let mpi: u64 = 0u64
+    while mpi < existing_raw.marks.len() {
+        if existing_raw.marks[mpi].cpid > highest_seen { highest_seen = existing_raw.marks[mpi].cpid }
+        mpi = mpi + 1u64
+    }
     let ri: u64 = 0u64
-    while ri < raw.records.len() {
-        match raw.records[ri] {
-            .Ddl { db, sql } => out.push(SnapDdl { db: db.clone(), sql: sql.clone() }),
+    while ri < existing_raw.records.len() {
+        match existing_raw.records[ri] {
+            .Ddl { db, sql } => eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() }),
             .Commit(_) => (),
         }
         ri = ri + 1u64
+    }
+    if eng.next_checkpoint_id <= highest_seen {
+        eng.next_checkpoint_id = highest_seen + 1u64
+    }
+    eng.checkpoint_meta_initialized = true
+}
+
+priv fn collect_schema_ddls(eng: Engine) -> Vec<SchemaDdl> {
+    let out: Vec<SchemaDdl> = Vec.with_capacity(eng.schema_ddls.len())
+    let i: u64 = 0u64
+    while i < eng.schema_ddls.len() {
+        out.push(SchemaDdl { db: eng.schema_ddls[i].db.clone(), sql: eng.schema_ddls[i].sql.clone() })
+        i = i + 1u64
     }
     out
 }
@@ -1189,23 +1290,10 @@ priv fn sync_dir_quiet(path: str) needs { std.sys.Fs } {
 // the matching marker identifies exactly which frames are already in the snapshot.
 pub fn Engine.checkpoint(mut eng: Engine) -> u64 needs { std.sys.Fs } {
     if eng.data_dir.is_empty() || eng.wal_path.is_empty() { return 0u64 }
-    // Checkpoint ids must remain monotonic across process restarts. Engine::new
-    // starts at one, so recover the greatest id visible in either the snapshot or
-    // WAL before allocating the next one; otherwise a crash before rename could make
-    // an old snapshot and a new marker indistinguishable.
-    let highest_seen: u64 = 0u64
-    if read_snapshot_meta(Engine.snapshot_path(eng)) is .Some(old_snap) {
-        if old_snap.cpid > highest_seen { highest_seen = old_snap.cpid }
-    }
-    let existing_raw = wal_read_raw(eng.wal_path)
-    let mpi: u64 = 0u64
-    while mpi < existing_raw.marks.len() {
-        if existing_raw.marks[mpi].cpid > highest_seen { highest_seen = existing_raw.marks[mpi].cpid }
-        mpi = mpi + 1u64
-    }
-    if eng.next_checkpoint_id <= highest_seen {
-        eng.next_checkpoint_id = highest_seen + 1u64
-    }
+    // Recovery normally initializes checkpoint metadata before clients arrive.
+    // The lazy fallback preserves direct-Engine correctness without making steady
+    // checkpoints reread the prior snapshot or WAL.
+    ensure_checkpoint_meta(mut eng)
     let _ = Engine.compact_storage(mut eng)
     let cpid = eng.next_checkpoint_id
     let ddls = collect_schema_ddls(eng)
@@ -1268,20 +1356,7 @@ pub struct PreparedCheckpoint {
 // marker so concurrent writes during Phase 2 disk I/O are preserved on rotation.
 pub fn Engine.prepare_checkpoint_image(mut eng: Engine) -> Option<PreparedCheckpoint> needs { std.sys.Fs } {
     if eng.wal_path.is_empty() || eng.data_dir.is_empty() { return .None }
-    let highest_seen: u64 = 0u64
-    let existing_snap_path = Engine.snapshot_path(eng)
-    if read_snapshot(existing_snap_path) is .Some(old_snap) {
-        if old_snap.cpid > highest_seen { highest_seen = old_snap.cpid }
-    }
-    let existing_raw = wal_read_raw(eng.wal_path)
-    let mpi: u64 = 0u64
-    while mpi < existing_raw.marks.len() {
-        if existing_raw.marks[mpi].cpid > highest_seen { highest_seen = existing_raw.marks[mpi].cpid }
-        mpi = mpi + 1u64
-    }
-    if eng.next_checkpoint_id <= highest_seen {
-        eng.next_checkpoint_id = highest_seen + 1u64
-    }
+    ensure_checkpoint_meta(mut eng)
     let _ = Engine.compact_storage(mut eng)
     let cpid = eng.next_checkpoint_id
     let ddls = collect_schema_ddls(eng)
@@ -1298,8 +1373,9 @@ pub fn Engine.prepare_checkpoint_image(mut eng: Engine) -> Option<PreparedCheckp
 
     let wal_tail_offset: u64 = match try std.sys.Fs.stat(eng.wal_path) {
         .Ok(st) => st.len,
-        .Err(_) => 0u64,
+        .Err(_) => return .None,
     }
+    if wal_tail_offset == 0u64 { return .None }
     // Bump next_checkpoint_id and reset counters immediately so no second worker
     // triggers a duplicate checkpoint while Phase 2 disk write runs outside the mutex.
     eng.next_checkpoint_id = cpid + 1u64
@@ -1336,18 +1412,34 @@ pub fn Engine.finish_checkpoint_rotate(
     } catch { _ => false }
     if !published { return 0u64 }
 
-    // Preserve any WAL frames written concurrently during Phase 2 disk I/O
+    // Preserve only frames written concurrently during Phase 2 disk I/O. Reading
+    // the exact tail avoids materializing/copying the whole multi-megabyte WAL in
+    // the short final Engine-critical section.
     let tail_bytes: Vec<u8> = []
+    let tail_read_failed = false
     if wal_tail_offset > 0u64 {
-        let cur = std.sys.Fs.read(eng.wal_path) catch { _ => [] }
-        if cur.len() > wal_tail_offset {
-            let ti = wal_tail_offset
-            while ti < cur.len() {
-                tail_bytes.push(cur[ti])
-                ti = ti + 1u64
+        match try std.sys.Fs.stat(eng.wal_path) {
+            .Ok(st) => {
+                if st.len > wal_tail_offset {
+                    let tail_len = st.len - wal_tail_offset
+                    match try std.sys.Fs.open(eng.wal_path, std.sys.OpenHow.Read) {
+                        .Ok(fd) => {
+                            match try std.sys.Fs.read_exact_at(fd, wal_tail_offset, tail_len) {
+                                .Ok(bytes) => { tail_bytes = move bytes }
+                                .Err(_) => { tail_read_failed = true }
+                            }
+                            let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+                        }
+                        .Err(_) => { tail_read_failed = true }
+                    }
+                }
             }
+            .Err(_) => { tail_read_failed = true }
         }
     }
+    // The snapshot rename is already safe without rotation: the unchanged WAL
+    // still contains every frame. Never compact away a tail we could not read.
+    if tail_read_failed { return 0u64 }
 
     let payload = checkpoint_payload(cpid)
     let marker = encode_frame(WAL_KIND_CHECKPOINT, payload.view_of())
@@ -1514,6 +1606,61 @@ test "streaming snapshot recovery preserves slots and replays post-checkpoint wa
         } else {
             assert false
         }
+    }
+}
+
+test "decoupled checkpoint rotation preserves exact concurrent wal tail" {
+    provide { std.sys.MemFs } {
+        let eng = Engine.new("/tailcp", true)
+        eng.ensure_db("benchdb")
+        wal_log_ddl(mut eng, "benchdb", "CREATE TABLE items (id INT PRIMARY KEY, v INT)")
+        wal_log_commit(mut eng, [TxOp { kind: .Insert, db: "benchdb", table: "items", row_id: 0u64, vals: [.Int(1), .Int(10)] }])
+        if Engine.prepare_checkpoint_image(mut eng) is .Some(pc) {
+            // Simulate a commit appended while snapshot disk I/O is outside the mutex.
+            wal_log_commit(mut eng, [TxOp { kind: .Insert, db: "benchdb", table: "items", row_id: 1u64, vals: [.Int(2), .Int(20)] }])
+            std.sys.Fs.write_durable(pc.tmp_path, pc.image.view_of(), std.os.SyncMode.Ordered)?
+            assert Engine.finish_checkpoint_rotate(mut eng, pc.cpid, pc.tmp_path, pc.snap_path, pc.wal_tail_offset, pc.image.len()) == pc.cpid
+            let raw = wal_read_raw(eng.wal_path)
+            assert raw.records.len() == 1u64
+            assert raw.records[0] is .Commit(_)
+            assert raw.marks.len() == 1u64
+            assert raw.marks[0].cpid == pc.cpid
+        } else {
+            assert false
+        }
+    }
+}
+
+test "versioned v1 fnv snapshots remain readable after crc32c upgrade" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let dir = "/v1snapdb"
+        let eng = Engine.new(dir, true)
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE tdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE tdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO t VALUES (1, 100)", []) is .Ok { .. }
+        assert Engine.checkpoint(mut eng) == 1u64
+
+        // Rewrite only the envelope as format v1: same row payload, FNV-1a checksum.
+        let snap_path = Engine.snapshot_path(eng)
+        let raw = std.sys.Fs.read(snap_path)?
+        raw[4] = 1u8
+        raw[5] = 0u8
+        let end = raw.len() - 8u64
+        let csum = fnv1a_64(raw[0..end])
+        let bi: u64 = 0u64
+        while bi < 8u64 {
+            raw[end + bi] = (csum >> (bi * 8u64)).to_u8()
+            bi = bi + 1u64
+        }
+        std.sys.Fs.write_durable(snap_path, raw.view_of(), std.os.SyncMode.Ordered)?
+
+        let recovered = Engine.new(dir, true)
+        let _ = recover_snapshot_and_wal(mut recovered)
+        let rsess = Session.new(2u64, "tdb")
+        let q = execute_sql(mut recovered, mut rsess, "SELECT v FROM t WHERE id = 1", [])
+        assert q is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(100)
     }
 }
 

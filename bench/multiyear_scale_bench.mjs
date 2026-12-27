@@ -22,10 +22,14 @@ const ITEM_COUNT = 500;
 const ITEM_ROWS_TARGET = Number(process.env.BENCH_SALE_LINES || 60_000);
 const EVENT_COUNT = Number(process.env.BENCH_EVENTS || 15_000);
 
+const BENCH_USER = process.env.BLOODDB_USER || 'root';
+const BENCH_PASSWORD = process.env.BLOODDB_PASSWORD || 'blooddb-scale-secret';
+
 function startServer() {
   return new Promise((resolve, reject) => {
     const proc = spawn(BIN, ['--port', String(PORT), '--data', DATA_DIR, '--db', 'scale_bench'], {
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, BLOODDB_USER: BENCH_USER, BLOODDB_PASSWORD: BENCH_PASSWORD },
     });
     let stderr = '';
     const timer = setTimeout(() => reject(new Error('startup timeout: ' + stderr)), 120000);
@@ -99,6 +103,205 @@ function summarizeLatencies(values) {
   };
 }
 
+function startWalRotationWatcher() {
+  const rotations = [];
+  const tmpPath = `${SNAPSHOT}.tmp`;
+  let lastSize = fileSize(WAL);
+  let current = null;
+  const timer = setInterval(() => {
+    const now = performance.now();
+    const size = fileSize(WAL);
+    const tmpExists = fs.existsSync(tmpPath);
+    if (tmpExists && !current) {
+      current = { phase2_start_ms: now };
+    }
+    if (!tmpExists && current && current.phase3_start_ms === undefined) {
+      current.phase3_start_ms = now;
+    }
+    if (size < lastSize) {
+      const rotation = { end_ms: now, wal_before_bytes: lastSize, wal_after_bytes: size };
+      if (current) {
+        rotation.phase2_start_ms = current.phase2_start_ms;
+        rotation.phase3_start_ms = current.phase3_start_ms === undefined ? now : current.phase3_start_ms;
+        current = null;
+      }
+      rotations.push(rotation);
+    }
+    lastSize = size;
+  }, 1);
+  return {
+    rotations,
+    stop() { clearInterval(timer); },
+  };
+}
+
+async function measuredOp(records, kind, fn) {
+  const start = performance.now();
+  await fn();
+  const end = performance.now();
+  records.push({ kind, start_ms: start, end_ms: end, latency_ms: end - start });
+}
+
+function overlapMs(aStart, aEnd, bStart, bEnd) {
+  return Math.max(0, Math.min(aEnd, bEnd) - Math.max(aStart, bStart));
+}
+
+function summarizeCheckpointOps(records, windows, excluded = new Set()) {
+  const during = [];
+  const outside = [];
+  for (const r of records) {
+    if (excluded.has(r)) continue;
+    const overlapped = windows.some((w) => overlapMs(r.start_ms, r.end_ms, w.start_ms, w.end_ms) > 0);
+    (overlapped ? during : outside).push(r.latency_ms);
+  }
+  return {
+    during_checkpoint: summarizeLatencies(during),
+    outside_checkpoint: summarizeLatencies(outside),
+  };
+}
+
+function summarizeOpsInWindow(records, window, excluded = new Set()) {
+  const values = [];
+  for (const r of records) {
+    if (!excluded.has(r) && overlapMs(r.start_ms, r.end_ms, window.start_ms, window.end_ms) > 0) {
+      values.push(r.latency_ms);
+    }
+  }
+  return summarizeLatencies(values);
+}
+
+async function runConcurrentCheckpointPhase(pool) {
+  const probeRows = 1024;
+  const padA = 'x'.repeat(512);
+  const padB = 'y'.repeat(512);
+  await pool.query(`CREATE TABLE checkpoint_probe (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    pad VARCHAR(1024) NOT NULL,
+    seq INT NOT NULL
+  )`);
+  const seedRows = [];
+  for (let i = 1; i <= probeRows; i++) seedRows.push([padA, i]);
+  await insertBatches(pool, 'checkpoint_probe', ['pad', 'seq'], seedRows, 128, { rowsLoaded: 0, maxWalBytes: 0, batchMs: [], checkpoints: [], serverPid: 0 }, 'checkpoint_probe_seed');
+
+  // Seeding is sequential, so any checkpoint it triggered has already finished.
+  // Start phase observation only after that boundary to avoid misattributing it.
+  const watcher = startWalRotationWatcher();
+  const reads = [];
+  const singleWrites = [];
+  const batchWrites = [];
+  const stop = { value: false };
+  const phaseStart = performance.now();
+  const maxPhaseMs = Number(process.env.BENCH_CHECKPOINT_PHASE_MS || 30000);
+  const targetRotations = Number(process.env.BENCH_CHECKPOINT_ROTATIONS || 3);
+
+  const readWorker = async (worker) => {
+    let i = 0;
+    while (!stop.value) {
+      const saleId = 1 + ((worker * 733 + i * 389) % SALE_COUNT);
+      await measuredOp(reads, 'read_point_sale_by_pk', () => pool.query('SELECT id, total FROM sales WHERE id = ?', [saleId]));
+      i++;
+    }
+  };
+
+  const writeWorker = async (worker) => {
+    let i = 0;
+    while (!stop.value) {
+      const id = 1 + ((worker * 431 + i * 37) % probeRows);
+      const pad = (i + worker) % 2 === 0 ? padA : padB;
+      await measuredOp(singleWrites, 'write_probe_single_update', () => pool.query('UPDATE checkpoint_probe SET pad = ? WHERE id = ?', [pad, id]));
+      i++;
+    }
+  };
+
+  const batchWriter = async () => {
+    let i = 0;
+    const width = 128;
+    while (!stop.value) {
+      const first = 1 + (i % (probeRows / width)) * width;
+      const last = first + width - 1;
+      const pad = i % 2 === 0 ? padA : padB;
+      await measuredOp(batchWrites, 'write_probe_batch_update', () => pool.query('UPDATE checkpoint_probe SET pad = ? WHERE id BETWEEN ? AND ?', [pad, first, last]));
+      i++;
+    }
+  };
+
+  const workers = [
+    readWorker(0), readWorker(1), readWorker(2), readWorker(3),
+    writeWorker(0), writeWorker(1),
+    batchWriter(),
+  ];
+  while (watcher.rotations.length < targetRotations && performance.now() - phaseStart < maxPhaseMs) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  stop.value = true;
+  await Promise.all(workers);
+  watcher.stop();
+  const phaseEnd = performance.now();
+
+  const writes = [...singleWrites, ...batchWrites];
+  const windows = [];
+  watcher.rotations.forEach((rot, ix) => {
+    let best = null;
+    for (const w of writes) {
+      if (rot.end_ms >= w.start_ms && rot.end_ms <= w.end_ms + 25) {
+        if (!best || w.end_ms - w.start_ms > best.end_ms - best.start_ms) best = w;
+      }
+    }
+    if (best) {
+      windows.push({
+        checkpoint_index: ix + 1,
+        start_ms: best.start_ms,
+        end_ms: best.end_ms,
+        duration_ms: best.end_ms - best.start_ms,
+        triggering_operation: best.kind,
+        trigger_operation_ref: best,
+        wal_before_bytes: rot.wal_before_bytes,
+        wal_after_bytes: rot.wal_after_bytes,
+      });
+    }
+  });
+
+  const stallWindows = [];
+  for (const w of windows) {
+    const rot = watcher.rotations[w.checkpoint_index - 1];
+    const prepareEnd = Math.min(rot && rot.phase2_start_ms !== undefined ? rot.phase2_start_ms : w.end_ms, w.end_ms);
+    stallWindows.push({ kind: 'prepare_encode', start_ms: w.start_ms, end_ms: prepareEnd });
+    const publishStart = rot && rot.phase3_start_ms !== undefined ? rot.phase3_start_ms : (rot ? rot.end_ms : w.end_ms);
+    const publishEnd = rot ? rot.end_ms : w.end_ms;
+    if (publishEnd > publishStart) {
+      stallWindows.push({ kind: 'publish_rotate', start_ms: publishStart, end_ms: publishEnd });
+    }
+  }
+  const triggerOps = new Set(windows.map((w) => w.trigger_operation_ref));
+  const publicWindows = windows.map(({ trigger_operation_ref, ...w }) => w);
+  return {
+    target_checkpoint_rotations: targetRotations,
+    wal_rotations_observed: watcher.rotations.length,
+    matched_checkpoint_windows: publicWindows,
+    checkpoint_window_ms: summarizeLatencies(windows.map((w) => w.duration_ms)),
+    mutex_stall_windows: stallWindows.map((w) => ({ kind: w.kind, duration_ms: w.end_ms - w.start_ms })),
+    mutex_stall_ms: summarizeLatencies(stallWindows.map((w) => w.end_ms - w.start_ms)),
+    phase_ms: phaseEnd - phaseStart,
+    client_latency_ms: {
+      read_point_sale_by_pk: summarizeCheckpointOps(reads, stallWindows),
+      write_probe_single_update: summarizeCheckpointOps(singleWrites, stallWindows, triggerOps),
+      write_probe_batch_update: summarizeCheckpointOps(batchWrites, stallWindows, triggerOps),
+    },
+    latency_by_checkpoint_window: windows.map((w) => ({
+      checkpoint_index: w.checkpoint_index,
+      checkpoint_window_duration_ms: w.duration_ms,
+      read_point_sale_by_pk: summarizeOpsInWindow(reads, w),
+      write_probe_single_update: summarizeOpsInWindow(singleWrites, w, triggerOps),
+      write_probe_batch_update: summarizeOpsInWindow(batchWrites, w, triggerOps),
+    })),
+    operation_counts: {
+      reads: reads.length,
+      single_writes: singleWrites.length,
+      batch_writes: batchWrites.length,
+    },
+  };
+}
+
 function valuesSql(rows) {
   return rows.map((r) => `(${r.map((v) => typeof v === 'number' ? String(v) : `'${String(v).replaceAll("'", "''")}'`).join(',')})`).join(',');
 }
@@ -160,7 +363,7 @@ async function run() {
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
   fs.mkdirSync(DATA_DIR, { recursive: true });
   let srv = await startServer();
-  const pool = mysql.createPool({ host: '127.0.0.1', port: PORT, user: 'root', database: 'scale_bench', connectionLimit: 8 });
+  const pool = mysql.createPool({ host: '127.0.0.1', port: PORT, user: BENCH_USER, password: BENCH_PASSWORD, database: 'scale_bench', connectionLimit: 8 });
 
   try {
     await pool.query(`CREATE TABLE catalog_items (
@@ -274,6 +477,8 @@ async function run() {
       churnRss.push({ cycle, rows_reinserted: 2500, rss_after_insert_bytes: afterInsert, rss_after_delete_bytes: rssBytes(srv.proc.pid), delete_ms: deleteMs });
     }
 
+    const concurrentCheckpoint = await runConcurrentCheckpointPhase(pool);
+
     // Force at least one final rotation boundary even if a checkpoint happened earlier.
     await pool.query(`UPDATE catalog_items SET active = active WHERE id > 0`);
     state.maxWalBytes = Math.max(state.maxWalBytes, fileSize(WAL));
@@ -294,7 +499,7 @@ async function run() {
     const recoveryStart = performance.now();
     srv = await startServer();
     const recoveryMs = performance.now() - recoveryStart;
-    const recovered = mysql.createPool({ host: '127.0.0.1', port: PORT, user: 'root', database: 'scale_bench', connectionLimit: 8 });
+    const recovered = mysql.createPool({ host: '127.0.0.1', port: PORT, user: BENCH_USER, password: BENCH_PASSWORD, database: 'scale_bench', connectionLimit: 8 });
 
     const recoveredCounts = await rowCounts(recovered);
     const [[recoveredSalesChecksum]] = await recovered.query('SELECT SUM(total) AS total_sum, SUM(daily_seq) AS seq_sum FROM sales');
@@ -344,6 +549,7 @@ async function run() {
         snapshot_bytes: snapshotBytes,
         compaction_ratio: walAfterCompaction > 0 ? state.maxWalBytes / walAfterCompaction : null,
       },
+      concurrent_checkpoint_load: concurrentCheckpoint,
       memory: {
         server_rss_before_sigkill_bytes: rssBeforeKill,
         server_rss_after_recovery_bytes: rssAfterRecovery,
@@ -356,7 +562,7 @@ async function run() {
       elapsed_ms: performance.now() - started,
     };
     console.log(JSON.stringify(result, null, 2));
-    if (!countsMatch || !checksumsMatch || !autoIncPreserved || checkpointIds.length < 2) {
+    if (!countsMatch || !checksumsMatch || !autoIncPreserved || checkpointIds.length < 2 || concurrentCheckpoint.matched_checkpoint_windows.length === 0) {
       process.exitCode = 1;
     }
     await recovered.end();
