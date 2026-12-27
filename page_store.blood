@@ -393,8 +393,53 @@ pub fn PageStore.row_count(store: PageStore, table_id: u64) -> u64 {
     tv[table_id].row_count
 }
 
+// Atomic preflight check for retention budget (used before durable WAL flush
+// so multi-op transactions and DDL never fail midway after WAL sync).
+// Reaps retired pages only on-demand if needed to fit within max_retained_bytes.
+pub fn PageStore.preflight_retention(
+    mut store: PageStore,
+    extra_bytes: u64,
+    now_ns: u64,
+) -> Result<(), PageStoreErr> {
+    store.expire_old_pins(now_ns)
+    if store.policy.max_retained_bytes == 0u64 || extra_bytes == 0u64 {
+        return .Ok(())
+    }
+    if store.retained_bytes + extra_bytes > store.policy.max_retained_bytes {
+        store.reap_retired()
+    }
+    if store.retained_bytes + extra_bytes > store.policy.max_retained_bytes {
+        store.mark_oldest_pin_cancelled()
+        return .Err(.RetentionBytesExceeded {
+            retained: store.retained_bytes + extra_bytes,
+            limit: store.policy.max_retained_bytes,
+        })
+    }
+    .Ok(())
+}
+
+// Compute the exact additional retained bytes a TRUNCATE/DROP of table_id would
+// incur (sum of approx_bytes across all pages currently pinned with strong_count > 1).
+pub fn PageStore.estimate_truncate_retained_bytes(store: PageStore, table_id: u64) -> u64 {
+    if table_id >= store.tables.len_linear() { return 0u64 }
+    let tv = store.tables.view_linear()
+    if !tv[table_id].alive { return 0u64 }
+    let pv = tv[table_id].pages.view_linear()
+    let extra: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pv.len {
+        if std.sync.Shared.strong_count(pv[i]) > 1u64 {
+            extra = extra + std.sync.Shared.with(pv[i]) { pg => pg.approx_bytes }
+        }
+        i = i + 1u64
+    }
+    extra
+}
+
 // Write a RowSlot at row_id (appending a new page/slot if row_id == row_count,
 // or mutating in-place when unpinned / COW-copying when pinned).
+// O(1) steady-state cost: does NOT scan retired pages on every write; reaping
+// happens on unpin_table and on-demand only when hitting max_retained_bytes.
 pub fn PageStore.write_slot(
     mut store: PageStore,
     table_id: u64,
@@ -402,8 +447,6 @@ pub fn PageStore.write_slot(
     slot: RowSlot,
     now_ns: u64,
 ) -> Result<(), PageStoreErr> {
-    store.reap_retired()
-    store.expire_old_pins(now_ns)
     if table_id >= store.tables.len_linear() {
         return .Err(.TableNotFound)
     }
@@ -457,15 +500,13 @@ pub fn PageStore.write_slot(
         }
     } else {
         // Pinned page: enforce bounded retention BEFORE allocating the COW copy
+        // (reaping on-demand only if needed to satisfy max_retained_bytes).
         let old_page_bytes = std.sync.Shared.with(tp.pages.view_linear()[p_idx]) { pg => pg.approx_bytes }
-        if store.policy.max_retained_bytes > 0u64 && store.retained_bytes + old_page_bytes > store.policy.max_retained_bytes {
+        let pref = store.preflight_retention(old_page_bytes, now_ns)
+        if pref is .Err(perr) {
             let old_d = replace_linear_table(mut store.tables, table_id, move tp)
             release_page_vec(move old_d.pages)
-            store.mark_oldest_pin_cancelled()
-            return .Err(.RetentionBytesExceeded {
-                retained: store.retained_bytes + old_page_bytes,
-                limit: store.policy.max_retained_bytes,
-            })
+            return .Err(perr)
         }
         let cloned = std.sync.Shared.with(tp.pages.view_linear()[p_idx]) { pg =>
             RowPage { slots: pg.slots.clone(), approx_bytes: pg.approx_bytes }
@@ -497,17 +538,15 @@ pub fn PageStore.write_slot(
     .Ok(())
 }
 
-// Clear all live pages of a table (TRUNCATE TABLE). Any active PinnedTable
-// continues seeing its exact pre-truncate pages until unpinned.
-pub fn PageStore.truncate_table(mut store: PageStore, table_id: u64) -> Result<(), PageStoreErr> {
-    store.reap_retired()
+// Clear all live pages of a table (TRUNCATE TABLE). Atomically preflights
+// max_retained_bytes BEFORE mutating tp.pages so pressure fails with zero
+// partial loss. Any active PinnedTable continues seeing pre-truncate pages.
+pub fn PageStore.truncate_table(mut store: PageStore, table_id: u64, now_ns: u64) -> Result<(), PageStoreErr> {
     if table_id >= store.tables.len_linear() { return .Err(.TableNotFound) }
+    if !store.tables.view_linear()[table_id].alive { return .Err(.TableNotFound) }
+    let extra_bytes = store.estimate_truncate_retained_bytes(table_id)
+    let _ = store.preflight_retention(extra_bytes, now_ns)?
     let tp = replace_linear_table(mut store.tables, table_id, dummy_table_pages())
-    if !tp.alive {
-        let old_d = replace_linear_table(mut store.tables, table_id, move tp)
-        release_page_vec(move old_d.pages)
-        return .Err(.TableNotFound)
-    }
     let old_pages = std.mem.replace(mut tp.pages, Vec.new_linear())
     tp.row_count = 0u64
     let old_d = replace_linear_table(mut store.tables, table_id, move tp)
@@ -519,10 +558,10 @@ pub fn PageStore.truncate_table(mut store: PageStore, table_id: u64) -> Result<(
     .Ok(())
 }
 
-// Drop a table (DROP TABLE). Active PinnedTable holders keep reading their
-// pre-drop snapshot safely until they unpin.
-pub fn PageStore.drop_table(mut store: PageStore, table_id: u64) -> Result<(), PageStoreErr> {
-    let _ = store.truncate_table(table_id)?
+// Drop a table (DROP TABLE). Atomically preflights max_retained_bytes via
+// truncate_table before marking alive = false so pressure leaves table intact.
+pub fn PageStore.drop_table(mut store: PageStore, table_id: u64, now_ns: u64) -> Result<(), PageStoreErr> {
+    let _ = store.truncate_table(table_id, now_ns)?
     let tp = replace_linear_table(mut store.tables, table_id, dummy_table_pages())
     tp.alive = false
     let old_d = replace_linear_table(mut store.tables, table_id, move tp)
@@ -695,7 +734,7 @@ test "PageStore TRUNCATE and DROP preserve active reader snapshot and reclaim cl
         i = i + 1u64
     }
     let pin = match store.pin_table(tid, 2000u64, "pre-ddl") { .Ok(p) => p, .Err(_) => { assert false; empty_pinned() } }
-    assert store.drop_table(tid) is .Ok(_)
+    assert store.drop_table(tid, 2500u64) is .Ok(_)
     assert store.stats().retained_bytes > 0u64
     // Active reader still sees exact pre-drop sum = 50 * 7 = 350
     assert sum_pinned_int_col(pin, 1u64) == 350
@@ -710,6 +749,48 @@ test "PageStore TRUNCATE and DROP preserve active reader snapshot and reclaim cl
     store.unpin_table(move pin)
     assert store.stats().retained_bytes == 0u64
     assert store.stats().retired_pages == 0u64
+    store.release()
+}
+
+test "PageStore TRUNCATE and DROP enforce max_retained_bytes atomically with zero partial loss and retry after unpin" {
+    let pol = RetentionPolicy {
+        max_snapshot_age_ms: 30_000u64,
+        max_retained_bytes: 2048u64,
+        max_active_pins: 16u64,
+    }
+    let store = PageStore.new(pol)
+    let tid = store.alloc_table(16u64)
+    let payload = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" // 64B
+    // 64 rows across 4 pages (~7 KiB total > 2048 B cap)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert store.write_slot(tid, i, RowSlot { alive: true, vals: [.Int(i.to_i64()), .Text(payload.clone())] }, 1000u64) is .Ok(_)
+        i = i + 1u64
+    }
+
+    let pin = match store.pin_table(tid, 2000u64, "pinned-multi-page") { .Ok(p) => p, .Err(_) => { assert false; empty_pinned() } }
+
+    // TRUNCATE must fail atomically with RetentionBytesExceeded and leave ALL 64 rows intact
+    assert store.truncate_table(tid, 3000u64) is .Err(.RetentionBytesExceeded { .. })
+    assert store.row_count(tid) == 64u64
+    assert store.stats().retained_bytes == 0u64
+    assert store.check_pin_valid(pin.pin_id, 3000u64) is .Err(.SnapshotCancelled { .. })
+
+    // DROP must also fail atomically and leave table alive with all 64 rows intact
+    assert store.drop_table(tid, 3500u64) is .Err(.RetentionBytesExceeded { .. })
+    assert store.row_count(tid) == 64u64
+    let r0 = store.read_slot(tid, 0u64)
+    assert r0 is .Some(_)
+    let r63 = store.read_slot(tid, 63u64)
+    assert r63 is .Some(_)
+
+    // After unpin, both TRUNCATE and DROP succeed with 0 retained bytes!
+    store.unpin_table(move pin)
+    assert store.truncate_table(tid, 4000u64) is .Ok(_)
+    assert store.row_count(tid) == 0u64
+    assert store.stats().retained_bytes == 0u64
+    assert store.drop_table(tid, 5000u64) is .Ok(_)
+    assert store.stats().retained_bytes == 0u64
     store.release()
 }
 
