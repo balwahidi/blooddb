@@ -1280,6 +1280,7 @@ priv fn exec_stmt_with_lock_retry(
         let prev_mst = sess.max_statement_time_ms
         let prev_user_vars = sess.user_vars.clone()
         let staged_global_ac: Option<bool> = .None
+        let staged_global_iso: Option<str> = .None
         let deferred_ac_commit = false
         let i: u64 = 0u64
         while i < items.len() {
@@ -1290,6 +1291,33 @@ priv fn exec_stmt_with_lock_retry(
                     eval_set_var_bool(eng, sess, item.expr, params)
                 }
                 staged_global_ac = .Some(gv)
+            } else if item.is_global && (low == "transaction_isolation" || low == "tx_isolation") {
+                let is_def = item.expr is .Col { name: kw, .. } && ascii_to_upper(kw) == "DEFAULT"
+                if is_def {
+                    staged_global_iso = .Some("REPEATABLE READ")
+                } else {
+                    let raw = std.sync.Shared.with_mutex(eng_shared) { eng =>
+                        Value.to_text(eval_expr(eng, sess, item.expr, EvalRow.empty(), params))
+                    }
+                    let norm = ascii_to_upper(raw.trim())
+                    if norm == "REPEATABLE READ" || norm == "REPEATABLE-READ" {
+                        staged_global_iso = .Some("REPEATABLE READ")
+                    } else if norm == "READ COMMITTED" || norm == "READ-COMMITTED" {
+                        staged_global_iso = .Some("READ COMMITTED")
+                    } else {
+                        sess.autocommit = prev_sess_ac
+                        sess.isolation_level = prev_iso
+                        sess.fk_checks = prev_fk
+                        sess.lock_wait_timeout_ms = prev_lwt
+                        sess.max_statement_time_ms = prev_mst
+                        sess.user_vars = move prev_user_vars
+                        return .Err {
+                            code: 1235u16,
+                            sqlstate: "42000",
+                            msg: "Unsupported transaction isolation level '$raw'; BloodDB supports REPEATABLE READ and READ COMMITTED",
+                        }
+                    }
+                }
             } else {
                 let set_res = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
                     apply_single_set_var(mut eng, mut sess, item, params)
@@ -1312,22 +1340,34 @@ priv fn exec_stmt_with_lock_retry(
             }
             i = i + 1u64
         }
-        if deferred_ac_commit {
-            let cres = commit_active_tx_write_ahead(eng_shared, gc_sink, mut sess, deadline_ns)
-            if cres is .Err { .. } {
-                sess.autocommit = prev_sess_ac
-                sess.isolation_level = prev_iso
-                sess.fk_checks = prev_fk
-                sess.lock_wait_timeout_ms = prev_lwt
-                sess.max_statement_time_ms = prev_mst
-                sess.user_vars = move prev_user_vars
-                return cres
+        if deferred_ac_commit && sess.tx.active {
+            if sess.tx.ops.len() > 0u64 {
+                let cres = commit_active_tx_write_ahead(eng_shared, gc_sink, mut sess, deadline_ns)
+                if cres is .Err { .. } {
+                    sess.autocommit = prev_sess_ac
+                    sess.isolation_level = prev_iso
+                    sess.fk_checks = prev_fk
+                    sess.lock_wait_timeout_ms = prev_lwt
+                    sess.max_statement_time_ms = prev_mst
+                    sess.user_vars = move prev_user_vars
+                    return cres
+                }
+            } else {
+                let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+                    eng.release_tx_view(sess.tx.tx_id)
+                    eng.locks.release_all(sess.tx.tx_id)
+                }
+                sess.tx.reset()
             }
-            sess.autocommit = true
         }
         if staged_global_ac is .Some(gv) {
             let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
                 eng.default_autocommit = gv
+            }
+        }
+        if staged_global_iso is .Some(gi) {
+            let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+                eng.default_isolation_level = gi.clone()
             }
         }
         return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
