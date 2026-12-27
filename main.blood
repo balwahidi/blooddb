@@ -1,0 +1,140 @@
+// BloodDB server entry point: WAL recovery + concurrent MySQL v10 TCP server.
+namespace blooddb;
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let port: u16 = 3307u16
+        let data_dir: str = "./blooddb-data"
+        let no_fsync: bool = false
+        let default_db: str = ""
+        let auth_user: str = std.sys.Env.var("BLOODDB_USER") ?? "root"
+        let auth_password: str = std.sys.Env.var("BLOODDB_PASSWORD") ?? ""
+        let auth_password_file: str = std.sys.Env.var("BLOODDB_PASSWORD_FILE") ?? ""
+        let worker_count: u64 = 32u64
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            if args[i] == "--port" && i + 1u64 < args.len() {
+                port = std.num.parse_u16(args[i + 1u64]) catch { _ => 3307u16 }
+                i = i + 2u64
+            } else if args[i] == "--data" && i + 1u64 < args.len() {
+                data_dir = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if args[i] == "--db" && i + 1u64 < args.len() {
+                default_db = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if args[i] == "--user" && i + 1u64 < args.len() {
+                auth_user = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if args[i] == "--password" {
+                std.sys.Stdio.eprintln("BloodDB refused --password on the command line (exposed in process arguments). Use BLOODDB_PASSWORD or --password-file / BLOODDB_PASSWORD_FILE.")
+                fail std.sys.io_of(std.os.EINVAL, "CLI --password flag is disabled for security")
+            } else if args[i] == "--password-file" && i + 1u64 < args.len() {
+                auth_password_file = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if args[i] == "--workers" && i + 1u64 < args.len() {
+                let w = std.num.parse_u64(args[i + 1u64]) catch { _ => 32u64 }
+                if w >= 1u64 && w <= 256u64 { worker_count = w }
+                i = i + 2u64
+            } else if args[i] == "--no-fsync" {
+                no_fsync = true
+                i = i + 1u64
+            } else {
+                i = i + 1u64
+            }
+        }
+
+        if !auth_password_file.is_empty() {
+            let pw_bytes = std.sys.Fs.read(auth_password_file)?
+            // Strip only trailing CR/LF line endings so passwords ending in spaces/tabs stay intact.
+            let end_len = pw_bytes.len()
+            while end_len > 0u64 && (pw_bytes[end_len - 1u64] == 10u8 || pw_bytes[end_len - 1u64] == 13u8) {
+                end_len = end_len - 1u64
+            }
+            let pw_txt = std.text.from_utf8_slice(pw_bytes.view_of()[0u64..end_len]) ?? ""
+            auth_password = pw_txt.clone()
+        }
+
+        // Fail closed: refuse to start without non-empty credentials even on loopback.
+        // Never print the password value in logs or errors.
+        if auth_user.is_empty() || auth_password.is_empty() {
+            std.sys.Stdio.eprintln("BloodDB refused to start: non-empty credentials required. Set BLOODDB_PASSWORD (or --password-file / BLOODDB_PASSWORD_FILE) and BLOODDB_USER.")
+            fail std.sys.io_of(std.os.EINVAL, "missing authentication credentials")
+        }
+
+        // Ensure data directory exists
+        let _ = try { std.sys.Fs.make_dir_all(data_dir)? } catch { _ => () }
+
+        let eng = Engine.new(data_dir, no_fsync)
+        let replayed = recover_from_wal(mut eng)
+        if eng.wal_repair_failed {
+            std.sys.Stdio.eprintln("BloodDB refused to start: torn WAL tail repair failed; fix filesystem permissions/space before accepting new writes.")
+            fail std.sys.io_of(std.os.EIO, "WAL torn-tail repair failed")
+        }
+        if !default_db.is_empty() {
+            let _ = eng.ensure_db(ascii_to_lower(default_db))
+        }
+        let wal_path = eng.wal_path.clone()
+        eng.defer_wal_flush = true
+
+        let eng_shared = std.sync.Shared.new_mutex(move eng)
+        defer std.sync.Shared.release_mutex(move eng_shared)
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), port)
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 256, v6_only: .None }
+        let listener = std.sys.Net.listen(addr, opts)?
+        defer std.sys.Net.close_quiet(move listener)
+        let bound_port = std.sys.Net.local_port(listener)?
+
+        let fsync_lbl = if no_fsync { "off" } else { "on" }
+        std.sys.Stdio.eprintln("BloodDB v0.2 listening on 127.0.0.1:$bound_port (data=$data_dir, wal_replayed=$replayed, fsync=$fsync_lbl, group_commit=on, auth=mysql_native_password, workers=$worker_count)")
+
+        let ch: std.sync.Channel<(std.os.Fd, u64)> = std.sync.Channel.new(256u64)
+        let gc_ch: std.sync.Channel<WalFlusherCmd> = std.sync.Channel.new(256u64)
+        let gc_sink = GroupCommitSink { sink: gc_ch.sink() }
+        scope {
+            let flusher = fork {
+                run_group_commit_flusher(wal_path, no_fsync, gc_ch)
+            }
+            let acceptor = fork {
+                let next_conn_id: u64 = 1u64
+                while true {
+                    let client_fd = std.sys.Net.accept(listener) catch { _ => continue }
+                    let cid = next_conn_id
+                    next_conn_id = next_conn_id + 1u64
+                    match ch.try_send((move client_fd, cid)) {
+                        .Ok(()) => {}
+                        .Err(.Full { item }) => {
+                            let (cfd, _) = item
+                            std.sys.Net.close_quiet(move cfd)
+                        }
+                        .Err(.Closed { item }) => {
+                            let (cfd, _) = item
+                            std.sys.Net.close_quiet(move cfd)
+                        }
+                    }
+                }
+            }
+            std.tasks.for_n_bounded(worker_count, worker_count) { _ =>
+                let shared_w = eng_shared.share()
+                let gc_w = gc_sink.share()
+                let cfg_w = AuthConfig { user: auth_user.clone(), password: auth_password.clone() }
+                while true {
+                    let item = ch.recv() catch { _ => break }
+                    let (cfd, cid) = item
+                    handle_mysql_client(move cfd, cid, shared_w, gc_w, cfg_w)
+                }
+                GroupCommitSink.release(move gc_w)
+                std.sync.Shared.release_mutex(move shared_w)
+            }
+            std.tasks.Task.join_ok(move acceptor)
+            GroupCommitSink.release(move gc_sink)
+            std.tasks.Task.join_ok(move flusher)
+        }
+        drain_group_commit_channel(move gc_ch)
+        std.sync.Channel.close_drain(move ch) { move item =>
+            let (cfd, _) = item
+            std.sys.Net.close_quiet(move cfd)
+        }
+    }
+}

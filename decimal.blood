@@ -1,0 +1,284 @@
+// Exact fixed-point decimal arithmetic for financial and accounting calculations.
+// Stores `val * 10^(-scale)` in a 16-byte Copy struct (zero heap allocations).
+// Intermediate multiplication and division use 128-bit unsigned arithmetic with
+// HALF_UP rounding so money math never suffers floating-point drift or i64 overflow.
+namespace blooddb;
+
+@derive(Copy, Eq)
+pub struct Decimal {
+    pub val: i64,
+    pub scale: u8,
+}
+
+@inline
+pub fn pow10_u64(exp: u8) -> u64 {
+    match exp {
+        0u8 => 1u64,
+        1u8 => 10u64,
+        2u8 => 100u64,
+        3u8 => 1_000u64,
+        4u8 => 10_000u64,
+        5u8 => 100_000u64,
+        6u8 => 1_000_000u64,
+        7u8 => 10_000_000u64,
+        8u8 => 100_000_000u64,
+        9u8 => 1_000_000_000u64,
+        10u8 => 10_000_000_000u64,
+        11u8 => 100_000_000_000u64,
+        12u8 => 1_000_000_000_000u64,
+        13u8 => 10_000_000_000_000u64,
+        14u8 => 100_000_000_000_000u64,
+        15u8 => 1_000_000_000_000_000u64,
+        16u8 => 10_000_000_000_000_000u64,
+        17u8 => 100_000_000_000_000_000u64,
+        18u8 => 1_000_000_000_000_000_000u64,
+        _ => 1_000_000_000_000_000_000u64,
+    }
+}
+
+pub fn pow10_i64(exp: u8) -> i64 {
+    pow10_u64(exp).to_i64()
+}
+
+pub fn Decimal.zero(scale: u8) -> Decimal {
+    Decimal { val: 0, scale }
+}
+
+pub fn Decimal.from_i64(v: i64, scale: u8) -> Decimal {
+    if scale == 0u8 {
+        return Decimal { val: v, scale: 0u8 }
+    }
+    let f = pow10_i64(scale)
+    Decimal { val: v * f, scale }
+}
+
+// Parse a decimal string such as "-123.4500", "5", ".25", "+0.16".
+pub fn Decimal.parse(s: str) -> Option<Decimal> {
+    let t = s.trim()
+    let b: [u8] = t
+    if b.len == 0u64 { return .None }
+    let idx: u64 = 0u64
+    let neg: bool = false
+    if b[0] == 45u8 { // '-'
+        neg = true
+        idx = 1u64
+    } else if b[0] == 43u8 { // '+'
+        idx = 1u64
+    }
+    if idx >= b.len { return .None }
+    let acc: u64 = 0u64
+    let seen_dot: bool = false
+    let seen_digit: bool = false
+    let scale: u8 = 0u8
+    while idx < b.len {
+        let ch = b[idx]
+        if ch == 46u8 { // '.'
+            if seen_dot { return .None }
+            seen_dot = true
+        } else if ch >= 48u8 && ch <= 57u8 {
+            seen_digit = true
+            let d = (ch - 48u8).to_u64()
+            if scale < 9u8 || !seen_dot {
+                if acc > 922337203685477580u64 {
+                    // Saturated precision beyond 18 digits: ignore trailing fractional digits
+                    if !seen_dot { return .None }
+                } else {
+                    acc = acc * 10u64 + d
+                    if seen_dot {
+                        scale = scale + 1u8
+                    }
+                }
+            }
+        } else {
+            return .None
+        }
+        idx = idx + 1u64
+    }
+    if !seen_digit { return .None }
+    let signed: i64 = if neg {
+        0 - acc.to_i64()
+    } else {
+        acc.to_i64()
+    }
+    .Some(Decimal { val: signed, scale })
+}
+
+// Rescale with HALF_UP rounding (standard financial / MySQL DECIMAL rounding).
+pub fn Decimal.rescale(d: Decimal, target_scale: u8) -> Decimal {
+    if d.scale == target_scale { return d }
+    if target_scale > d.scale {
+        let diff = target_scale - d.scale
+        let f = pow10_i64(diff)
+        return Decimal { val: d.val * f, scale: target_scale }
+    }
+    let diff = d.scale - target_scale
+    let f = pow10_u64(diff)
+    let half = f / 2u64
+    let neg = d.val < 0
+    let mag: u64 = if neg { (0 - d.val).to_u64() } else { d.val.to_u64() }
+    let q = mag / f
+    let rem = mag % f
+    let rounded = if rem >= half { q + 1u64 } else { q }
+    let res: i64 = if neg { 0 - rounded.to_i64() } else { rounded.to_i64() }
+    Decimal { val: res, scale: target_scale }
+}
+
+pub fn Decimal.add(a: Decimal, b: Decimal) -> Decimal {
+    let sc = if a.scale >= b.scale { a.scale } else { b.scale }
+    let aa = Decimal.rescale(a, sc)
+    let bb = Decimal.rescale(b, sc)
+    Decimal { val: aa.val + bb.val, scale: sc }
+}
+
+pub fn Decimal.sub(a: Decimal, b: Decimal) -> Decimal {
+    let sc = if a.scale >= b.scale { a.scale } else { b.scale }
+    let aa = Decimal.rescale(a, sc)
+    let bb = Decimal.rescale(b, sc)
+    Decimal { val: aa.val - bb.val, scale: sc }
+}
+
+pub fn Decimal.neg(a: Decimal) -> Decimal {
+    Decimal { val: 0 - a.val, scale: a.scale }
+}
+
+// Unsigned 64x64 -> 128-bit product (hi, lo)
+priv fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let a_lo = a & 0xFFFF_FFFFu64
+    let a_hi = a >> 32u64
+    let b_lo = b & 0xFFFF_FFFFu64
+    let b_hi = b >> 32u64
+
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+
+    let mid = (p0 >> 32u64) + (p1 & 0xFFFF_FFFFu64) + (p2 & 0xFFFF_FFFFu64)
+    let lo = (p0 & 0xFFFF_FFFFu64) | ((mid & 0xFFFF_FFFFu64) << 32u64)
+    let hi = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64)
+    (hi, lo)
+}
+
+// Divide 128-bit unsigned (hi, lo) by u64 divisor d > 0 -> (quotient, remainder)
+priv fn div_u128_by_u64(hi: u64, lo: u64, d: u64) -> (u64, u64) {
+    if hi == 0u64 {
+        return (lo / d, lo % d)
+    }
+    let rem: u64 = hi % d
+    let q: u64 = 0u64
+    let bit: u64 = 64u64
+    while bit > 0u64 {
+        bit = bit - 1u64
+        let next_bit = (lo >> bit) & 1u64
+        let carry = rem >> 63u64
+        rem = (rem << 1u64) | next_bit
+        if carry != 0u64 || rem >= d {
+            rem = rem.wrapping_sub(d)
+            q = q | (1u64 << bit)
+        }
+    }
+    (q, rem)
+}
+
+pub fn Decimal.mul(a: Decimal, b: Decimal) -> Decimal {
+    let neg = (a.val < 0) != (b.val < 0)
+    let ma: u64 = if a.val < 0 { (0 - a.val).to_u64() } else { a.val.to_u64() }
+    let mb: u64 = if b.val < 0 { (0 - b.val).to_u64() } else { b.val.to_u64() }
+    let prod = mul_u64_wide(ma, mb)
+    let raw_scale = a.scale + b.scale
+    // Keep up to 8 fractional digits (MySQL preserves a.scale + b.scale up to 30; 8 fits i64 cleanly)
+    let out_scale: u8 = if raw_scale > 8u8 { 8u8 } else { raw_scale }
+    let drop = raw_scale - out_scale
+    let mag: u64 = if drop == 0u8 && prod.0 == 0u64 {
+        prod.1
+    } else {
+        let div = pow10_u64(drop)
+        let qr = div_u128_by_u64(prod.0, prod.1, div)
+        let half = div / 2u64
+        if qr.1 >= half { qr.0 + 1u64 } else { qr.0 }
+    }
+    let signed: i64 = if neg { 0 - mag.to_i64() } else { mag.to_i64() }
+    Decimal { val: signed, scale: out_scale }
+}
+
+pub fn Decimal.div(a: Decimal, b: Decimal, extra_scale: u8) -> Option<Decimal> {
+    if b.val == 0 { return .None }
+    let neg = (a.val < 0) != (b.val < 0)
+    let ma: u64 = if a.val < 0 { (0 - a.val).to_u64() } else { a.val.to_u64() }
+    let mb: u64 = if b.val < 0 { (0 - b.val).to_u64() } else { b.val.to_u64() }
+    let out_scale_raw = a.scale + extra_scale
+    let out_scale: u8 = if out_scale_raw > 8u8 { 8u8 } else { out_scale_raw }
+    // Compute (ma * 10^(out_scale + b.scale - a.scale)) / mb
+    let shift: i64 = out_scale.to_i64() + b.scale.to_i64() - a.scale.to_i64()
+    let num_hi: u64 = 0u64
+    let num_lo: u64 = ma
+    if shift > 0 {
+        let f = pow10_u64(shift.to_u8())
+        let w = mul_u64_wide(ma, f)
+        num_hi = w.0
+        num_lo = w.1
+    } else if shift < 0 {
+        let f = pow10_u64((0 - shift).to_u8())
+        mb = mb * f
+    }
+    let qr = div_u128_by_u64(num_hi, num_lo, mb)
+    let q = if qr.1 * 2u64 >= mb { qr.0 + 1u64 } else { qr.0 }
+    let signed: i64 = if neg { 0 - q.to_i64() } else { q.to_i64() }
+    .Some(Decimal { val: signed, scale: out_scale })
+}
+
+pub fn Decimal.cmp(a: Decimal, b: Decimal) -> Ordering {
+    let sc = if a.scale >= b.scale { a.scale } else { b.scale }
+    let aa = Decimal.rescale(a, sc)
+    let bb = Decimal.rescale(b, sc)
+    if aa.val < bb.val { return Ordering.Less }
+    if aa.val > bb.val { return Ordering.Greater }
+    Ordering.Equal
+}
+
+pub fn Decimal.to_f64(d: Decimal) -> f64 {
+    if d.scale == 0u8 { return d.val.to_f64() }
+    d.val.to_f64() / pow10_u64(d.scale).to_f64()
+}
+
+pub fn Decimal.to_str(d: Decimal) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    if d.val < 0 {
+        out.push_byte(45u8)
+    }
+    let mag: u64 = if d.val < 0 { (0 - d.val).to_u64() } else { d.val.to_u64() }
+    if d.scale == 0u8 {
+        out.push_u64(mag)
+        return out.to_str() ?? "0"
+    }
+    let f = pow10_u64(d.scale)
+    let whole = mag / f
+    let frac = mag % f
+    out.push_u64(whole)
+    out.push_byte(46u8)
+    // Zero-pad fractional part to exact scale digits
+    let div = f / 10u64
+    let i: u8 = 0u8
+    while i < d.scale {
+        let digit = (frac / div) % 10u64
+        out.push_byte((48u64 + digit).to_u8())
+        if div >= 10u64 { div = div / 10u64 }
+        i = i + 1u8
+    }
+    out.to_str() ?? "0"
+}
+
+test "decimal exact money arithmetic" {
+    let p = Decimal.parse("5.0000") ?? Decimal.zero(4u8)
+    let tax = Decimal.parse("0.16") ?? Decimal.zero(2u8)
+    let tax_amt = Decimal.mul(p, tax)
+    assert Decimal.to_str(Decimal.rescale(tax_amt, 4u8)) == "0.8000"
+    let total = Decimal.add(p, Decimal.rescale(tax_amt, 4u8))
+    assert Decimal.to_str(total) == "5.8000"
+
+    let third = Decimal.div(Decimal.parse("10.00") ?? Decimal.zero(2u8), Decimal.from_i64(3, 0u8), 2u8) ?? Decimal.zero(4u8)
+    assert Decimal.to_str(Decimal.rescale(third, 2u8)) == "3.33"
+
+    let half_up = Decimal.parse("1.235") ?? Decimal.zero(3u8)
+    assert Decimal.to_str(Decimal.rescale(half_up, 2u8)) == "1.24"
+}

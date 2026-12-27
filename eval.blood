@@ -1,0 +1,825 @@
+// SQL expression evaluator: exact Decimal money math, MySQL functions (string, date/time,
+// JSON, math, conditional, system), LIKE matching, and aggregate helpers.
+namespace blooddb;
+
+pub struct EvalRow {
+    pub col_names: Vec<str>,     // unqualified lowercase column names
+    pub qual_names: Vec<str>,    // "table.col" lowercase qualified names
+    pub vals: Vec<Value>,
+}
+
+pub fn EvalRow.empty() -> EvalRow {
+    EvalRow { col_names: [], qual_names: [], vals: [] }
+}
+
+pub fn EvalRow.lookup(row: EvalRow, table: str, name: str) -> Value {
+    let low_n = ascii_to_lower(name)
+    if !table.is_empty() {
+        let key = "${ascii_to_lower(table)}.$low_n"
+        let i: u64 = 0u64
+        while i < row.qual_names.len() {
+            if row.qual_names[i] == key {
+                return row.vals[i].clone()
+            }
+            i = i + 1u64
+        }
+    }
+    let j: u64 = 0u64
+    while j < row.col_names.len() {
+        if row.col_names[j] == low_n {
+            return row.vals[j].clone()
+        }
+        j = j + 1u64
+    }
+    .Null
+}
+
+pub fn now_utc_str() -> str needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    let dt = std.time.utc(std.time.Timestamp { ns })
+    let s = std.time.format_datetime_utc(dt)
+    // Convert "YYYY-MM-DDTHH:MM:SSZ" -> "YYYY-MM-DD HH:MM:SS"
+    let r = s.replace("T", " ").replace("Z", "")
+    if r.len() > 19u64 { r[0u64..19u64].clone() } else { r }
+}
+
+pub fn curdate_utc_str() -> str needs { std.sys.Clock } {
+    let s = now_utc_str()
+    if s.len() >= 10u64 { s[0u64..10u64].clone() } else { s }
+}
+
+// SQL LIKE pattern match (% = 0+ chars, _ = 1 char), case-insensitive.
+pub fn sql_like_match(text: str, pat: str) -> bool {
+    let tb: [u8] = text
+    let pb: [u8] = pat
+    let ti: u64 = 0u64
+    let pi: u64 = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0u64
+
+    while ti < tb.len {
+        if pi < pb.len && (pb[pi] == 95u8 || ascii_lower_byte(pb[pi]) == ascii_lower_byte(tb[ti])) {
+            ti = ti + 1u64
+            pi = pi + 1u64
+        } else if pi < pb.len && pb[pi] == 37u8 { // '%'
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi = pi + 1u64
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1u64
+            star_ti = star_ti + 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pb.len && pb[pi] == 37u8 {
+        pi = pi + 1u64
+    }
+    pi == pb.len
+}
+
+// Simple JSON path extraction for JSON_EXTRACT(doc, '$.a.b[0]') / -> / ->>.
+pub fn json_extract_path(doc: str, path: str, unquote: bool) -> Value {
+    let trimmed = doc.trim()
+    if trimmed.is_empty() { return .Null }
+    let p = path.trim()
+    if p == "$" {
+        return if unquote { json_unquote_str(trimmed) } else { .Text(trimmed) }
+    }
+    if !p.starts_with("$") { return .Null }
+    let cur_str = trimmed
+    let pb: [u8] = p
+    let i: u64 = 1u64
+    while i < pb.len {
+        if pb[i] == 46u8 { // '.'
+            i = i + 1u64
+            let start = i
+            while i < pb.len && pb[i] != 46u8 && pb[i] != 91u8 { i = i + 1u64 }
+            let key = std.text.from_utf8_slice(pb[start..i]) ?? ""
+            if json_obj_get(cur_str, key) is .Some(val_raw) {
+                cur_str = val_raw
+            } else {
+                return .Null
+            }
+        } else if pb[i] == 91u8 { // '['
+            i = i + 1u64
+            let start = i
+            while i < pb.len && pb[i] != 93u8 { i = i + 1u64 }
+            let idx_s = std.text.from_utf8_slice(pb[start..i]) ?? "0"
+            if i < pb.len { i = i + 1u64 }
+            let idx = std.num.parse_u64(idx_s) catch { _ => 0u64 }
+            if json_arr_get(cur_str, idx) is .Some(val_raw) {
+                cur_str = val_raw
+            } else {
+                return .Null
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    if cur_str == "null" { return .Null }
+    if unquote { json_unquote_str(cur_str) } else { .Text(cur_str) }
+}
+
+priv fn json_unquote_str(raw: str) -> Value {
+    let t = raw.trim()
+    let b: [u8] = t
+    if b.len >= 2u64 && b[0] == 34u8 && b[b.len - 1u64] == 34u8 {
+        let inner = std.text.from_utf8_slice(b[1u64..b.len - 1u64]) ?? ""
+        return .Text(inner.replace("\\\"", "\"").replace("\\\\", "\\").replace("\\n", "\n"))
+    }
+    .Text(t)
+}
+
+priv fn json_skip_ws(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) { i = i + 1u64 }
+    i
+}
+
+priv fn json_skip_val(b: [u8], start: u64) -> u64 {
+    let i = json_skip_ws(b, start)
+    if i >= b.len { return i }
+    let c = b[i]
+    if c == 34u8 { // string
+        i = i + 1u64
+        while i < b.len {
+            if b[i] == 92u8 { i = i + 2u64 }
+            else if b[i] == 34u8 { return i + 1u64 }
+            else { i = i + 1u64 }
+        }
+        return i
+    }
+    if c == 123u8 || c == 91u8 { // { or [
+        let depth: u64 = 1u64
+        i = i + 1u64
+        while i < b.len && depth > 0u64 {
+            if b[i] == 34u8 {
+                i = json_skip_val(b, i)
+            } else {
+                if b[i] == 123u8 || b[i] == 91u8 { depth = depth + 1u64 }
+                else if b[i] == 125u8 || b[i] == 93u8 { depth = depth - 1u64 }
+                i = i + 1u64
+            }
+        }
+        return i
+    }
+    while i < b.len && b[i] != 44u8 && b[i] != 125u8 && b[i] != 93u8 && b[i] != 32u8 && b[i] != 10u8 && b[i] != 13u8 && b[i] != 9u8 {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn json_obj_get(doc: str, key: str) -> Option<str> {
+    let b: [u8] = doc
+    let i = json_skip_ws(b, 0u64)
+    if i >= b.len || b[i] != 123u8 { return .None }
+    i = i + 1u64
+    while i < b.len {
+        i = json_skip_ws(b, i)
+        if i >= b.len || b[i] == 125u8 { return .None }
+        if b[i] != 34u8 { return .None }
+        let kend = json_skip_val(b, i)
+        let kraw = std.text.from_utf8_slice(b[i + 1u64..kend - 1u64]) ?? ""
+        i = json_skip_ws(b, kend)
+        if i >= b.len || b[i] != 58u8 { return .None }
+        i = json_skip_ws(b, i + 1u64)
+        let vend = json_skip_val(b, i)
+        if kraw == key {
+            let vraw = std.text.from_utf8_slice(b[i..vend]) ?? ""
+            return .Some(vraw.trim())
+        }
+        i = json_skip_ws(b, vend)
+        if i < b.len && b[i] == 44u8 { i = i + 1u64 }
+    }
+    .None
+}
+
+priv fn json_arr_get(doc: str, target_idx: u64) -> Option<str> {
+    let b: [u8] = doc
+    let i = json_skip_ws(b, 0u64)
+    if i >= b.len || b[i] != 91u8 { return .None }
+    i = i + 1u64
+    let idx: u64 = 0u64
+    while i < b.len {
+        i = json_skip_ws(b, i)
+        if i >= b.len || b[i] == 93u8 { return .None }
+        let vend = json_skip_val(b, i)
+        if idx == target_idx {
+            let vraw = std.text.from_utf8_slice(b[i..vend]) ?? ""
+            return .Some(vraw.trim())
+        }
+        idx = idx + 1u64
+        i = json_skip_ws(b, vend)
+        if i < b.len && b[i] == 44u8 { i = i + 1u64 }
+    }
+    .None
+}
+
+// Arithmetic helper preserving exact Decimal whenever either side is Decimal!
+pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
+    if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+    if (op == .Add || op == .Sub) && lv is .Text(_) && rv is .Int(_) {
+        if parse_datetime_epoch(Value.to_text(lv)) is .Some(base) {
+            let n = Value.as_i64(rv) ?? 0
+            return .Text(epoch_to_datetime_str(if op == .Add { base + n } else { base - n }))
+        }
+    }
+    if op == .Add && lv is .Int(_) && rv is .Text(_) {
+        if parse_datetime_epoch(Value.to_text(rv)) is .Some(base) {
+            let n = Value.as_i64(lv) ?? 0
+            return .Text(epoch_to_datetime_str(base + n))
+        }
+    }
+    // If either is Float, use f64
+    let is_float = (lv is .Float(_)) || (rv is .Float(_))
+    if is_float {
+        let a = Value.as_f64(lv) ?? 0.0
+        let b = Value.as_f64(rv) ?? 0.0
+        return match op {
+            .Add => .Float(a + b),
+            .Sub => .Float(a - b),
+            .Mul => .Float(a * b),
+            .Div => if b == 0.0 { .Null } else { .Float(a / b) },
+            .Mod => if b == 0.0 { .Null } else { .Float(a - (a / b).to_i64().to_f64() * b) },
+            _ => .Null,
+        }
+    }
+    // If either is Dec (or Div, which in MySQL produces exact Decimal!)
+    let is_dec = (lv is .Dec(_)) || (rv is .Dec(_)) || op == .Div
+    if is_dec {
+        let da = Value.as_decimal(lv) ?? Decimal.zero(0u8)
+        let db = Value.as_decimal(rv) ?? Decimal.zero(0u8)
+        return match op {
+            .Add => .Dec(Decimal.add(da, db)),
+            .Sub => .Dec(Decimal.sub(da, db)),
+            .Mul => .Dec(Decimal.mul(da, db)),
+            .Div => {
+                if Decimal.div(da, db, 4u8) is .Some(q) { .Dec(q) } else { .Null }
+            }
+            .Mod => {
+                if db.val == 0 { .Null } else {
+                    let sc = if da.scale >= db.scale { da.scale } else { db.scale }
+                    let aa = Decimal.rescale(da, sc)
+                    let bb = Decimal.rescale(db, sc)
+                    .Dec(Decimal { val: aa.val % bb.val, scale: sc })
+                }
+            }
+            _ => .Null,
+        }
+    }
+    // Pure integer arithmetic
+    let a = Value.as_i64(lv) ?? 0
+    let b = Value.as_i64(rv) ?? 0
+    match op {
+        .Add => .Int(a + b),
+        .Sub => .Int(a - b),
+        .Mul => .Int(a * b),
+        .Mod => if b == 0 { .Null } else { .Int(a % b) },
+        .BitAnd => .Int(a & b),
+        .BitOr => .Int(a | b),
+        .BitXor => .Int(a ^ b),
+        _ => .Null,
+    }
+}
+
+pub fn mysql_tz_offset_seconds(s: str) -> i64 {
+    let t = s.trim()
+    if t.len() < 6u64 { return 0 }
+    let sign: i64 = if t.starts_with("-") { -1 } else { 1 }
+    let hh = std.num.parse_i64(t[1u64..3u64]) catch { _ => 0 }
+    let mm = std.num.parse_i64(t[4u64..6u64]) catch { _ => 0 }
+    sign * (hh * 3600 + mm * 60)
+}
+
+// Date formatting for MySQL DATE_FORMAT(dt, '%Y-%m-%d %H:%i:%s')
+pub fn mysql_date_format(dt_str: str, fmt: str) -> str {
+    let t = dt_str.trim()
+    let yr = if t.len() >= 4u64 { t[0u64..4u64].clone() } else { "0000" }
+    let mo = if t.len() >= 7u64 { t[5u64..7u64].clone() } else { "00" }
+    let dy = if t.len() >= 10u64 { t[8u64..10u64].clone() } else { "00" }
+    let hr = if t.len() >= 13u64 { t[11u64..13u64].clone() } else { "00" }
+    let mi = if t.len() >= 16u64 { t[14u64..16u64].clone() } else { "00" }
+    let sc = if t.len() >= 19u64 { t[17u64..19u64].clone() } else { "00" }
+
+    let out = std.bytes.Bytes.with_capacity(fmt.len() + 16u64)
+    let fb: [u8] = fmt
+    let i: u64 = 0u64
+    while i < fb.len {
+        if fb[i] == 37u8 && i + 1u64 < fb.len {
+            let spec = fb[i + 1u64]
+            if spec == 89u8 { out.push_str(yr) }        // %Y
+            else if spec == 121u8 { out.push_str(if yr.len() >= 4u64 { yr[2u64..4u64].clone() } else { yr }) } // %y
+            else if spec == 109u8 { out.push_str(mo) }  // %m
+            else if spec == 100u8 { out.push_str(dy) }  // %d
+            else if spec == 72u8 { out.push_str(hr) }   // %H
+            else if spec == 105u8 { out.push_str(mi) }  // %i
+            else if spec == 115u8 || spec == 83u8 { out.push_str(sc) } // %s/%S
+            else if spec == 84u8 { out.push_str("$hr:$mi:$sc") }       // %T
+            else if spec == 37u8 { out.push_byte(37u8) }
+            else { out.push_byte(37u8); out.push_byte(spec) }
+            i = i + 2u64
+        } else {
+            out.push_byte(fb[i])
+            i = i + 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Parse "YYYY-MM-DD[ HH:MM:SS]" -> epoch seconds (UTC)
+pub fn parse_datetime_epoch(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() < 10u64 { return .None }
+    let yr = std.num.parse_i64(t[0u64..4u64]) catch { _ => { return .None } }
+    let mo = std.num.parse_u64(t[5u64..7u64]) catch { _ => { return .None } }
+    let dy = std.num.parse_u64(t[8u64..10u64]) catch { _ => { return .None } }
+    let hr: i64 = if t.len() >= 13u64 { std.num.parse_i64(t[11u64..13u64]) catch { _ => 0 } } else { 0 }
+    let mi: i64 = if t.len() >= 16u64 { std.num.parse_i64(t[14u64..16u64]) catch { _ => 0 } } else { 0 }
+    let sc: i64 = if t.len() >= 19u64 { std.num.parse_i64(t[17u64..19u64]) catch { _ => 0 } } else { 0 }
+    let month_e = if std.time.Month.check(mo.to_u8()) is .Some(m) { m } else { return .None }
+    let day_e = if std.time.Day.check(dy.to_u8()) is .Some(dd) { dd } else { return .None }
+    let d = std.time.date(yr.to_i32(), month_e, day_e) catch { _ => { return .None } }
+    let days = std.time.days_from_civil(d)
+    .Some(days * 86400 + hr * 3600 + mi * 60 + sc)
+}
+
+pub fn epoch_to_datetime_str(secs: i64) -> str {
+    let dt = std.time.utc(std.time.Timestamp { ns: secs * 1_000_000_000 })
+    let s = std.time.format_datetime_utc(dt)
+    let r = s.replace("T", " ").replace("Z", "")
+    if r.len() > 19u64 { r[0u64..19u64].clone() } else { r }
+}
+
+// Evaluate scalar SQL function call (non-aggregate)
+pub fn eval_scalar_func(
+    name: str,
+    args: [Value],
+    sess: Session,
+) -> Value needs { std.sys.Clock } {
+    if name == "COALESCE" || name == "IFNULL" {
+        let i: u64 = 0u64
+        while i < args.len {
+            if !Value.is_null(args[i]) { return args[i].clone() }
+            i = i + 1u64
+        }
+        return .Null
+    }
+    if name == "NULLIF" {
+        if args.len >= 2u64 {
+            if !Value.is_null(args[0]) && !Value.is_null(args[1]) && Value.cmp(args[0], args[1]) == Ordering.Equal {
+                return .Null
+            }
+            return args[0].clone()
+        }
+        return .Null
+    }
+    if name == "IF" {
+        if args.len >= 3u64 {
+            return if Value.is_truthy(args[0]) { args[1].clone() } else { args[2].clone() }
+        }
+        return .Null
+    }
+    if name == "GREATEST" || name == "LEAST" {
+        if args.len == 0u64 { return .Null }
+        let is_max = name == "GREATEST"
+        let best = args[0].clone()
+        let i: u64 = 0u64
+        while i < args.len {
+            if Value.is_null(args[i]) { return .Null }
+            if i > 0u64 {
+                let c = Value.cmp(args[i], best)
+                if (is_max && c == Ordering.Greater) || (!is_max && c == Ordering.Less) {
+                    best = args[i].clone()
+                }
+            }
+            i = i + 1u64
+        }
+        return best
+    }
+    if name == "NOW" || name == "CURRENT_TIMESTAMP" || name == "UTC_TIMESTAMP" || name == "SYSDATE" {
+        return .Text(now_utc_str())
+    }
+    if name == "CURDATE" || name == "CURRENT_DATE" || name == "UTC_DATE" {
+        return .Text(curdate_utc_str())
+    }
+    if name == "DATE" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let s = Value.to_text(args[0])
+            if s.len() >= 10u64 { return .Text(s[0u64..10u64].clone()) }
+            return .Text(s)
+        }
+        return .Null
+    }
+    if name == "DATE_FORMAT" {
+        if args.len >= 2u64 && !Value.is_null(args[0]) && !Value.is_null(args[1]) {
+            return .Text(mysql_date_format(Value.to_text(args[0]), Value.to_text(args[1])))
+        }
+        return .Null
+    }
+    if name == "UNIX_TIMESTAMP" {
+        if args.len == 0u64 {
+            return .Int(std.time.wall_ns() / 1_000_000_000)
+        }
+        if !Value.is_null(args[0]) {
+            if parse_datetime_epoch(Value.to_text(args[0])) is .Some(sec) {
+                return .Int(sec)
+            }
+        }
+        return .Null
+    }
+    if name == "FROM_UNIXTIME" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let sec = Value.as_i64(args[0]) ?? 0
+            return .Text(epoch_to_datetime_str(sec))
+        }
+        return .Null
+    }
+    if name == "DATE_ADD" || name == "DATE_SUB" {
+        if args.len >= 2u64 && !Value.is_null(args[0]) && !Value.is_null(args[1]) {
+            if parse_datetime_epoch(Value.to_text(args[0])) is .Some(base) {
+                let delta = Value.as_i64(args[1]) ?? 0
+                let res = if name == "DATE_ADD" { base + delta } else { base - delta }
+                return .Text(epoch_to_datetime_str(res))
+            }
+        }
+        return .Null
+    }
+    if name == "DATEDIFF" {
+        if args.len >= 2u64 && !Value.is_null(args[0]) && !Value.is_null(args[1]) {
+            if parse_datetime_epoch(Value.to_text(args[0])) is .Some(a) {
+                if parse_datetime_epoch(Value.to_text(args[1])) is .Some(b) {
+                    return .Int((a / 86400) - (b / 86400))
+                }
+            }
+        }
+        return .Null
+    }
+    if name == "CONVERT_TZ" {
+        if args.len >= 3u64 && !Value.is_null(args[0]) {
+            if parse_datetime_epoch(Value.to_text(args[0])) is .Some(base) {
+                let from_off = mysql_tz_offset_seconds(Value.to_text(args[1]))
+                let to_off = mysql_tz_offset_seconds(Value.to_text(args[2]))
+                return .Text(epoch_to_datetime_str(base + to_off - from_off))
+            }
+        }
+        return .Null
+    }
+    if name == "HOUR" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let s = Value.to_text(args[0])
+            if s.len() >= 13u64 {
+                return .Int(std.num.parse_i64(s[11u64..13u64]) catch { _ => 0 })
+            }
+        }
+        return .Null
+    }
+    if name == "MINUTE" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let s = Value.to_text(args[0])
+            if s.len() >= 16u64 {
+                return .Int(std.num.parse_i64(s[14u64..16u64]) catch { _ => 0 })
+            }
+        }
+        return .Null
+    }
+    if name == "MOD" {
+        if args.len >= 2u64 && !Value.is_null(args[0]) && !Value.is_null(args[1]) {
+            return eval_arith(.Mod, args[0], args[1])
+        }
+        return .Null
+    }
+    if name == "__COLLATE" {
+        // The value itself is unchanged by a collation; grouping keys apply ci folding (eval_group_key).
+        if args.len >= 2u64 { return args[1].clone() }
+        return .Null
+    }
+    if name == "CONCAT" {
+        let out = std.bytes.Bytes.with_capacity(32u64)
+        let i: u64 = 0u64
+        while i < args.len {
+            if Value.is_null(args[i]) { return .Null }
+            out.push_str(Value.to_text(args[i]))
+            i = i + 1u64
+        }
+        return .Text(out.to_str() ?? "")
+    }
+    if name == "CONCAT_WS" {
+        if args.len == 0u64 || Value.is_null(args[0]) { return .Null }
+        let sep = Value.to_text(args[0])
+        let out = std.bytes.Bytes.with_capacity(32u64)
+        let first = true
+        let i: u64 = 1u64
+        while i < args.len {
+            if !Value.is_null(args[i]) {
+                if !first { out.push_str(sep) }
+                first = false
+                out.push_str(Value.to_text(args[i]))
+            }
+            i = i + 1u64
+        }
+        return .Text(out.to_str() ?? "")
+    }
+    if name == "REPLACE" {
+        if args.len >= 3u64 {
+            if Value.is_null(args[0]) || Value.is_null(args[1]) || Value.is_null(args[2]) { return .Null }
+            let s = Value.to_text(args[0])
+            let from = Value.to_text(args[1])
+            let to = Value.to_text(args[2])
+            if from.is_empty() { return .Text(s) }
+            return .Text(s.replace(from, to))
+        }
+        return .Null
+    }
+    if name == "LOWER" || name == "LCASE" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) { return .Text(ascii_to_lower(Value.to_text(args[0]))) }
+        return .Null
+    }
+    if name == "UPPER" || name == "UCASE" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) { return .Text(ascii_to_upper(Value.to_text(args[0]))) }
+        return .Null
+    }
+    if name == "TRIM" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) { return .Text(Value.to_text(args[0]).trim()) }
+        return .Null
+    }
+    if name == "LENGTH" || name == "CHAR_LENGTH" || name == "CHARACTER_LENGTH" || name == "OCTET_LENGTH" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) { return .Int(Value.to_text(args[0]).len().to_i64()) }
+        return .Null
+    }
+    if name == "SUBSTRING" || name == "SUBSTR" || name == "MID" {
+        if args.len >= 2u64 && !Value.is_null(args[0]) {
+            let s = Value.to_text(args[0])
+            let pos = (Value.as_i64(args[1]) ?? 1)
+            let start: u64 = if pos <= 1 { 0u64 } else { (pos - 1).to_u64() }
+            if start >= s.len() { return .Text("") }
+            let end = if args.len >= 3u64 && !Value.is_null(args[2]) {
+                let l = (Value.as_i64(args[2]) ?? 0)
+                if l <= 0 { start } else {
+                    let e = start + l.to_u64()
+                    if e > s.len() { s.len() } else { e }
+                }
+            } else {
+                s.len()
+            }
+            return .Text(s[start..end].clone())
+        }
+        return .Null
+    }
+    if name == "LEFT" {
+        if args.len >= 2u64 && !Value.is_null(args[0]) {
+            let s = Value.to_text(args[0])
+            let n = (Value.as_i64(args[1]) ?? 0)
+            if n <= 0 { return .Text("") }
+            let end = if n.to_u64() > s.len() { s.len() } else { n.to_u64() }
+            return .Text(s[0u64..end].clone())
+        }
+        return .Null
+    }
+    if name == "RIGHT" {
+        if args.len >= 2u64 && !Value.is_null(args[0]) {
+            let s = Value.to_text(args[0])
+            let n = (Value.as_i64(args[1]) ?? 0)
+            if n <= 0 { return .Text("") }
+            let nu = n.to_u64()
+            let start = if nu >= s.len() { 0u64 } else { s.len() - nu }
+            return .Text(s[start..s.len()].clone())
+        }
+        return .Null
+    }
+    if name == "CHAR" {
+        let out = std.bytes.Bytes.with_capacity(args.len)
+        let i: u64 = 0u64
+        while i < args.len {
+            if Value.as_i64(args[i]) is .Some(n) {
+                out.push_byte((n & 255).to_u8())
+            }
+            i = i + 1u64
+        }
+        return .Text(out.to_str() ?? "")
+    }
+    if name == "ROUND" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let digits: u8 = if args.len >= 2u64 {
+                let d = Value.as_i64(args[1]) ?? 0
+                if d < 0 { 0u8 } else if d > 8 { 8u8 } else { d.to_u8() }
+            } else { 0u8 }
+            if Value.as_decimal(args[0]) is .Some(dec) {
+                return .Dec(Decimal.rescale(dec, digits))
+            }
+        }
+        return .Null
+    }
+    if name == "ABS" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            match args[0] {
+                .Int(n) => return .Int(if n < 0 { 0 - n } else { n }),
+                .Dec(d) => return .Dec(Decimal { val: if d.val < 0 { 0 - d.val } else { d.val }, scale: d.scale }),
+                .Float(f) => return .Float(if f < 0.0 { 0.0 - f } else { f }),
+                _ => {}
+            }
+        }
+        return .Null
+    }
+    if name == "FLOOR" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let f = Value.as_f64(args[0]) ?? 0.0
+            let i = f.to_i64()
+            return .Int(if f < i.to_f64() { i - 1 } else { i })
+        }
+        return .Null
+    }
+    if name == "CEIL" || name == "CEILING" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let f = Value.as_f64(args[0]) ?? 0.0
+            let i = f.to_i64()
+            return .Int(if f > i.to_f64() { i + 1 } else { i })
+        }
+        return .Null
+    }
+    if name == "JSON_EXTRACT" {
+        if args.len >= 2u64 && !Value.is_null(args[0]) && !Value.is_null(args[1]) {
+            return json_extract_path(Value.to_text(args[0]), Value.to_text(args[1]), false)
+        }
+        return .Null
+    }
+    if name == "JSON_UNQUOTE" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            return json_unquote_str(Value.to_text(args[0]))
+        }
+        return .Null
+    }
+    if name == "JSON_OBJECT" {
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        out.push_byte(123u8) // '{'
+        let i: u64 = 0u64
+        while i + 1u64 < args.len {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_byte(34u8)
+            out.push_str(Value.to_text(args[i]).replace("\"", "\\\""))
+            out.push_str("\":")
+            match args[i + 1u64] {
+                .Null => out.push_str("null"),
+                .Int(n) => out.push_i64(n),
+                .Dec(d) => out.push_str(Decimal.to_str(d)),
+                .Float(f) => out.push_str(std.text.show(f)),
+                _ => {
+                    out.push_byte(34u8)
+                    out.push_str(Value.to_text(args[i + 1u64]).replace("\"", "\\\""))
+                    out.push_byte(34u8)
+                }
+            }
+            i = i + 2u64
+        }
+        out.push_byte(125u8) // '}'
+        return .Text(out.to_str() ?? "{}")
+    }
+    if name == "JSON_ARRAY" {
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        out.push_byte(91u8) // '['
+        let i: u64 = 0u64
+        while i < args.len {
+            if i > 0u64 { out.push_byte(44u8) }
+            match args[i] {
+                .Null => out.push_str("null"),
+                .Int(n) => out.push_i64(n),
+                .Dec(d) => out.push_str(Decimal.to_str(d)),
+                _ => {
+                    out.push_byte(34u8)
+                    out.push_str(Value.to_text(args[i]).replace("\"", "\\\""))
+                    out.push_byte(34u8)
+                }
+            }
+            i = i + 1u64
+        }
+        out.push_byte(93u8) // ']'
+        return .Text(out.to_str() ?? "[]")
+    }
+    if name == "JSON_VALID" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let t = Value.to_text(args[0]).trim()
+            if t.starts_with("{") || t.starts_with("[") || t.starts_with("\"") || t == "true" || t == "false" || t == "null" {
+                return .Int(1)
+            }
+            return .Int(0)
+        }
+        return .Null
+    }
+    if name == "LAST_INSERT_ID" {
+        if args.len > 0u64 { return args[0].clone() }
+        return .Int(sess.last_insert_id.to_i64())
+    }
+    if name == "ROW_COUNT" {
+        return .Int(sess.affected_rows.to_i64())
+    }
+    if name == "FOUND_ROWS" {
+        return .Int(sess.found_rows.to_i64())
+    }
+    if name == "DATABASE" || name == "SCHEMA" {
+        if sess.current_db.is_empty() { return .Null }
+        return .Text(sess.current_db.clone())
+    }
+    if name == "VERSION" {
+        return .Text("10.6.23-MariaDB-BloodDB")
+    }
+    if name == "USER" || name == "CURRENT_USER" || name == "SESSION_USER" {
+        return .Text("root@localhost")
+    }
+    if name == "CONNECTION_ID" {
+        return .Int(sess.conn_id.to_i64())
+    }
+    if name == "UUID" {
+        let ns = std.time.wall_ns().to_u64()
+        return .Text("blooddb-${ns}-4000-8000-000000000001")
+    }
+    if name == "SLEEP" {
+        return .Int(0)
+    }
+    if name == "GET_LOCK" || name == "RELEASE_LOCK" || name == "IS_FREE_LOCK" {
+        return .Int(1)
+    }
+    if name == "IS_USED_LOCK" {
+        return .Null
+    }
+    .Null
+}
+
+pub fn eval_sys_var(name: str, sess: Session) -> Value {
+    let low = ascii_to_lower(name)
+    let stripped = if low.starts_with("session.") {
+        low[8u64..low.len()].clone()
+    } else if low.starts_with("global.") {
+        low[7u64..low.len()].clone()
+    } else {
+        low
+    }
+    if stripped == "autocommit" { return .Int(if sess.autocommit { 1 } else { 0 }) }
+    if stripped == "in_transaction" { return .Int(if sess.tx.active { 1 } else { 0 }) }
+    if stripped == "foreign_key_checks" { return .Int(if sess.fk_checks { 1 } else { 0 }) }
+    if stripped == "innodb_lock_wait_timeout" { return .Int((sess.lock_wait_timeout_ms / 1000u64).to_i64()) }
+    if stripped == "max_statement_time" { return .Int((sess.max_statement_time_ms / 1000u64).to_i64()) }
+    if stripped == "version" { return .Text("10.6.23-MariaDB-BloodDB") }
+    if stripped == "version_comment" { return .Text("BloodDB native Blood relational engine") }
+    if stripped == "max_allowed_packet" { return .Int(67108864) }
+    if stripped == "time_zone" || stripped == "system_time_zone" { return .Text("+00:00") }
+    if stripped == "sql_mode" { return .Text("STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION") }
+    if stripped == "binlog_format" { return .Text("ROW") }
+    if stripped == "log_bin" { return .Int(0) }
+    if stripped == "tx_isolation" || stripped == "transaction_isolation" { return .Text("REPEATABLE-READ") }
+    if stripped == "lower_case_table_names" { return .Int(1) }
+    .Int(0)
+}
+
+pub fn is_agg_func(name: str) -> bool {
+    name == "COUNT" || name == "SUM" || name == "AVG" || name == "MIN" || name == "MAX" || name == "GROUP_CONCAT"
+}
+
+pub fn expr_has_agg(e: Expr) -> bool {
+    match e {
+        .Func { name, args, over, .. } => {
+            if over is .None && is_agg_func(name) { return true }
+            let i: u64 = 0u64
+            while i < args.len() {
+                if expr_has_agg(args[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Unary { expr, .. } => expr_has_agg(expr),
+        .Binary { left, right, .. } => expr_has_agg(left) || expr_has_agg(right),
+        .IsNull { expr, .. } => expr_has_agg(expr),
+        .Between { expr, lo, hi, .. } => expr_has_agg(expr) || expr_has_agg(lo) || expr_has_agg(hi),
+        .Cast { expr, .. } => expr_has_agg(expr),
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(op) { if expr_has_agg(op) { return true } }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if expr_has_agg(branches[i].cond) || expr_has_agg(branches[i].then_expr) { return true }
+                i = i + 1u64
+            }
+            if else_expr is .Some(ee) { return expr_has_agg(ee) }
+            false
+        }
+        _ => false,
+    }
+}
+
+test "eval like json and date_format" {
+    assert sql_like_match("Test Burger", "%burger%")
+    assert sql_like_match("INV-0042", "INV-____")
+    assert !sql_like_match("Test Drink", "%burger%")
+    assert json_extract_path("{\"a\":{\"b\":\"hello\"}}", "$.a.b", true) == .Text("hello")
+    assert mysql_date_format("2026-12-27 19:15:03", "%Y-%m-%d %H:%i") == "2026-12-27 19:15"
+}
+
+test "timezone conversion datetime arithmetic and parts" {
+    provide { std.sys.Clock.Live } {
+        assert eval_scalar_func("CONVERT_TZ", [.Text("2026-07-02 08:00:00"), .Text("+00:00"), .Text("+03:00")], Session.new(1u64, "")) == .Text("2026-07-02 11:00:00")
+        let shifted = eval_arith(.Sub, .Text("2026-07-02 11:00:00"), .Int(21600))
+        assert shifted == .Text("2026-07-02 05:00:00")
+        assert eval_scalar_func("HOUR", [.Text("2026-07-02 11:30:00")], Session.new(1u64, "")) == .Int(11)
+        assert eval_scalar_func("MINUTE", [.Text("2026-07-02 11:30:00")], Session.new(1u64, "")) == .Int(30)
+        assert eval_scalar_func("MOD", [.Int(700), .Int(1440)], Session.new(1u64, "")) == .Int(700)
+    }
+}
