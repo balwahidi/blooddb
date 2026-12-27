@@ -789,7 +789,13 @@ pub fn execute_stmt(
                 if it.is_user {
                     sess.user_vars.insert(low, move v)
                 } else {
-                    if low == "autocommit" { sess.autocommit = Value.is_truthy(v) }
+                    if low == "autocommit" {
+                        let new_ac = Value.is_truthy(v)
+                        if new_ac && !sess.autocommit && sess.tx.active {
+                            let _ = commit_tx(mut eng, mut sess, log_wal)
+                        }
+                        sess.autocommit = new_ac
+                    }
                     else if low == "foreign_key_checks" { sess.fk_checks = Value.is_truthy(v) }
                     else if low == "innodb_lock_wait_timeout" {
                         let s = Value.as_i64(v) ?? 50
@@ -3525,8 +3531,8 @@ priv fn exec_insert(
         }
     }
 
-    let implicit_tx = !sess.tx.active
-    if implicit_tx {
+    let implicit_tx = !sess.tx.active && sess.autocommit
+    if !sess.tx.active {
         let tid = eng.alloc_tx_id()
         sess.tx.begin(tid)
     }
@@ -3970,8 +3976,8 @@ priv fn exec_update(
         .Some(if v < 0 { 0u64 } else { v.to_u64() })
     } else { .None }
 
-    let implicit_tx = !sess.tx.active
-    if implicit_tx {
+    let implicit_tx = !sess.tx.active && sess.autocommit
+    if !sess.tx.active {
         let tid = eng.alloc_tx_id()
         sess.tx.begin(tid)
     }
@@ -4092,8 +4098,8 @@ priv fn exec_delete(
         .Some(if v < 0 { 0u64 } else { v.to_u64() })
     } else { .None }
 
-    let implicit_tx = !sess.tx.active
-    if implicit_tx {
+    let implicit_tx = !sess.tx.active && sess.autocommit
+    if !sess.tx.active {
         let tid = eng.alloc_tx_id()
         sess.tx.begin(tid)
     }
@@ -4329,5 +4335,46 @@ test "conditional before update signal trigger survives fragmented body" {
         let still = execute_sql(mut eng, mut sess, "SELECT request_xml, status FROM documents WHERE id = 1", [])
         assert still is .Rows { rows, .. } && Value.is_null(rows[0][0]) && rows[0][1] == .Text("ok")
         assert execute_sql(mut eng, mut sess, "DROP TRIGGER IF EXISTS block_document_xml", []) is .Ok { .. }
+    }
+}
+
+test "autocommit=0, __blooddb_meta hidden, trigger splitter, and CI vs _bin derived grouping" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memmeta", true)
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE appdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE appdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE items (id INT PRIMARY KEY, label VARCHAR(32))", []) is .Ok { .. }
+
+        // 1. SET autocommit = 0 keeps DML rollback-able
+        assert execute_sql(mut eng, mut sess, "SET autocommit = 0", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO items VALUES (1, 'Tea'), (2, 'tea')", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "ROLLBACK", []) is .Ok { .. }
+        let after_rb = execute_sql(mut eng, mut sess, "SELECT COUNT(*) FROM items", [])
+        assert after_rb is .Rows { rows, .. } && rows[0][0] == .Int(0)
+        assert execute_sql(mut eng, mut sess, "SET autocommit = 1", []) is .Ok { .. }
+
+        // 2. Default CI grouping vs COLLATE *_bin inherited through derived subquery
+        assert execute_sql(mut eng, mut sess, "INSERT INTO items VALUES (1, 'Coffee'), (2, 'coffee')", []) is .Ok { .. }
+        let ci_grp = execute_sql(mut eng, mut sess, "SELECT COUNT(*) FROM items GROUP BY label", [])
+        assert ci_grp is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(2)
+        let bin_grp = execute_sql(mut eng, mut sess, "SELECT k, COUNT(*) FROM (SELECT label COLLATE utf8mb4_bin AS k FROM items) sub GROUP BY k", [])
+        assert bin_grp is .Rows { rows, .. } && rows.len() == 2u64
+
+        // 3. Multi-statement trigger survives wire splitter AND __blooddb_meta stays hidden
+        let raw_trg = "CREATE TRIGGER t1 BEFORE INSERT ON items FOR EACH ROW BEGIN IF NEW.label IS NULL THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'bad'; END IF; END;"
+        let parts = split_sql_statements(raw_trg)
+        assert parts.len() == 1u64
+        assert execute_sql(mut eng, mut sess, parts[0], []) is .Ok { .. }
+        let dbs = execute_sql(mut eng, mut sess, "SHOW DATABASES", [])
+        if dbs is .Rows { rows, .. } {
+            let i: u64 = 0u64
+            while i < rows.len() {
+                assert Value.to_text(rows[i][0]) != "__blooddb_meta"
+                i = i + 1u64
+            }
+        } else { assert false }
+        let sch = execute_sql(mut eng, mut sess, "SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME = '__blooddb_meta'", [])
+        assert sch is .Rows { rows, .. } && rows.len() == 0u64
     }
 }
