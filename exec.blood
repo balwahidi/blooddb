@@ -861,6 +861,13 @@ pub fn execute_stmt(
             if is_global {
                 eng.default_isolation_level = canon_lvl
             } else if is_next_only {
+                if sess.tx.active {
+                    return .Err {
+                        code: 1568u16,
+                        sqlstate: "25001",
+                        msg: "Transaction characteristics can't be changed while a transaction is in progress",
+                    }
+                }
                 sess.next_tx_isolation = canon_lvl
             } else {
                 sess.isolation_level = canon_lvl
@@ -971,6 +978,22 @@ pub fn execute_stmt(
                     } else if low == "max_statement_time" {
                         let s = Value.as_f64(v) ?? 0.0
                         sess.max_statement_time_ms = (if s < 0.0 { 0.0 } else { s * 1000.0 }).to_u64()
+                    } else if low == "transaction_isolation" || low == "tx_isolation" {
+                        let raw = Value.to_text(v)
+                        let norm = ascii_to_upper(raw.trim())
+                        if norm == "REPEATABLE READ" || norm == "REPEATABLE-READ" {
+                            if it.is_global { eng.default_isolation_level = "REPEATABLE READ" }
+                            else { sess.isolation_level = "REPEATABLE READ" }
+                        } else if norm == "READ COMMITTED" || norm == "READ-COMMITTED" {
+                            if it.is_global { eng.default_isolation_level = "READ COMMITTED" }
+                            else { sess.isolation_level = "READ COMMITTED" }
+                        } else {
+                            return .Err {
+                                code: 1235u16,
+                                sqlstate: "42000",
+                                msg: "Unsupported transaction isolation level '$raw'; BloodDB supports REPEATABLE READ and READ COMMITTED",
+                            }
+                        }
                     }
                 }
                 i = i + 1u64
@@ -1550,13 +1573,13 @@ pub fn apply_single_set_var(
     mut sess: Session,
     it: SetVarItem,
     params: [Value],
-) -> bool needs { std.sys.Clock } {
+) -> Result<bool, ExecResult> needs { std.sys.Clock } {
     let empty = EvalRow.empty()
     let v = eval_expr(eng, sess, it.expr, empty, params)
     let low = ascii_to_lower(it.name)
     if it.is_user {
         sess.user_vars.insert(low, move v)
-        return false
+        return .Ok(false)
     }
     if low == "autocommit" {
         let new_ac = match it.expr {
@@ -1570,10 +1593,10 @@ pub fn apply_single_set_var(
         }
         if it.is_global {
             eng.default_autocommit = new_ac
-            return false
+            return .Ok(false)
         }
         if new_ac && !sess.autocommit && sess.tx.active && sess.tx.ops.len() > 0u64 {
-            return true
+            return .Ok(true)
         }
         if new_ac && !sess.autocommit && sess.tx.active {
             eng.release_tx_view(sess.tx.tx_id)
@@ -1581,7 +1604,7 @@ pub fn apply_single_set_var(
             sess.tx.reset()
         }
         sess.autocommit = new_ac
-        return false
+        return .Ok(false)
     }
     if low == "foreign_key_checks" { sess.fk_checks = Value.is_truthy(v) }
     else if low == "innodb_lock_wait_timeout" {
@@ -1590,8 +1613,24 @@ pub fn apply_single_set_var(
     } else if low == "max_statement_time" {
         let s = Value.as_f64(v) ?? 0.0
         sess.max_statement_time_ms = (if s < 0.0 { 0.0 } else { s * 1000.0 }).to_u64()
+    } else if low == "transaction_isolation" || low == "tx_isolation" {
+        let raw = Value.to_text(v)
+        let norm = ascii_to_upper(raw.trim())
+        if norm == "REPEATABLE READ" || norm == "REPEATABLE-READ" {
+            if it.is_global { eng.default_isolation_level = "REPEATABLE READ" }
+            else { sess.isolation_level = "REPEATABLE READ" }
+        } else if norm == "READ COMMITTED" || norm == "READ-COMMITTED" {
+            if it.is_global { eng.default_isolation_level = "READ COMMITTED" }
+            else { sess.isolation_level = "READ COMMITTED" }
+        } else {
+            return .Err(.Err {
+                code: 1235u16,
+                sqlstate: "42000",
+                msg: "Unsupported transaction isolation level '$raw'; BloodDB supports REPEATABLE READ and READ COMMITTED",
+            })
+        }
     }
-    false
+    .Ok(false)
 }
 
 // Validate a DDL statement WITHOUT mutating Engine/Session and encode its WAL
@@ -2550,7 +2589,7 @@ pub fn eval_expr(
             let k = ascii_to_lower(name)
             if sess.user_vars.get_view(k) is .Some(v) { v.to_owned() } else { .Null }
         }
-        .SysVar(name) => eval_sys_var(name, sess),
+        .SysVar(name) => eval_sys_var(name, sess, eng.default_isolation_level),
         .Col { table, name } => row.lookup(table, name),
         .ValuesCol(col) => row.lookup("__new__", col),
         .DefaultVal => .Null,
@@ -2785,10 +2824,25 @@ priv fn exec_select(
     sel: SelectStmt,
     params: [Value],
 ) -> ExecResult needs { std.sys.Clock } {
-    // Implicit transaction start when autocommit=0 and reading from a table
-    if !sess.tx.active && !sess.autocommit && sel.from is .Some(_) {
+    // Implicit transaction start when autocommit=0 and reading from a table or scalar subquery
+    let has_table_read = sel.from is .Some(_)
+    if !has_table_read {
+        let si: u64 = 0u64
+        while si < sel.items.len() {
+            if expr_has_subquery_or_ft(sel.items[si].expr) {
+                has_table_read = true
+                break
+            }
+            si = si + 1u64
+        }
+    }
+    if !sess.tx.active && !sess.autocommit && has_table_read {
         let tid = eng.alloc_tx_id()
         sess.begin_tx(tid)
+    }
+    // Single-statement autocommit table reads consume any pending one-shot SET TRANSACTION override
+    if !sess.tx.active && sess.autocommit && has_table_read && !sess.next_tx_isolation.is_empty() {
+        sess.next_tx_isolation = ""
     }
     // Handle lock acquisition for FOR UPDATE / FOR SHARE
     let lock_mode = sel.lock_mode
@@ -4881,7 +4935,7 @@ priv fn exec_insert(
     let implicit_tx = !sess.tx.active && sess.autocommit
     if !sess.tx.active {
         let tid = eng.alloc_tx_id()
-        sess.tx.begin(tid)
+        sess.begin_tx(tid)
     }
 
     let ops_mark = sess.tx.ops.len()
@@ -5393,7 +5447,7 @@ priv fn exec_update(
     let implicit_tx = !sess.tx.active && sess.autocommit
     if !sess.tx.active {
         let tid = eng.alloc_tx_id()
-        sess.tx.begin(tid)
+        sess.begin_tx(tid)
     }
 
     let cnames: Vec<str> = []
@@ -5522,7 +5576,7 @@ priv fn exec_delete(
     let implicit_tx = !sess.tx.active && sess.autocommit
     if !sess.tx.active {
         let tid = eng.alloc_tx_id()
-        sess.tx.begin(tid)
+        sess.begin_tx(tid)
     }
 
     let cnames: Vec<str> = []
@@ -7209,5 +7263,37 @@ test "Repeatable Read autocommit=0, READ COMMITTED, unsupported levels, slot reu
         }
         let post = execute_sql(mut eng, mut sa, "SELECT n FROM t WHERE id = 9", [])
         assert post is .Rows { rows, .. } && rows[0][0] == .Int(777)
+
+        // 8. @@transaction_isolation / @@tx_isolation reflect settings & reject unsupported; SET TRANSACTION fails 1568 inside active tx; implicit DML & scalar subquery honor isolation
+        eng.page_store.policy.max_retained_bytes = DEFAULT_MAX_RETAINED_BYTES
+        assert execute_sql(mut eng, mut sa, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED", []) is .Ok { .. }
+        let iv1 = execute_sql(mut eng, mut sa, "SELECT @@transaction_isolation, @@tx_isolation, @@global.transaction_isolation", [])
+        assert iv1 is .Rows { rows, .. } && rows[0][0] == .Text("READ-COMMITTED") && rows[0][1] == .Text("READ-COMMITTED") && rows[0][2] == .Text("REPEATABLE-READ")
+        assert execute_sql(mut eng, mut sa, "SET @@session.transaction_isolation = 'SERIALIZABLE'", []) is .Err { code: 1235u16, .. }
+        assert execute_sql(mut eng, mut sa, "SET @@session.transaction_isolation = 'REPEATABLE-READ'", []) is .Ok { .. }
+        let iv2 = execute_sql(mut eng, mut sa, "SELECT @@transaction_isolation", [])
+        assert iv2 is .Rows { rows, .. } && rows[0][0] == .Text("REPEATABLE-READ")
+
+        // Unscoped SET TRANSACTION inside active tx returns 1568
+        assert execute_sql(mut eng, mut sa, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", []) is .Err { code: 1568u16, .. }
+        assert sa.next_tx_isolation.is_empty()
+        assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
+
+        // Scalar subquery under autocommit=0 starts implicit RR transaction
+        assert execute_sql(mut eng, mut sa, "SET autocommit = 0", []) is .Ok { .. }
+        let sq1 = execute_sql(mut eng, mut sa, "SELECT (SELECT n FROM t WHERE id = 9)", [])
+        assert sq1 is .Rows { rows, .. } && rows[0][0] == .Int(777) && sa.tx.active
+        assert execute_sql(mut eng, mut sb, "UPDATE t SET n = 888 WHERE id = 9", []) is .Ok { .. }
+        let sq2 = execute_sql(mut eng, mut sa, "SELECT (SELECT n FROM t WHERE id = 9)", [])
+        assert sq2 is .Rows { rows, .. } && rows[0][0] == .Int(777)
+        assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
+
+        // Implicit DML under autocommit=0 + READ COMMITTED uses READ COMMITTED
+        assert execute_sql(mut eng, mut sa, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "UPDATE t SET n = 889 WHERE id = 9", []) is .Ok { .. }
+        assert sa.tx.active && sa.tx.isolation_level == "READ COMMITTED"
+        assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "SET autocommit = 1", []) is .Ok { .. }
     }
 }

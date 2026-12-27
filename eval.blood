@@ -745,11 +745,16 @@ pub fn eval_scalar_func(
     .Null
 }
 
-pub fn eval_sys_var(name: str, sess: Session) -> Value {
+pub fn format_isolation_var(lvl: str) -> str {
+    if ascii_to_upper(lvl) == "READ COMMITTED" { "READ-COMMITTED" } else { "REPEATABLE-READ" }
+}
+
+pub fn eval_sys_var(name: str, sess: Session, default_isolation: str) -> Value {
     let low = ascii_to_lower(name)
+    let is_global = low.starts_with("global.")
     let stripped = if low.starts_with("session.") {
         low[8u64..low.len()].clone()
-    } else if low.starts_with("global.") {
+    } else if is_global {
         low[7u64..low.len()].clone()
     } else {
         low
@@ -766,7 +771,9 @@ pub fn eval_sys_var(name: str, sess: Session) -> Value {
     if stripped == "sql_mode" { return .Text("STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION") }
     if stripped == "binlog_format" { return .Text("ROW") }
     if stripped == "log_bin" { return .Int(0) }
-    if stripped == "tx_isolation" || stripped == "transaction_isolation" { return .Text("REPEATABLE-READ") }
+    if stripped == "tx_isolation" || stripped == "transaction_isolation" {
+        return .Text(format_isolation_var(if is_global { default_isolation } else { sess.isolation_level }))
+    }
     if stripped == "lower_case_table_names" { return .Int(1) }
     .Int(0)
 }
