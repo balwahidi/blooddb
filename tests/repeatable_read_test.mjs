@@ -213,8 +213,37 @@ function assertEq(actual, expected, label) {
     await cA.query("ROLLBACK");
     const [afterRb] = await cB.query("SELECT * FROM alt_t ORDER BY id");
     assertEq(JSON.stringify(afterRb), JSON.stringify([{ id: 1, n: 0, m: null }]), "post-ROLLBACK B sees original 3-col row");
-    console.log("[10/10] post-ALTER SELECT *, aliases, joins, INSERT/UPDATE, and ROLLBACK passed");
-    console.log("ALL 10/10 REPEATABLE READ E2E CHECKS PASSED!");
+    console.log("[10/11] post-ALTER SELECT *, aliases, joins, INSERT/UPDATE, and ROLLBACK passed");
+
+    // 11. Multi-item SET atomicity: buffered writes SET autocommit=1, @mid=@@autocommit, autocommit=0
+    //     + rejected SET preserves RR snapshot & global isolation default
+    await cA.query("CREATE TABLE set_t (id INT PRIMARY KEY, n INT)");
+    await cA.query("INSERT INTO set_t VALUES (1, 10)");
+    await cA.query("SET autocommit = 0");
+    await cA.query("INSERT INTO set_t VALUES (2, 20)");
+    await cA.query("SET autocommit = 1, @mid_ac = @@autocommit, autocommit = 0");
+    const [[acCheck]] = await cA.query("SELECT @mid_ac AS mid_ac, @@autocommit AS end_ac");
+    const [[bSeen]] = await cB.query("SELECT COUNT(*) AS c FROM set_t");
+    assertEq(Number(acCheck.mid_ac), 1, "mid-list @@autocommit sees 1");
+    assertEq(Number(acCheck.end_ac), 0, "later autocommit=0 is preserved");
+    assertEq(Number(bSeen.c), 2, "buffered writes committed on autocommit=1 transition");
+    const [[snapPre]] = await cA.query("SELECT n FROM set_t WHERE id = 1");
+    await cB.query("UPDATE set_t SET n = 99 WHERE id = 1");
+    let rejectedSet = false;
+    try {
+      await cA.query("SET GLOBAL transaction_isolation = 'READ COMMITTED', autocommit = 1, transaction_isolation = 'SERIALIZABLE'");
+    } catch (e) {
+      rejectedSet = e && e.errno === 1235;
+    }
+    assertEq(rejectedSet, true, "rejected multi-item SET returns 1235");
+    const [[snapPost]] = await cA.query("SELECT n FROM set_t WHERE id = 1");
+    const [[gIso]] = await cB.query("SELECT @@global.transaction_isolation AS g");
+    assertEq(Number(snapPre.n), 10, "RR snapshot before rejected SET");
+    assertEq(Number(snapPost.n), 10, "RR snapshot preserved after rejected SET");
+    assertEq(gIso.g, "REPEATABLE-READ", "global isolation unchanged after rejected SET");
+    await cA.query("ROLLBACK");
+    console.log("[11/11] multi-item SET autocommit=1/0, mid-list @@autocommit, and rejected SET snapshot/global preservation passed");
+    console.log("ALL 11/11 REPEATABLE READ E2E CHECKS PASSED!");
   } finally {
     if (cA) await cA.end().catch(() => {});
     if (cB) await cB.end().catch(() => {});

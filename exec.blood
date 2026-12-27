@@ -1612,13 +1612,9 @@ pub fn apply_single_set_var(
             eng.default_autocommit = new_ac
             return .Ok(false)
         }
-        if new_ac && !sess.autocommit && sess.tx.active && sess.tx.ops.len() > 0u64 {
-            return .Ok(true)
-        }
         if new_ac && !sess.autocommit && sess.tx.active {
-            eng.release_tx_view(sess.tx.tx_id)
-            eng.locks.release_all(sess.tx.tx_id)
-            sess.tx.reset()
+            sess.autocommit = true
+            return .Ok(true)
         }
         sess.autocommit = new_ac
         return .Ok(false)
