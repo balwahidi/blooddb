@@ -246,11 +246,12 @@ pub fn mysql_native_password_token(password: str, scramble: [u8]) -> Vec<u8> {
 }
 
 pub fn verify_mysql_auth(cfg: AuthConfig, auth: ClientAuth, scramble: [u8]) -> bool {
-    if !cfg.user.is_empty() && auth.user != cfg.user {
+    // Fail closed: require non-empty configured username and password even on loopback.
+    if cfg.user.is_empty() || cfg.password.is_empty() {
         return false
     }
-    if cfg.password.is_empty() {
-        return true
+    if auth.user != cfg.user {
+        return false
     }
     if auth.auth_response.len() != 20u64 {
         return false
@@ -921,7 +922,8 @@ pub fn handle_mysql_client(
     let (auth_seq, auth_payload) = if auth_pkt is .Some(p) { p } else { return }
     let auth = parse_handshake_response(auth_payload.view_of())
     if !verify_mysql_auth(auth_cfg, auth, scramble.view_of()) {
-        let err = build_err_packet(1045u16, "28000", "Access denied for user '${auth.user}'@'localhost' (using password: YES)")
+        let pw_lbl = if auth.auth_response.len() == 0u64 { "NO" } else { "YES" }
+        let err = build_err_packet(1045u16, "28000", "Access denied for user '${auth.user}'@'localhost' (using password: $pw_lbl)")
         queue_packet(mut cb, next_seq(auth_seq), err.view_of())
         let _ = flush_tx(fd, mut cb)
         return
@@ -1308,15 +1310,25 @@ test "mysql_proto handshake auth sha1 and multi-statement split" {
     assert d[0] == 0xa9u8 && d[1] == 0x99u8 && d[2] == 0x3eu8 && d[3] == 0x36u8
     assert d[16] == 0x9cu8 && d[17] == 0xd0u8 && d[18] == 0xd8u8 && d[19] == 0x9du8
 
-    // Verify mysql_native_password challenge-response
+    // Verify mysql_native_password challenge-response & fail-closed empty credential rejection
     let scr = generate_scramble(7u64, 123456789u64)
     let tok = mysql_native_password_token("s3cret!", scr.view_of())
     let cfg = AuthConfig { user: "root", password: "s3cret!" }
-    let ok_auth = ClientAuth { caps: 0u32, user: "root", auth_response: tok, db: "" }
+    let ok_auth = ClientAuth { caps: 0u32, user: "root", auth_response: tok.clone(), db: "" }
     assert verify_mysql_auth(cfg, ok_auth, scr.view_of())
     let bad_tok = mysql_native_password_token("wrong", scr.view_of())
     let bad_auth = ClientAuth { caps: 0u32, user: "root", auth_response: bad_tok, db: "" }
     assert !verify_mysql_auth(cfg, bad_auth, scr.view_of())
+    let wrong_user = ClientAuth { caps: 0u32, user: "other", auth_response: tok.clone(), db: "" }
+    assert !verify_mysql_auth(cfg, wrong_user, scr.view_of())
+    let empty_resp = ClientAuth { caps: 0u32, user: "root", auth_response: [], db: "" }
+    assert !verify_mysql_auth(cfg, empty_resp, scr.view_of())
+    // Fail closed when server password or username is empty
+    let empty_pw_cfg = AuthConfig { user: "root", password: "" }
+    assert !verify_mysql_auth(empty_pw_cfg, empty_resp, scr.view_of())
+    assert !verify_mysql_auth(empty_pw_cfg, ok_auth, scr.view_of())
+    let empty_user_cfg = AuthConfig { user: "", password: "s3cret!" }
+    assert !verify_mysql_auth(empty_user_cfg, ok_auth, scr.view_of())
 
     let parts = split_sql_statements("SELECT 'a;b'; INSERT INTO t VALUES (1); -- comment;\nSELECT 2")
     assert parts.len() == 3u64

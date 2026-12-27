@@ -1,7 +1,8 @@
 // Reproducible end-to-end wire-protocol test suite for BloodDB (synthetic OLTP fixtures).
 // Requires `mysql2` (pass NODE_PATH if installed outside this directory).
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import net from 'node:net';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 
@@ -11,11 +12,14 @@ const mysql = require('mysql2/promise');
 const BIN = process.env.BLOODDB_BIN || '/home/ubuntu/repos/blooddb/blooddb';
 const PORT = Number(process.env.BLOODDB_PORT || 3317);
 const DATA_DIR = process.env.BLOODDB_DATA || '/tmp/blooddb-e2e-test';
+const TEST_USER = process.env.BLOODDB_USER || 'root';
+const TEST_PASSWORD = process.env.BLOODDB_PASSWORD || 'blooddb-e2e-secret';
 
-function startServer(extraArgs = []) {
+function startServer(extraArgs = [], envOverrides = {}) {
   return new Promise((resolve, reject) => {
     const proc = spawn(BIN, ['--port', String(PORT), '--data', DATA_DIR, '--db', 'shop_e2e', ...extraArgs], {
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, BLOODDB_USER: TEST_USER, BLOODDB_PASSWORD: TEST_PASSWORD, ...envOverrides },
     });
     let stderr = '';
     const timer = setTimeout(() => reject(new Error('BloodDB startup timeout: ' + stderr)), 5000);
@@ -41,7 +45,8 @@ async function run() {
   const pool = mysql.createPool({
     host: '127.0.0.1',
     port: PORT,
-    user: 'root',
+    user: TEST_USER,
+    password: TEST_PASSWORD,
     database: 'shop_e2e',
     connectionLimit: 16,
   });
@@ -199,7 +204,7 @@ async function run() {
     srv = await startServer([]);
     console.log('[7/7] Server restarted after SIGKILL:', srv.stderr.trim());
 
-    const c2 = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'root', database: 'shop_e2e' });
+    const c2 = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: TEST_USER, password: TEST_PASSWORD, database: 'shop_e2e' });
     const [[recStock]] = await c2.query(`SELECT stock FROM products WHERE sku = 'SKU-1'`);
     const [[recOrders]] = await c2.query(`SELECT COUNT(*) AS c, SUM(total) AS sum_t FROM orders`);
     const [[recRb]] = await c2.query(`SELECT COUNT(*) AS c FROM orders WHERE idempotency_key = 'idem-rolled-back'`);
@@ -211,31 +216,66 @@ async function run() {
     assert.equal(recFt[0].sku, 'SKU-3', 'FULLTEXT index rebuilt on WAL recovery');
     await c2.end();
 
-    // 8. mysql_native_password authentication enforcement
+    // 8. Fail-closed startup & mysql_native_password enforcement
     srv.proc.kill('SIGTERM');
     await new Promise((r) => setTimeout(r, 200));
-    srv = await startServer(['--user', 'admin', '--password', 'test-secret-42']);
+
+    // 8a. Server MUST fail closed when credentials are absent or empty
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.BLOODDB_PASSWORD;
+    delete cleanEnv.BLOODDB_PASSWORD_FILE;
+    const noPw = spawnSync(BIN, ['--port', String(PORT), '--data', DATA_DIR], { env: cleanEnv, encoding: 'utf8' });
+    assert.notEqual(noPw.status, 0, 'server must refuse to start with missing password');
+    const emptyPw = spawnSync(BIN, ['--port', String(PORT), '--data', DATA_DIR], { env: { ...cleanEnv, BLOODDB_PASSWORD: '' }, encoding: 'utf8' });
+    assert.notEqual(emptyPw.status, 0, 'server must refuse to start with empty password');
+
+    // 8b. Start via --password-file (never logging the secret)
+    const pwFile = `${DATA_DIR}/test.pw`;
+    fs.writeFileSync(pwFile, 'test-secret-42\n', { mode: 0o600 });
+    srv = await startServer(['--user', 'admin', '--password-file', pwFile], { BLOODDB_PASSWORD: '' });
+    assert.ok(!srv.stderr.includes('test-secret-42'), 'server startup log must never contain password');
+
+    // 8c. Empty client password, wrong password, wrong username all rejected with 1045
+    let emptyClientErr = null;
+    try {
+      const cEmpty = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'admin', password: '' });
+      await cEmpty.end();
+    } catch (e) { emptyClientErr = e; }
+    assert.ok(emptyClientErr && emptyClientErr.errno === 1045, 'empty client password must fail with 1045');
+
     let badPwErr = null;
     try {
       const cBad = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'admin', password: 'wrong' });
       await cBad.end();
-    } catch (e) {
-      badPwErr = e;
-    }
+    } catch (e) { badPwErr = e; }
     assert.ok(badPwErr && badPwErr.errno === 1045, 'wrong password must fail with ER_ACCESS_DENIED_ERROR (1045)');
+
     let badUserErr = null;
     try {
       const cBadU = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'root', password: 'test-secret-42' });
       await cBadU.end();
-    } catch (e) {
-      badUserErr = e;
-    }
+    } catch (e) { badUserErr = e; }
     assert.ok(badUserErr && badUserErr.errno === 1045, 'wrong username must fail with ER_ACCESS_DENIED_ERROR (1045)');
+
+    // 8d. Valid credentials succeed
     const cAuth = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'admin', password: 'test-secret-42' });
     const [[authRow]] = await cAuth.query('SELECT 1 + 1 AS s');
     assert.equal(Number(authRow.s), 2);
     await cAuth.end();
-    console.log('[8/8] mysql_native_password authentication passed (1045 on bad creds, OK on valid creds)');
+
+    // 8e. Idle unauthenticated socket closed by 5s handshake timeout
+    const hsT0 = Date.now();
+    await new Promise((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port: PORT });
+      sock.resume();
+      sock.on('end', () => resolve());
+      sock.on('close', () => resolve());
+      sock.on('error', () => resolve());
+      setTimeout(() => { sock.destroy(); reject(new Error('handshake did not time out within 8s')); }, 8000);
+    });
+    const hsElapsed = Date.now() - hsT0;
+    assert.ok(hsElapsed >= 4500 && hsElapsed < 7500, `handshake timeout expected ~5s, got ${hsElapsed}ms`);
+    console.log(`[8/8] Fail-closed auth + --password-file + 1045 enforcement + handshake timeout (${hsElapsed}ms) passed`);
     console.log('ALL 8/8 E2E WIRE + AUTH + CRASH RECOVERY CHECKS PASSED! (recovered orders=41, sum_total=' + recOrders.sum_t + ')');
   } finally {
     try { srv.proc.kill('SIGTERM'); } catch {}

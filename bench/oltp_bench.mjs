@@ -56,7 +56,9 @@ function dirSizeKb(dir) {
 }
 
 async function run() {
-  const admin = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'root' });
+  const user = process.env.BLOODDB_USER || 'root';
+  const password = process.env.BLOODDB_PASSWORD || 'blooddb-bench-secret';
+  const admin = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user, password });
   await admin.query(`DROP DATABASE IF EXISTS ${DB}`);
   await admin.query(`CREATE DATABASE ${DB}`);
   await admin.end();
@@ -64,7 +66,8 @@ async function run() {
   const pool = mysql.createPool({
     host: '127.0.0.1',
     port: PORT,
-    user: 'root',
+    user,
+    password,
     database: DB,
     connectionLimit: 16,
   });

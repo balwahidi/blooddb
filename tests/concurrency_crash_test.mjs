@@ -12,10 +12,14 @@ const BIN = '/home/ubuntu/repos/blooddb/blooddb';
 const DATA_DIR = '/tmp/blooddb-stress-test';
 const PORT = 3347;
 
+const TEST_USER = process.env.BLOODDB_USER || 'root';
+const TEST_PASSWORD = process.env.BLOODDB_PASSWORD || 'blooddb-stress-secret';
+
 function startServer(extraArgs = []) {
   return new Promise((resolve, reject) => {
     const proc = spawn(BIN, ['--port', String(PORT), '--data', DATA_DIR, ...extraArgs], {
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, BLOODDB_USER: TEST_USER, BLOODDB_PASSWORD: TEST_PASSWORD },
     });
     let stderr = '';
     const timer = setTimeout(() => reject(new Error('Server start timeout: ' + stderr)), 10000);
@@ -37,7 +41,7 @@ async function run() {
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
   let srv = await startServer(['--workers', '16']);
   try {
-    const pool = mysql.createPool({ host: '127.0.0.1', port: PORT, user: 'root', connectionLimit: 16 });
+    const pool = mysql.createPool({ host: '127.0.0.1', port: PORT, user: TEST_USER, password: TEST_PASSWORD, connectionLimit: 16 });
     await pool.query('CREATE DATABASE stress_db');
     await pool.query('USE stress_db');
     await pool.query(`
@@ -115,7 +119,7 @@ async function run() {
     await new Promise((r) => setTimeout(r, 200));
     srv = await startServer(['--workers', '16']);
 
-    const c2 = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'root', database: 'stress_db' });
+    const c2 = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: TEST_USER, password: TEST_PASSWORD, database: 'stress_db' });
     const [[sum2]] = await c2.query('SELECT SUM(balance) AS s FROM accounts');
     const [[cnt2]] = await c2.query('SELECT COUNT(*) AS c FROM ledger');
     assert.equal(String(sum2.s), '1000.000', 'money conserved after SIGKILL #1');
@@ -139,7 +143,7 @@ async function run() {
     await new Promise((r) => setTimeout(r, 200));
     srv = await startServer(['--workers', '16']);
 
-    const c3 = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'root', database: 'stress_db' });
+    const c3 = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: TEST_USER, password: TEST_PASSWORD, database: 'stress_db' });
     const [[sum3]] = await c3.query('SELECT SUM(balance) AS s FROM accounts');
     const [[cnt3]] = await c3.query('SELECT COUNT(*) AS c FROM ledger');
     const [[nullMemos]] = await c3.query('SELECT COUNT(*) AS c FROM ledger WHERE memo IS NULL');

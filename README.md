@@ -22,19 +22,24 @@ The release build produces a self-contained ~1.1 MB native binary (`./blooddb`) 
 
 ## Run
 
+BloodDB **fails closed by default**, even on loopback: a non-empty `mysql_native_password` credential is required before the TCP listener will start. Configure credentials via environment variables or `--password-file` (preferred over `--password` so secrets are not exposed in process arguments).
+
 ```bash
-./blooddb --port 3307 --data ./blooddb-data --db app_db
+BLOODDB_USER=root BLOODDB_PASSWORD='your-strong-secret' \
+  ./blooddb --port 3307 --data ./blooddb-data --db app_db
 ```
 
 Options:
 - `--port <u16>` — TCP loopback port (default: `3307`)
-- `--data <dir>` — durable WAL data directory (default: `./blooddb-data`)
+- `--data <dir>` — durable WAL + snapshot data directory (default: `./blooddb-data`)
 - `--db <name>` — optional default database to pre-create on startup
-- `--user <name>` — MySQL username (default: `root`)
-- `--password <pw>` — optional `mysql_native_password` secret (default: empty)
+- `--user <name>` / `BLOODDB_USER` — MySQL username (default: `root`, must be non-empty)
+- `--password-file <path>` / `BLOODDB_PASSWORD_FILE` — read `mysql_native_password` secret from a file (trailing newlines trimmed)
+- `--password <pw>` / `BLOODDB_PASSWORD` — `mysql_native_password` secret (required; startup fails if absent or empty)
+- `--workers <n>` — bounded connection worker count (default: `32`, range `1..=256`)
 - `--no-fsync` — disable per-commit `fsync` (faster for ephemeral test fixtures; default is `fsync=on`)
 
-Connect with any standard MySQL / `mysql2` client (`host: 127.0.0.1`, `port: 3307`, `user: root`, empty password unless `--password` is set).
+Connect with any standard MySQL / `mysql2` client (`host: 127.0.0.1`, `port: 3307`, `user: root`, `password: <configured secret>`). Idle unauthenticated sockets are closed after a 5-second handshake timeout.
 
 ## Reproducible Tests & Benchmarks
 
