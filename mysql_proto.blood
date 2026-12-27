@@ -1502,9 +1502,12 @@ priv fn exec_stmt_with_lock_retry(
         let cp_deadline = std.sys.Clock.now() + 5_000_000_000u64
         let cp_backoff = 1
         while std.sys.Clock.now() < cp_deadline {
-            let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
-                if !eng.checkpoint_in_progress {
+            let draining_now = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+                if !eng.checkpoint_in_progress && eng.in_flight_wal_commits > 0u64 {
                     eng.checkpoint_draining = true
+                    true
+                } else {
+                    false
                 }
             }
             let cpid = run_decoupled_checkpoint(eng_shared, gc_sink, true)
@@ -1514,8 +1517,12 @@ priv fn exec_stmt_with_lock_retry(
                 }
                 return .Ok { affected_rows: 0u64, last_insert_id: cpid, info: "checkpoint=${cpid}" }
             }
-            std.sys.Clock.sleep(std.time.millis(cp_backoff))
-            if cp_backoff < 4 { cp_backoff = cp_backoff * 2 }
+            if draining_now {
+                std.sys.Clock.sleep(std.time.millis(1))
+            } else {
+                std.sys.Clock.sleep(std.time.millis(cp_backoff))
+                if cp_backoff < 4 { cp_backoff = cp_backoff * 2 }
+            }
         }
         let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
             eng.checkpoint_draining = false
@@ -1602,6 +1609,7 @@ priv fn run_decoupled_checkpoint(
         } else if eng.in_flight_wal_commits > 0u64 {
             Option.None
         } else if !gc_sink.reopen_and_wait() {
+            eng.checkpoint_draining = false
             Option.None
         } else {
             let pc_opt = Engine.prepare_pinned_checkpoint(mut eng, now_ns)
@@ -1620,7 +1628,12 @@ priv fn run_decoupled_checkpoint(
                         Option.Some(move pc)
                     }
                 }
-                .None => Option.None,
+                .None => {
+                    // Non-drain refusal (e.g. retention/pin pressure or marker failure):
+                    // clear drain gate immediately so writers are never blocked.
+                    eng.checkpoint_draining = false
+                    Option.None
+                }
             }
         }
     }
