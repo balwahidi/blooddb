@@ -195,8 +195,26 @@ function assertEq(actual, expected, label) {
     const [drRows] = await cA.query("SELECT id, n FROM iso_t ORDER BY id");
     assertEq(JSON.stringify(drRows.map((r) => [Number(r.id), Number(r.n)])), "[[2,20]]", "RR drop/recreate table_id isolation");
     await cA.query("ROLLBACK");
-    console.log("[9/9] RR table drop/recreate identity isolation passed");
-    console.log("ALL 9/9 REPEATABLE READ E2E CHECKS PASSED!");
+    console.log("[9/10] RR table drop/recreate identity isolation passed");
+
+    // 10. SELECT *, aliases, joins + own UPDATE/INSERT + ROLLBACK after concurrent ALTER TABLE ADD COLUMN
+    await cA.query("CREATE TABLE alt_t (id INT PRIMARY KEY, n INT)");
+    await cA.query("INSERT INTO alt_t VALUES (1, 0)");
+    await cA.query("BEGIN");
+    const [preAlt] = await cA.query("SELECT * FROM alt_t");
+    assertEq(preAlt.length, 1, "pre-ALTER SELECT * row count");
+    await cB.query("ALTER TABLE alt_t ADD COLUMN m INT");
+    await cA.query("UPDATE alt_t SET n = 9 WHERE id = 1");
+    await cA.query("INSERT INTO alt_t (id, n, m) VALUES (2, 10, 99)");
+    const [starRows] = await cA.query("SELECT * FROM alt_t ORDER BY id");
+    assertEq(JSON.stringify(starRows), JSON.stringify([{ id: 1, n: 9 }, { id: 2, n: 10 }]), "post-ALTER SELECT * aligns to snapshot schema");
+    const [aliasRows] = await cA.query("SELECT a.* FROM alt_t a JOIN alt_t b ON a.id = b.id ORDER BY a.id");
+    assertEq(JSON.stringify(aliasRows), JSON.stringify([{ id: 1, n: 9 }, { id: 2, n: 10 }]), "post-ALTER aliased JOIN SELECT a.*");
+    await cA.query("ROLLBACK");
+    const [afterRb] = await cB.query("SELECT * FROM alt_t ORDER BY id");
+    assertEq(JSON.stringify(afterRb), JSON.stringify([{ id: 1, n: 0, m: null }]), "post-ROLLBACK B sees original 3-col row");
+    console.log("[10/10] post-ALTER SELECT *, aliases, joins, INSERT/UPDATE, and ROLLBACK passed");
+    console.log("ALL 10/10 REPEATABLE READ E2E CHECKS PASSED!");
   } finally {
     if (cA) await cA.end().catch(() => {});
     if (cB) await cB.end().catch(() => {});

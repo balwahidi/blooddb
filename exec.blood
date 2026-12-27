@@ -2031,6 +2031,9 @@ pub fn prepare_commit_wal(mut eng: Engine, mut sess: Session) -> Result<Vec<u8>,
         sess.tx.reset()
         return .Err(.Err { code: 1021u16, sqlstate: "HY000", msg: "Transaction snapshot expired or cancelled under retention pressure; transaction rolled back" })
     }
+    // Terminal commit path: release the committing transaction's OWN read view before
+    // retention estimation so its own pin never self-blocks a bulk commit over the cap.
+    eng.release_tx_view(sess.tx.tx_id)
     let canon = canonicalize_tx_ops_with_autoinc(eng, sess.tx.ops.view_of())
     let est_ret = estimate_tx_retention_bytes(eng, canon.view_of())
     let tbl_growth = estimate_tx_table_growth(eng, canon.view_of())
@@ -2242,17 +2245,31 @@ priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) ->
             let op = sess.tx.ops[oi]
             if op.db == db_k && op.table == tbl_k && (op.table_id == 0u64 || op.table_id == scanned_table_id) {
                 let op_key = "${op.row_id}:${op.row_gen}"
+                let aligned_vals: Vec<Value> = if op.vals.len() == cols.len() {
+                    op.vals.clone()
+                } else if op.vals.len() > cols.len() {
+                    let av: Vec<Value> = Vec.with_capacity(cols.len())
+                    let ai: u64 = 0u64
+                    while ai < cols.len() { av.push(op.vals[ai].clone()); ai = ai + 1u64 }
+                    av
+                } else if op.vals.len() > 0u64 {
+                    let av = op.vals.clone()
+                    while av.len() < cols.len() { av.push(.Null) }
+                    av
+                } else {
+                    []
+                }
                 match op.kind {
                     .Insert => {
                         rid_to_idx.insert(op_key, out.len())
-                        out.push(LiveRow { row_id: op.row_id, row_gen: op.row_gen, vals: op.vals.clone() })
+                        out.push(LiveRow { row_id: op.row_id, row_gen: op.row_gen, vals: aligned_vals })
                     }
                     .Update => {
                         if rid_to_idx.lookup(op_key) is .Some(idx) {
-                            out[idx].vals = op.vals.clone()
+                            out[idx].vals = aligned_vals
                         } else {
                             rid_to_idx.insert(op_key, out.len())
-                            out.push(LiveRow { row_id: op.row_id, row_gen: op.row_gen, vals: op.vals.clone() })
+                            out.push(LiveRow { row_id: op.row_id, row_gen: op.row_gen, vals: aligned_vals })
                         }
                     }
                     .Delete => {
@@ -7172,6 +7189,25 @@ test "Repeatable Read autocommit=0, READ COMMITTED, unsupported levels, slot reu
         assert gp is .Err { code: 1021u16, .. }
         eng.page_store.pin_gate_count = 0u64
         assert execute_sql(mut eng, mut sa, "START TRANSACTION WITH CONSISTENT SNAPSHOT", []) is .Ok { .. }
+
+        // 6. Wildcard SELECT * after concurrent ALTER ADD COLUMN + own UPDATE aligns to snapshot schema (no crash)
+        assert execute_sql(mut eng, mut sb, "ALTER TABLE t ADD COLUMN extra INT", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "UPDATE t SET n = 555 WHERE id = 9", []) is .Ok { .. }
+        let ws = execute_sql(mut eng, mut sa, "SELECT * FROM t", [])
+        assert ws is .Rows { cols, rows } && cols.len() == 2u64 && rows.len() == 1u64 && rows[0].len() == 2u64 && rows[0][1] == .Int(555)
         assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
+
+        // 7. Committing transaction's own RR pin does not self-block a bulk commit over max_retained_bytes
+        eng.page_store.policy.max_retained_bytes = 1u64
+        assert execute_sql(mut eng, mut sa, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM t", []) is .Rows { .. }
+        assert execute_sql(mut eng, mut sa, "UPDATE t SET n = 777 WHERE id = 9", []) is .Ok { .. }
+        let prep = prepare_commit_wal(mut eng, mut sa)
+        assert prep is .Ok(_)
+        if prep is .Ok(wp) {
+            let _ = finalize_commit_apply(mut eng, mut sa, true, wp.len())
+        }
+        let post = execute_sql(mut eng, mut sa, "SELECT n FROM t WHERE id = 9", [])
+        assert post is .Rows { rows, .. } && rows[0][0] == .Int(777)
     }
 }
