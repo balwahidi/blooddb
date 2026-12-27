@@ -103,6 +103,11 @@ pub struct ActivePinMeta {
     pub label: str,
 }
 
+pub struct PinCancelSlot {
+    pub pin_id: u64,
+    pub flag: std.sync.Shared<std.sync.Mutex<bool>>,
+}
+
 pub struct PinnedTable {
     pub pin_id: u64,
     pub table_id: u64,
@@ -110,6 +115,7 @@ pub struct PinnedTable {
     pub row_count: u64,
     pub created_ns: u64,
     pub pages: Vec<std.sync.Shared<RowPage>>,
+    pub cancel_flag: std.sync.Shared<std.sync.Mutex<bool>>,
 }
 
 pub struct PageStoreStats {
@@ -127,6 +133,8 @@ pub struct PageStore {
     pub tables: Vec<TablePages>,
     pub retired: Vec<RetiredPage>,
     pub active_pins: Vec<ActivePinMeta>,
+    pub pin_cancel_flags: Vec<PinCancelSlot>,
+    pub pin_gate_count: u64,
     pub next_pin_id: u64,
     pub retained_bytes: u64,
     pub reserved_bytes: u64,
@@ -175,6 +183,8 @@ pub fn PageStore.new(policy: RetentionPolicy) -> PageStore {
         tables: Vec.new_linear(),
         retired: Vec.new_linear(),
         active_pins: [],
+        pin_cancel_flags: Vec.new_linear(),
+        pin_gate_count: 0u64,
         next_pin_id: 1u64,
         retained_bytes: 0u64,
         reserved_bytes: 0u64,
@@ -192,6 +202,9 @@ pub fn PageStore.release(move store: PageStore) {
     }
     Vec.drain_with(move store.retired) { move rp =>
         std.sync.Shared.release(move rp.page)
+    }
+    Vec.drain_with(move store.pin_cancel_flags) { move cs =>
+        std.sync.Shared.release_mutex(move cs.flag)
     }
 }
 
@@ -240,6 +253,18 @@ pub fn PageStore.reap_retired(mut store: PageStore) {
     store.retired = move kept
 }
 
+priv fn PageStore.signal_pin_cancelled(store: PageStore, pid: u64) {
+    let cv = store.pin_cancel_flags.view_linear()
+    let ci: u64 = 0u64
+    while ci < cv.len {
+        if cv[ci].pin_id == pid {
+            let _ = std.sync.Shared.with_mutex(cv[ci].flag) { mut fl => fl = true }
+            return
+        }
+        ci = ci + 1u64
+    }
+}
+
 // Mark any active pins older than max_snapshot_age_ms as cancelled.
 pub fn PageStore.expire_old_pins(mut store: PageStore, now_ns: u64) {
     let max_age_ns = store.policy.max_snapshot_age_ms * 1_000_000u64
@@ -249,6 +274,7 @@ pub fn PageStore.expire_old_pins(mut store: PageStore, now_ns: u64) {
         if !store.active_pins[i].cancelled && now_ns > store.active_pins[i].created_ns {
             if now_ns - store.active_pins[i].created_ns > max_age_ns {
                 store.active_pins[i].cancelled = true
+                store.signal_pin_cancelled(store.active_pins[i].pin_id)
             }
         }
         i = i + 1u64
@@ -260,6 +286,7 @@ pub fn PageStore.mark_oldest_pin_cancelled(mut store: PageStore) {
     while i < store.active_pins.len() {
         if !store.active_pins[i].cancelled {
             store.active_pins[i].cancelled = true
+            store.signal_pin_cancelled(store.active_pins[i].pin_id)
             return
         }
         i = i + 1u64
@@ -328,6 +355,9 @@ pub fn PageStore.pin_table(
     }
     let pid = store.next_pin_id
     store.next_pin_id = store.next_pin_id + 1u64
+    let flag = std.sync.Shared.new_mutex(false)
+    let flag_clone = std.sync.Shared.share(flag)
+    store.pin_cancel_flags.push_linear(PinCancelSlot { pin_id: pid, flag: move flag })
     store.active_pins.push(ActivePinMeta {
         pin_id: pid,
         created_ns: now_ns,
@@ -341,12 +371,14 @@ pub fn PageStore.pin_table(
         row_count: rc,
         created_ns: now_ns,
         pages: move pinned_pages,
+        cancel_flag: move flag_clone,
     })
 }
 
 pub fn PageStore.unpin_table(mut store: PageStore, move pinned: PinnedTable) {
     let pid = pinned.pin_id
     release_page_vec(move pinned.pages)
+    std.sync.Shared.release_mutex(move pinned.cancel_flag)
     let i: u64 = 0u64
     while i < store.active_pins.len() {
         if store.active_pins[i].pin_id == pid {
@@ -355,6 +387,15 @@ pub fn PageStore.unpin_table(mut store: PageStore, move pinned: PinnedTable) {
         }
         i = i + 1u64
     }
+    let kept_flags: Vec<PinCancelSlot> = Vec.new_linear()
+    Vec.drain_with(move store.pin_cancel_flags) { move cs =>
+        if cs.pin_id == pid {
+            std.sync.Shared.release_mutex(move cs.flag)
+        } else {
+            kept_flags.push_linear(move cs)
+        }
+    }
+    store.pin_cancel_flags = move kept_flags
     store.reap_retired()
 }
 
@@ -597,6 +638,22 @@ pub fn PageStore.estimate_row_page_bytes(store: PageStore, table_id: u64, row_id
     let p_idx = row_id / pr
     let pv = tv[table_id].pages.view_linear()
     if p_idx >= pv.len { return (p_idx, 0u64) }
+    let b = std.sync.Shared.with(pv[p_idx]) { pg => pg.approx_bytes }
+    (p_idx, b)
+}
+
+// Retained bytes for modifying row_id ONLY when its page is already pinned
+// (strong_count > 1). Returns 0 for unpinned pages that mutate in place.
+pub fn PageStore.estimate_row_page_shared_bytes(store: PageStore, table_id: u64, row_id: u64) -> (u64, u64) {
+    if table_id >= store.tables.len_linear() { return (0u64, 0u64) }
+    let tv = store.tables.view_linear()
+    if !tv[table_id].alive { return (0u64, 0u64) }
+    let pr = tv[table_id].page_rows
+    if pr == 0u64 { return (0u64, 0u64) }
+    let p_idx = row_id / pr
+    let pv = tv[table_id].pages.view_linear()
+    if p_idx >= pv.len { return (p_idx, 0u64) }
+    if std.sync.Shared.strong_count(pv[p_idx]) <= 1u64 { return (p_idx, 0u64) }
     let b = std.sync.Shared.with(pv[p_idx]) { pg => pg.approx_bytes }
     (p_idx, b)
 }
@@ -916,7 +973,7 @@ test "PageStore unpinned fast path mutates in place with zero COW copies" {
 }
 
 priv fn empty_pinned() -> PinnedTable {
-    PinnedTable { pin_id: 0u64, table_id: 0u64, page_rows: 1u64, row_count: 0u64, created_ns: 0u64, pages: Vec.new_linear() }
+    PinnedTable { pin_id: 0u64, table_id: 0u64, page_rows: 1u64, row_count: 0u64, created_ns: 0u64, pages: Vec.new_linear(), cancel_flag: std.sync.Shared.new_mutex(false) }
 }
 
 test "PageStore overlapping readers release out of order with exact snapshot totals and full cleanup" {

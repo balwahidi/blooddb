@@ -849,6 +849,7 @@ pub struct Session {
     pub next_stmt_id: u32,
     pub pending_retention_bytes: u64,
     pub pending_growth_bytes: u64,
+    pub pending_pin_gate: bool,
 }
 
 pub fn Session.new(conn_id: u64, default_db: str) -> Session {
@@ -868,6 +869,7 @@ pub fn Session.new(conn_id: u64, default_db: str) -> Session {
         next_stmt_id: 1u32,
         pending_retention_bytes: 0u64,
         pending_growth_bytes: 0u64,
+        pending_pin_gate: false,
     }
 }
 
@@ -903,10 +905,28 @@ pub struct Engine {
     pub wal_repair_failed: bool,
     pub page_store: PageStore,
     pub snap_deadline_ns: u64,
+    pub snap_cancel_flags: Vec<std.sync.Shared<std.sync.Mutex<bool>>>,
 }
 
 pub fn Engine.release(move eng: Engine) {
+    Vec.drain_with(move eng.snap_cancel_flags) { move fl =>
+        std.sync.Shared.release_mutex(move fl)
+    }
     eng.page_store.release()
+}
+
+pub fn Engine.is_snapshot_aborted(eng: Engine) -> bool needs { std.sys.Clock } {
+    if eng.snap_deadline_ns > 0u64 && std.sys.Clock.now() > eng.snap_deadline_ns {
+        return true
+    }
+    let fv = eng.snap_cancel_flags.view_linear()
+    let i: u64 = 0u64
+    while i < fv.len {
+        let c = std.sync.Shared.with_mutex(fv[i]) { fl => fl }
+        if c { return true }
+        i = i + 1u64
+    }
+    false
 }
 
 pub fn Engine.snapshot_path(eng: Engine) -> str {
@@ -946,6 +966,7 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         wal_repair_failed: false,
         page_store: PageStore.new(RetentionPolicy.default()),
         snap_deadline_ns: 0u64,
+        snap_cancel_flags: Vec.new_linear(),
     }
 }
 

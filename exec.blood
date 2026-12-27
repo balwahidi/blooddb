@@ -344,7 +344,31 @@ pub fn execute_stmt(
 
         .DropDb { name, if_exists } => {
             let k = ascii_to_lower(name)
-            if eng.dbs.remove(k) is .None {
+            let now_ns = std.sys.Clock.now()
+            if eng.dbs.remove(k) is .Some(d) {
+                let tkeys = d.tables.keys()
+                if log_wal {
+                    let total_extra: u64 = 0u64
+                    let ki: u64 = 0u64
+                    while ki < tkeys.len() {
+                        if d.tables.get_view(tkeys[ki]) is .Some(t) {
+                            total_extra = total_extra + eng.page_store.estimate_truncate_retained_bytes(t.page_table_id)
+                        }
+                        ki = ki + 1u64
+                    }
+                    if eng.page_store.preflight_retention(total_extra, now_ns) is .Err(_) {
+                        eng.dbs.insert(k.clone(), move d)
+                        return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded during DROP DATABASE" }
+                    }
+                }
+                let ki2: u64 = 0u64
+                while ki2 < tkeys.len() {
+                    if d.tables.get_view(tkeys[ki2]) is .Some(t) {
+                        eng.page_store.drop_table_committed(t.page_table_id, now_ns)
+                    }
+                    ki2 = ki2 + 1u64
+                }
+            } else {
                 if if_exists { return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" } }
                 return .Err { code: 1008u16, sqlstate: "HY000", msg: "Can't drop database '$name'; database doesn't exist" }
             }
@@ -1419,6 +1443,44 @@ pub struct PreparedDdl {
 // 0 -> 1 transition while an active transaction has buffered ops, WITHOUT
 // committing or flipping sess.autocommit yet so the server can run write-ahead
 // group commit first and flip sess.autocommit only on durable flush success.
+pub fn eval_set_var_bool(eng: Engine, sess: Session, expr: Expr, params: [Value]) -> bool needs { std.sys.Clock } {
+    let v = eval_expr(eng, sess, expr, EvalRow.empty(), params)
+    match expr {
+        .Col { name: kw, .. } => {
+            let up = ascii_to_upper(kw)
+            if up == "ON" || up == "TRUE" { true }
+            else if up == "OFF" || up == "FALSE" { false }
+            else { Value.is_truthy(v) }
+        }
+        _ => Value.is_truthy(v),
+    }
+}
+
+pub fn resolve_execute_sql(
+    eng: Engine,
+    sess: Session,
+    name: str,
+    using: [Expr],
+    params: [Value],
+) -> Result<(Stmt, str, Vec<Value>), ExecResult> needs { std.sys.Clock } {
+    let key = "__sql_prepare_${ascii_to_lower(name)}"
+    if sess.user_vars.get_view(key) is .Some(saved) {
+        let sql_text = Value.to_text(saved)
+        let inner_stmt = parse_sql(sql_text) catch { e => {
+            return .Err(.Err { code: 1064u16, sqlstate: "42000", msg: "SQL prepare parse error at ${e.pos}: ${e.msg}" })
+        } }
+        let exec_params: Vec<Value> = []
+        let ui: u64 = 0u64
+        while ui < using.len {
+            exec_params.push(eval_expr(eng, sess, using[ui], EvalRow.empty(), params))
+            ui = ui + 1u64
+        }
+        .Ok((inner_stmt, sql_text, move exec_params))
+    } else {
+        .Err(.Err { code: 1243u16, sqlstate: "HY000", msg: "Unknown prepared statement handler ($name)" })
+    }
+}
+
 pub fn apply_single_set_var(
     mut eng: Engine,
     mut sess: Session,
@@ -1492,9 +1554,24 @@ pub fn prepare_ddl_wal(
         }
         .DropDb { name, if_exists } => {
             let k = ascii_to_lower(name)
-            if !eng.dbs.contains(k) {
+            let total_extra: u64 = 0u64
+            if eng.dbs.get_view(k) is .Some(d) {
+                let tkeys = d.tables.keys()
+                let ki: u64 = 0u64
+                while ki < tkeys.len() {
+                    if d.tables.get_view(tkeys[ki]) is .Some(t) {
+                        total_extra = total_extra + eng.page_store.estimate_truncate_retained_bytes(t.page_table_id)
+                    }
+                    ki = ki + 1u64
+                }
+            } else {
                 if if_exists { return .Ok(.None) }
                 return .Err(.Err { code: 1008u16, sqlstate: "HY000", msg: "Can't drop database '$name'; database doesn't exist" })
+            }
+            if total_extra > 0u64 {
+                if eng.page_store.preflight_retention(total_extra, now_ns) is .Err(_) {
+                    return .Err(.Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded during DROP DATABASE" })
+                }
             }
             let db = if sess.current_db == k { "" } else { sess.current_db.clone() }
             let frame = wal_encode_ddl_frame(db, raw_sql)
@@ -1548,7 +1625,7 @@ pub fn prepare_ddl_wal(
                 if eng.dbs.get_view(target_db) is .Some(d) {
                     if d.tables.get_view(tbl_k) is .Some(t) {
                         exists = true
-                        total_extra = total_extra + eng.page_store.estimate_table_all_pages_bytes(t.page_table_id)
+                        total_extra = total_extra + eng.page_store.estimate_truncate_retained_bytes(t.page_table_id)
                     } else if d.views.contains(tbl_k) {
                         exists = true
                     }
@@ -1576,7 +1653,7 @@ pub fn prepare_ddl_wal(
             if eng.dbs.get_view(target_db) is .Some(d) {
                 if d.tables.get_view(tbl_k) is .Some(t) {
                     found = true
-                    extra = eng.page_store.estimate_table_all_pages_bytes(t.page_table_id)
+                    extra = eng.page_store.estimate_truncate_retained_bytes(t.page_table_id)
                 }
             }
             if !found {
@@ -1613,7 +1690,7 @@ pub fn prepare_ddl_wal(
                     while oi < ops.len() {
                         if ops[oi] is .AddColumn(cdef) {
                             if !t.col_map.contains(ascii_to_lower(cdef.name)) {
-                                extra = eng.page_store.estimate_table_all_pages_bytes(t.page_table_id)
+                                extra = eng.page_store.estimate_truncate_retained_bytes(t.page_table_id)
                             }
                         }
                         oi = oi + 1u64
@@ -1796,6 +1873,66 @@ priv fn estimate_tx_growth_bytes(canon: [TxOp]) -> u64 {
     g
 }
 
+priv fn estimate_tx_shared_retention_bytes(eng: Engine, canon: [TxOp]) -> u64 {
+    let seen_pages: Set<str> = Set.new()
+    let popped_free: Map<str, u64> = Map.new()
+    let appended_rows: Map<str, u64> = Map.new()
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < canon.len {
+        let op = canon[i]
+        if op.kind != .AutoInc {
+            if eng.dbs.get_view(op.db) is .Some(d) {
+                if d.tables.get_view(op.table) is .Some(t) {
+                    let ptid = t.page_table_id
+                    let tkey = "${ptid}"
+                    match op.kind {
+                        .Update | .Delete => {
+                            let (p_idx, p_bytes) = eng.page_store.estimate_row_page_shared_bytes(ptid, op.row_id)
+                            if p_bytes > 0u64 {
+                                let pkey = "${ptid}:${p_idx}"
+                                if seen_pages.insert(move pkey) { total = total + p_bytes }
+                            }
+                        }
+                        .Insert => {
+                            let used_free = popped_free.lookup(tkey) ?? 0u64
+                            let target_rid: u64 = if used_free < t.free_slots.len() {
+                                let idx = t.free_slots.len() - 1u64 - used_free
+                                popped_free.insert(tkey.clone(), used_free + 1u64)
+                                t.free_slots[idx]
+                            } else {
+                                let app = appended_rows.lookup(tkey) ?? 0u64
+                                appended_rows.insert(tkey.clone(), app + 1u64)
+                                eng.page_store.row_count(ptid) + app
+                            }
+                            let (p_idx, p_bytes) = eng.page_store.estimate_row_page_shared_bytes(ptid, target_rid)
+                            if p_bytes > 0u64 {
+                                let pkey = "${ptid}:${p_idx}"
+                                if seen_pages.insert(move pkey) { total = total + p_bytes }
+                            }
+                            if eng.in_flight_wal_commits > 0u64 {
+                                let fi: u64 = 0u64
+                                while fi < t.free_slots.len() {
+                                    let (fp_idx, fp_bytes) = eng.page_store.estimate_row_page_shared_bytes(ptid, t.free_slots[fi])
+                                    if fp_bytes > 0u64 {
+                                        let fpkey = "${ptid}:${fp_idx}"
+                                        if seen_pages.insert(move fpkey) { total = total + fp_bytes }
+                                    }
+                                    fi = fi + 1u64
+                                }
+                            }
+                        }
+                        .AutoInc => {}
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if total > 0u64 { total = total + eng.page_store.queued_growth_bytes }
+    total
+}
+
 pub fn prepare_commit_wal(mut eng: Engine, mut sess: Session) -> Result<Vec<u8>, ExecResult> needs { std.sys.Clock } {
     if !sess.tx.active || sess.tx.ops.len() == 0u64 {
         return .Ok([])
@@ -1811,11 +1948,29 @@ pub fn prepare_commit_wal(mut eng: Engine, mut sess: Session) -> Result<Vec<u8>,
         .Ok(reserved) => {
             sess.pending_retention_bytes = reserved
             sess.pending_growth_bytes = est_growth
+            sess.pending_pin_gate = false
             eng.page_store.add_queued_growth(est_growth)
         }
         .Err(_) => {
-            eng.locks.release_all(sess.tx.tx_id)
-            return .Err(.Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded; retry after active readers finish" })
+            // High-budget write exceeding max_retained_bytes (e.g. idle >64 MiB bulk update):
+            // reserve only for pages ALREADY pinned and gate new outside-mutex pins until
+            // this commit publishes so unpinned pages mutate in place safely.
+            let gated_ok = false
+            if est_ret > eng.page_store.policy.max_retained_bytes {
+                let shared_ret = estimate_tx_shared_retention_bytes(eng, canon.view_of())
+                if eng.page_store.reserve_retention(shared_ret, now_ns) is .Ok(reserved) {
+                    sess.pending_retention_bytes = reserved
+                    sess.pending_growth_bytes = est_growth
+                    sess.pending_pin_gate = true
+                    eng.page_store.pin_gate_count = eng.page_store.pin_gate_count + 1u64
+                    eng.page_store.add_queued_growth(est_growth)
+                    gated_ok = true
+                }
+            }
+            if !gated_ok {
+                eng.locks.release_all(sess.tx.tx_id)
+                return .Err(.Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded; retry after active readers finish" })
+            }
         }
     }
     if eng.wal_path.is_empty() {
@@ -1839,6 +1994,12 @@ pub fn finalize_commit_apply(mut eng: Engine, mut sess: Session, flush_ok: bool,
     if sess.pending_growth_bytes > 0u64 {
         eng.page_store.release_queued_growth(sess.pending_growth_bytes)
         sess.pending_growth_bytes = 0u64
+    }
+    if sess.pending_pin_gate {
+        if eng.page_store.pin_gate_count > 0u64 {
+            eng.page_store.pin_gate_count = eng.page_store.pin_gate_count - 1u64
+        }
+        sess.pending_pin_gate = false
     }
     if flushed_bytes > 0u64 && eng.in_flight_wal_commits > 0u64 {
         eng.in_flight_wal_commits = eng.in_flight_wal_commits - 1u64
@@ -1869,7 +2030,7 @@ pub struct LiveRow {
     pub vals: Vec<Value>,
 }
 
-priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) -> Option<(Vec<ColDef>, Vec<LiveRow>)> {
+priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
     if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
             let cols = t.cols.clone()
@@ -1882,6 +2043,9 @@ priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) ->
                 let seen: u64 = 0u64
                 let pi: u64 = 0u64
                 while pi < pv.len && seen < rc {
+                    if (pi & 7u64) == 0u64 && eng.is_snapshot_aborted() {
+                        return .Some((cols, []))
+                    }
                     std.sync.Shared.with(pv[pi]) { pg =>
                         let si: u64 = 0u64
                         while si < pg.slots.len() && seen < rc {
@@ -3391,6 +3555,7 @@ priv fn run_select_joined_scoped(
     if sel.where_expr is .Some(w) {
         let i: u64 = 0u64
         while i < working.len() {
+            if (i & 255u64) == 0u64 && eng.is_snapshot_aborted() { return ([], []) }
             let v = eval_expr(eng, sess, w, working[i].eval_row, params)
             if Value.is_truthy(v) {
                 filtered.push(working[i].clone())
@@ -3424,6 +3589,7 @@ priv fn run_select_joined_scoped(
 
         let ri: u64 = 0u64
         while ri < filtered.len() {
+            if (ri & 255u64) == 0u64 && eng.is_snapshot_aborted() { return ([], []) }
             let gvals: Vec<Value> = []
             let gi: u64 = 0u64
             while gi < sel.group_by.len() {
@@ -3552,6 +3718,7 @@ priv fn run_select_joined_scoped(
         let sort_keys: Vec<Vec<Value>> = []
         let i: u64 = 0u64
         while i < proj_rows.len() {
+            if (i & 255u64) == 0u64 && eng.is_snapshot_aborted() { return ([], []) }
             let kv: Vec<Value> = []
             let oi: u64 = 0u64
             while oi < sel.order_by.len() {
@@ -3564,11 +3731,21 @@ priv fn run_select_joined_scoped(
                         Value.Int(pos)
                     }
                 } else {
-                    let v1 = eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
-                    if Value.is_null(v1) && !has_agg && i < filtered.len() {
-                        eval_expr(eng, sess, oe, filtered[i].eval_row, params)
+                    let use_src_first = !has_agg && i < filtered.len() && !(oe is .Col { .. })
+                    if use_src_first {
+                        let v_src = eval_expr(eng, sess, oe, filtered[i].eval_row, params)
+                        if Value.is_null(v_src) {
+                            eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
+                        } else {
+                            v_src
+                        }
                     } else {
-                        v1
+                        let v1 = eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
+                        if Value.is_null(v1) && !has_agg && i < filtered.len() {
+                            eval_expr(eng, sess, oe, filtered[i].eval_row, params)
+                        } else {
+                            v1
+                        }
                     }
                 }
                 kv.push(move v)
@@ -3577,7 +3754,7 @@ priv fn run_select_joined_scoped(
             sort_keys.push(move kv)
             i = i + 1u64
         }
-        sort_joined_rows(mut proj_rows, mut sort_keys, sel.order_by)
+        sort_joined_rows(eng, mut proj_rows, mut sort_keys, sel.order_by)
     }
 
     // 7. UNION / UNION ALL
@@ -3630,10 +3807,11 @@ priv fn run_select_joined_scoped(
     (proj_cols, proj_rows)
 }
 
-priv fn sort_joined_rows(mut rows: Vec<JoinedRow>, mut keys: Vec<Vec<Value>>, order_by: [OrderItem]) {
+priv fn sort_joined_rows(eng: Engine, mut rows: Vec<JoinedRow>, mut keys: Vec<Vec<Value>>, order_by: [OrderItem]) needs { std.sys.Clock } {
     let n = rows.len()
     let i: u64 = 1u64
     while i < n {
+        if (i & 255u64) == 0u64 && eng.is_snapshot_aborted() { return }
         let j = i
         while j > 0u64 && compare_sort_keys(keys[j - 1u64], keys[j], order_by) == Ordering.Greater {
             let tmp_r = rows[j - 1u64].clone()
@@ -4166,6 +4344,7 @@ priv fn exec_join(
         let left_null = if left.len > 0u64 { make_null_pad(left[0]) } else { JoinedRow { eval_row: EvalRow.empty(), targets: [] } }
         let ri: u64 = 0u64
         while ri < right.len {
+            if (ri & 255u64) == 0u64 && eng.is_snapshot_aborted() { return [] }
             let matched = false
             let li: u64 = 0u64
             while li < left.len {
@@ -4187,6 +4366,7 @@ priv fn exec_join(
     let right_null = if right.len > 0u64 { make_null_pad(right[0]) } else { JoinedRow { eval_row: EvalRow.empty(), targets: [] } }
     let li: u64 = 0u64
     while li < left.len {
+        if (li & 255u64) == 0u64 && eng.is_snapshot_aborted() { return [] }
         let matched = false
         let ri: u64 = 0u64
         while ri < right.len {
@@ -4852,7 +5032,7 @@ priv fn find_duplicate_row(
     .None
 }
 
-priv fn get_visible_row_vals(eng: Engine, sess: Session, db_k: str, tbl_k: str, target_rid: u64) -> Option<Vec<Value>> {
+priv fn get_visible_row_vals(eng: Engine, sess: Session, db_k: str, tbl_k: str, target_rid: u64) -> Option<Vec<Value>> needs { std.sys.Clock } {
     if scan_table_visible(eng, sess, db_k, tbl_k) is .Some((_, lrows)) {
         let i: u64 = 0u64
         while i < lrows.len() {
@@ -4913,7 +5093,7 @@ priv fn check_fk_parents(
     tcols: [ColDef],
     fks: [ForeignKeyDef],
     vals: [Value],
-) -> Result<(), str> {
+) -> Result<(), str> needs { std.sys.Clock } {
     let fi: u64 = 0u64
     while fi < fks.len {
         let fk = fks[fi]
@@ -5204,11 +5384,23 @@ priv fn expr_has_subquery_or_ft(e: Expr) -> bool {
         }
         .InSubquery { .. } => true,
         .Like { expr, pattern, .. } => expr_has_subquery_or_ft(expr) || expr_has_subquery_or_ft(pattern),
-        .Func { args, .. } => {
+        .Func { args, over, .. } => {
             let i: u64 = 0u64
             while i < args.len() {
                 if expr_has_subquery_or_ft(args[i]) { return true }
                 i = i + 1u64
+            }
+            if over is .Some(ws) {
+                let pi: u64 = 0u64
+                while pi < ws.partition_by.len() {
+                    if expr_has_subquery_or_ft(ws.partition_by[pi]) { return true }
+                    pi = pi + 1u64
+                }
+                let oi: u64 = 0u64
+                while oi < ws.order_by.len() {
+                    if expr_has_subquery_or_ft(ws.order_by[oi].expr) { return true }
+                    oi = oi + 1u64
+                }
             }
             false
         }
@@ -5255,6 +5447,7 @@ priv fn collect_factor_tables(
             if !collect_factor_tables(left, sess, mut out) { return false }
             let ji: u64 = 0u64
             while ji < joins.len() {
+                if joins[ji].on_expr is .Some(oe) && expr_has_subquery_or_ft(oe) { return false }
                 if !collect_factor_tables(joins[ji].right, sess, mut out) { return false }
                 ji = ji + 1u64
             }
@@ -5330,7 +5523,7 @@ pub fn try_pin_select_snapshot(
     params: [Value],
     now_ns: u64,
 ) -> Result<Option<PinnedSelectSnapshot>, ExecResult> needs { std.sys.Clock } {
-    if sess.tx.active || sel.lock_mode != .None || sel.ctes.len() > 0u64 || sel.union_next is .Some(_) {
+    if sess.tx.active || sel.lock_mode != .None || sel.ctes.len() > 0u64 || sel.union_next is .Some(_) || eng.page_store.pin_gate_count > 0u64 {
         return .Ok(.None)
     }
     let from_tf = match sel.from {
@@ -5344,6 +5537,18 @@ pub fn try_pin_select_snapshot(
     }
     if sel.where_expr is .Some(we) && expr_has_subquery_or_ft(we) { return .Ok(.None) }
     if sel.having is .Some(hv) && expr_has_subquery_or_ft(hv) { return .Ok(.None) }
+    let gi: u64 = 0u64
+    while gi < sel.group_by.len() {
+        if expr_has_subquery_or_ft(sel.group_by[gi]) { return .Ok(.None) }
+        gi = gi + 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < sel.order_by.len() {
+        if expr_has_subquery_or_ft(sel.order_by[oi].expr) { return .Ok(.None) }
+        oi = oi + 1u64
+    }
+    if sel.limit is .Some(lm) && expr_has_subquery_or_ft(lm) { return .Ok(.None) }
+    if sel.offset is .Some(of) && expr_has_subquery_or_ft(of) { return .Ok(.None) }
 
     let tbls: Vec<(str, str)> = []
     if !collect_factor_tables(from_tf, sess, mut tbls) { return .Ok(.None) }
@@ -5399,6 +5604,7 @@ pub fn try_pin_select_snapshot(
                 if dl > 0u64 && (snap_eng.snap_deadline_ns == 0u64 || dl < snap_eng.snap_deadline_ns) {
                     snap_eng.snap_deadline_ns = dl
                 }
+                snap_eng.snap_cancel_flags.push_linear(std.sync.Shared.share(pinned.cancel_flag))
                 let snap_ptid = snap_eng.page_store.attach_pinned_pages(pinned)
                 snap_eng.ensure_db(db_k)
                 if snap_eng.dbs.remove(db_k) is .Some(sd) {
@@ -5438,10 +5644,14 @@ pub fn exec_select_on_snapshot(
     sel: SelectStmt,
     params: [Value],
 ) -> ExecResult needs { std.sys.Clock } {
-    if snap.snap_eng.snap_deadline_ns > 0u64 && std.sys.Clock.now() > snap.snap_eng.snap_deadline_ns {
-        return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot expired under max_snapshot_age_ms" }
+    if snap.snap_eng.is_snapshot_aborted() {
+        return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" }
     }
-    exec_select(mut snap.snap_eng, mut sess, sel, params)
+    let r = exec_select(mut snap.snap_eng, mut sess, sel, params)
+    if snap.snap_eng.is_snapshot_aborted() {
+        return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" }
+    }
+    r
 }
 
 pub fn release_select_snapshot(mut eng: Engine, move snap: PinnedSelectSnapshot) {
@@ -6416,6 +6626,182 @@ test "outside-mutex snapshot observes cancellation and age expiry via release_se
         assert r2 is .Err { code: 1021u16, .. }
         let chk2 = release_select_snapshot_checked(mut eng, move snap2, t0 + 10_000_000u64)
         assert chk2 is .Err(.Err { code: 1021u16, .. })
+        assert eng.page_store.active_pins.len() == 0u64
+        assert eng.page_store.retained_bytes == 0u64
+    }
+}
+
+test "DROP DATABASE preflights pinned retention and drops all PageStore tables without leak" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_dropdb", true)
+        defer eng.release()
+        let sw = Session.new(1u64, "default")
+        let sr = Session.new(2u64, "default")
+        assert execute_sql(mut eng, mut sw, "CREATE DATABASE tmpdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sw, "USE tmpdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sr, "USE tmpdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sw, "CREATE TABLE t1 (id INT PRIMARY KEY, body TEXT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sw, "CREATE TABLE t2 (id INT PRIMARY KEY, body TEXT)", []) is .Ok { .. }
+        let body = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let i: i64 = 1
+        while i <= 20 {
+            assert execute_sql(mut eng, mut sw, "INSERT INTO t1 VALUES (?, ?)", [Value.Int(i), Value.Text(body.clone())]) is .Ok { .. }
+            assert execute_sql(mut eng, mut sw, "INSERT INTO t2 VALUES (?, ?)", [Value.Int(i), Value.Text(body.clone())]) is .Ok { .. }
+            i = i + 1
+        }
+        let pt1: u64 = 0u64
+        let pt2: u64 = 0u64
+        if eng.dbs.get_view("tmpdb") is .Some(d) {
+            if d.tables.get_view("t1") is .Some(t) { pt1 = t.page_table_id }
+            if d.tables.get_view("t2") is .Some(t) { pt2 = t.page_table_id }
+        }
+        let sel_stmt = parse_sql("SELECT COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id") catch { _ => Stmt.Noop }
+        let sel = match sel_stmt { .Select(s) => s, _ => { assert false; return } }
+        let snap_opt = match try_pin_select_snapshot(mut eng, sr, sel, [], std.sys.Clock.now()) {
+            .Ok(o) => o, .Err(_) => { assert false; return }
+        }
+        let snap = match move snap_opt { .Some(sp) => sp, .None => { assert false; return } }
+
+        // Tight cap blocks DROP DATABASE while pinned and preserves database + tables intact.
+        eng.page_store.policy.max_retained_bytes = 64u64
+        assert execute_sql(mut eng, mut sw, "DROP DATABASE tmpdb", []) is .Err { code: 1021u16, .. }
+        assert eng.dbs.contains("tmpdb")
+
+        // Release pin -> DROP DATABASE succeeds and marks every PageStore table dead (0 retained).
+        let _ = release_select_snapshot_checked(mut eng, move snap, std.sys.Clock.now())
+        assert execute_sql(mut eng, mut sw, "DROP DATABASE tmpdb", []) is .Ok { .. }
+        assert !eng.dbs.contains("tmpdb")
+        assert !eng.page_store.tables.view_linear()[pt1].alive
+        assert !eng.page_store.tables.view_linear()[pt2].alive
+        assert eng.page_store.retained_bytes == 0u64
+    }
+}
+
+test "idle bulk writes and DDL exceeding max_retained_bytes succeed with pin gating" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_idle_cap", true)
+        defer eng.release()
+        let sw = Session.new(1u64, "default")
+        let sr = Session.new(2u64, "default")
+        assert execute_sql(mut eng, mut sw, "CREATE TABLE big (id INT PRIMARY KEY, body TEXT)", []) is .Ok { .. }
+        let body = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let i: i64 = 1
+        while i <= 48 {
+            assert execute_sql(mut eng, mut sw, "INSERT INTO big VALUES (?, ?)", [Value.Int(i), Value.Text(body.clone())]) is .Ok { .. }
+            i = i + 1
+        }
+        let ptid: u64 = 0u64
+        if eng.dbs.get_view("default") is .Some(d) {
+            if d.tables.get_view("big") is .Some(t) { ptid = t.page_table_id }
+        }
+        let total_b = eng.page_store.estimate_table_all_pages_bytes(ptid)
+        assert total_b > 2048u64
+        // Cap is far smaller than the table size (simulates >64 MiB table under 64 MiB cap).
+        eng.page_store.policy.max_retained_bytes = total_b / 3u64
+
+        // 1. Idle bulk UPDATE exceeding cap engages pin_gate_count during WAL window & succeeds.
+        assert execute_sql(mut eng, mut sw, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sw, "UPDATE big SET body = 'updated-body-payload-0123456789abcdef'", []) is .Ok { .. }
+        let prep = prepare_commit_wal(mut eng, mut sw)
+        assert prep is .Ok(_)
+        assert sw.pending_pin_gate
+        assert eng.page_store.pin_gate_count == 1u64
+        // While pin_gate_count > 0, new outside-mutex snapshot pin cleanly falls back to mutex (.Ok(.None)).
+        let sel_stmt = parse_sql("SELECT COUNT(*) FROM big") catch { _ => Stmt.Noop }
+        let sel = match sel_stmt { .Select(s) => s, _ => { assert false; return } }
+        let gated_pin = try_pin_select_snapshot(mut eng, sr, sel, [], std.sys.Clock.now())
+        match move gated_pin {
+            .Ok(.None) => {}
+            .Ok(.Some(sp)) => { let _ = release_select_snapshot_checked(mut eng, move sp, std.sys.Clock.now()); assert false }
+            .Err(_) => { assert false }
+        }
+        let flen: u64 = match prep { .Ok(f) => f.len(), .Err(_) => 0u64 }
+        assert finalize_commit_apply(mut eng, mut sw, true, flen) is .Ok { .. }
+        assert eng.page_store.pin_gate_count == 0u64
+        assert eng.page_store.retained_bytes == 0u64
+
+        // 2. Idle ALTER TABLE ADD COLUMN, TRUNCATE TABLE, and DROP TABLE on >cap table succeed.
+        assert execute_sql(mut eng, mut sw, "ALTER TABLE big ADD COLUMN n INT", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sw, "TRUNCATE TABLE big", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sw, "DROP TABLE big", []) is .Ok { .. }
+    }
+}
+
+test "snapshot routing excludes subqueries in ORDER BY, GROUP BY, LIMIT, window, and grouped JOIN ON" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_snap_subq", true)
+        defer eng.release()
+        let sw = Session.new(1u64, "default")
+        let sr = Session.new(2u64, "default")
+        assert execute_sql(mut eng, mut sw, "CREATE TABLE a (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sw, "CREATE TABLE b (id INT PRIMARY KEY, w INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sw, "INSERT INTO a VALUES (1, 10), (2, 20)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sw, "INSERT INTO b VALUES (1, 200), (2, 100)", []) is .Ok { .. }
+
+        let queries = [
+            "SELECT id FROM a ORDER BY (SELECT w FROM b WHERE b.id = a.id)",
+            "SELECT id FROM a GROUP BY (SELECT w FROM b WHERE b.id = a.id)",
+            "SELECT id FROM a LIMIT (SELECT COUNT(*) FROM b)",
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY (SELECT w FROM b WHERE b.id = a.id)) FROM a",
+        ]
+        let qi: u64 = 0u64
+        while qi < queries.len() {
+            let st = parse_sql(queries[qi]) catch { _ => Stmt.Noop }
+            let sel = match st { .Select(s) => s, _ => { assert false; return } }
+            let pr = try_pin_select_snapshot(mut eng, sr, sel, [], std.sys.Clock.now())
+            match move pr {
+                .Ok(.None) => {}
+                .Ok(.Some(sp)) => { let _ = release_select_snapshot_checked(mut eng, move sp, std.sys.Clock.now()); assert false }
+                .Err(_) => { assert false }
+            }
+            qi = qi + 1u64
+        }
+
+        // Verify ORDER BY correlated subquery returns exact sorted order (2 then 1).
+        let res = execute_sql(mut eng, mut sr, "SELECT id FROM a ORDER BY (SELECT w FROM b WHERE b.id = a.id)", [])
+        match res {
+            .Rows { rows, .. } => {
+                assert rows.len() == 2u64
+                assert Value.as_i64(rows[0][0]) == .Some(2)
+                assert Value.as_i64(rows[1][0]) == .Some(1)
+            }
+            _ => { assert false }
+        }
+    }
+}
+
+test "mid-query shared cancellation aborts active outside-mutex sort/group/join under pressure" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_midq_cancel", true)
+        defer eng.release()
+        let sw = Session.new(1u64, "default")
+        let sr = Session.new(2u64, "default")
+        assert execute_sql(mut eng, mut sw, "CREATE TABLE t (id INT PRIMARY KEY, grp INT, v INT)", []) is .Ok { .. }
+        let i: i64 = 1
+        while i <= 600 {
+            assert execute_sql(mut eng, mut sw, "INSERT INTO t VALUES (?, ?, ?)", [Value.Int(i), Value.Int(i % 17), Value.Int(601 - i)]) is .Ok { .. }
+            i = i + 1
+        }
+        let sel_stmt = parse_sql("SELECT grp, SUM(v) FROM t GROUP BY grp ORDER BY grp") catch { _ => Stmt.Noop }
+        let sel = match sel_stmt { .Select(s) => s, _ => { assert false; return } }
+        let snap_opt = match try_pin_select_snapshot(mut eng, sr, sel, [], std.sys.Clock.now()) {
+            .Ok(o) => o, .Err(_) => { assert false; return }
+        }
+        let snap = match move snap_opt { .Some(sp) => sp, .None => { assert false; return } }
+
+        // Writer updates a row (creating retained COW page) and triggers pressure cancellation
+        // on the live PageStore -> shared cancel_flag becomes true immediately in snap_eng!
+        assert execute_sql(mut eng, mut sw, "UPDATE t SET v = 999 WHERE id = 1", []) is .Ok { .. }
+        assert eng.page_store.retained_bytes > 0u64
+        assert !snap.snap_eng.is_snapshot_aborted()
+        eng.page_store.mark_oldest_pin_cancelled()
+        assert snap.snap_eng.is_snapshot_aborted()
+
+        // Active snapshot query observes shared cancel_flag and aborts with 1021!
+        let r = exec_select_on_snapshot(mut snap, mut sr, sel, [])
+        assert r is .Err { code: 1021u16, .. }
+        let chk = release_select_snapshot_checked(mut eng, move snap, std.sys.Clock.now())
+        assert chk is .Err(.Err { code: 1021u16, .. })
         assert eng.page_store.active_pins.len() == 0u64
         assert eng.page_store.retained_bytes == 0u64
     }
