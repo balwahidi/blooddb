@@ -122,7 +122,8 @@ priv fn is_clause_kw(s: str) -> bool {
     u == "LIMIT" || u == "OFFSET" || u == "JOIN" || u == "INNER" || u == "LEFT" ||
     u == "RIGHT" || u == "CROSS" || u == "STRAIGHT_JOIN" || u == "ON" || u == "USING" ||
     u == "SET" || u == "VALUES" || u == "UNION" || u == "FOR" || u == "LOCK" ||
-    u == "INTO" || u == "AS" || u == "THEN" || u == "ELSE" || u == "END" || u == "WHEN"
+    u == "INTO" || u == "AS" || u == "THEN" || u == "ELSE" || u == "END" || u == "WHEN" ||
+    u == "USE" || u == "FORCE" || u == "IGNORE"
 }
 
 priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { ParseError } {
@@ -204,6 +205,43 @@ priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         let _ = p.eat_kw("SAVEPOINT")
         let sp = p.parse_ident()?
         return .ReleaseSavepoint(sp)
+    }
+    if kw == "SIGNAL" {
+        let action = p.parse_trigger_signal()?
+        if action is .Signal { sqlstate, message, mysql_errno } {
+            return .TriggerSignalPart { sqlstate, message, mysql_errno }
+        }
+        return .Noop
+    }
+    if kw == "END" {
+        p.advance()
+        let _ = p.eat_kw("IF")
+        return .TriggerEndPart
+    }
+    if kw == "PREPARE" {
+        p.advance()
+        let name = p.parse_ident()?
+        p.expect_kw("FROM")?
+        let expr = p.parse_expr()?
+        return .PrepareSql { name, expr }
+    }
+    if kw == "EXECUTE" {
+        p.advance()
+        let name = p.parse_ident()?
+        let using: Vec<Expr> = []
+        if p.eat_kw("USING") {
+            loop {
+                using.push(p.parse_expr()?)
+                if !p.eat_kind(.Comma) { break }
+            }
+        }
+        return .ExecuteSql { name, using }
+    }
+    if kw == "DEALLOCATE" || kw == "DROP" {
+        p.advance()
+        p.expect_kw("PREPARE")?
+        let name = p.parse_ident()?
+        return .DeallocatePrepare { name }
     }
     if kw == "SET" {
         return p.parse_set_stmt()?
@@ -333,6 +371,97 @@ priv fn Parser.parse_show_stmt(mut p: Parser) -> Stmt fails { ParseError } {
 
 // ─── CREATE / DROP / ALTER ────────────────────────────────────────────────────
 
+priv fn Parser.parse_trigger_signal(mut p: Parser) -> TriggerAction fails { ParseError } {
+    p.expect_kw("SIGNAL")?
+    p.expect_kw("SQLSTATE")?
+    let sqlstate_t = p.advance()
+    if sqlstate_t.kind != .Str && sqlstate_t.kind != .Ident && sqlstate_t.kind != .IntLit {
+        fail ParseError { msg: "Expected SQLSTATE string in trigger SIGNAL", pos: sqlstate_t.pos }
+    }
+    let sqlstate = sqlstate_t.text
+    let message = ""
+    let mysql_errno: u16 = 0u16
+    if p.eat_kw("SET") {
+        loop {
+            let key = ascii_to_upper(p.parse_ident()?)
+            p.expect_kind(.Eq, "=")?
+            let v = p.parse_expr()?
+            if key == "MESSAGE_TEXT" {
+                match v {
+                    .Lit(.Text(s)) => message = s.clone(),
+                    .Lit(other) => message = Value.to_text(other),
+                    _ => {
+                        let t = p.peek()
+                        fail ParseError { msg: "MESSAGE_TEXT must be a literal in trigger SIGNAL", pos: t.pos }
+                    }
+                }
+            } else if key == "MYSQL_ERRNO" {
+                match v {
+                    .Lit(.Int(n)) => if n >= 0 && n < 65536 { mysql_errno = n.to_u16() },
+                    _ => {
+                        let t = p.peek()
+                        fail ParseError { msg: "MYSQL_ERRNO must be an integer literal in trigger SIGNAL", pos: t.pos }
+                    }
+                }
+            }
+            if !p.eat_kind(.Comma) { break }
+        }
+    }
+    .Signal { sqlstate, message, mysql_errno }
+}
+
+priv fn trigger_new_null_parts(e: Expr) -> Option<(str, bool)> {
+    if e is .IsNull { expr, negated } {
+        if expr is .Col { table, name } {
+            if table.is_empty() || ascii_to_lower(table) == "new" {
+                return .Some((ascii_to_lower(name), negated))
+            }
+        }
+    }
+    .None
+}
+
+priv fn Parser.parse_trigger_action(mut p: Parser) -> TriggerAction fails { ParseError } {
+    if p.eat_kw("BEGIN") {
+        if p.eat_kw("IF") {
+            let cond = p.parse_expr()?
+            let parts = trigger_new_null_parts(cond)
+            if parts is .None {
+                let t = p.peek()
+                fail ParseError { msg: "Only IF NEW.<column> IS [NOT] NULL trigger conditions are supported", pos: t.pos }
+            }
+            let (cond_col, cond_negated) = parts ?? ("", false)
+            p.expect_kw("THEN")?
+            if p.peek().kind == .Eof || p.peek().kind == .Semi {
+                return .PartialNewNull { col: cond_col, negated: cond_negated }
+            }
+            let sig = p.parse_trigger_signal()?
+            if sig is .Signal { sqlstate, message, mysql_errno } {
+                let _ = p.eat_kind(.Semi)
+                if p.peek().kind == .Eof {
+                    return .PartialIfNewNullSignal { col: cond_col, negated: cond_negated, sqlstate, message, mysql_errno }
+                }
+                p.expect_kw("END")?
+                p.expect_kw("IF")?
+                let _ = p.eat_kind(.Semi)
+                p.expect_kw("END")?
+                return .IfNewNullSignal { col: cond_col, negated: cond_negated, sqlstate, message, mysql_errno }
+            }
+            let t = p.peek()
+            fail ParseError { msg: "Unsupported conditional trigger signal", pos: t.pos }
+        }
+        let action = p.parse_trigger_signal()?
+        let _ = p.eat_kind(.Semi)
+        p.expect_kw("END")?
+        return action
+    }
+    if p.is_kw("SIGNAL") {
+        return p.parse_trigger_signal()?
+    }
+    let t = p.peek()
+    fail ParseError { msg: "Unsupported trigger body starting with '${t.text}'", pos: t.pos }
+}
+
 priv fn Parser.parse_create_stmt(mut p: Parser) -> Stmt fails { ParseError } {
     p.advance() // CREATE
     let replace = false
@@ -376,6 +505,34 @@ priv fn Parser.parse_create_stmt(mut p: Parser) -> Stmt fails { ParseError } {
             p.advance()
         }
         return .CreateTable { db: dt.0, name: dt.1, if_not_exists, temporary, cols, indexes, foreign_keys, select_as }
+    }
+    if p.eat_kw("TRIGGER") {
+        let name = p.parse_ident()?
+        let timing = if p.eat_kw("BEFORE") {
+            TriggerTiming.Before
+        } else if p.eat_kw("AFTER") {
+            TriggerTiming.After
+        } else {
+            let t = p.peek()
+            fail ParseError { msg: "Expected BEFORE or AFTER in CREATE TRIGGER", pos: t.pos }
+        }
+        let event = if p.eat_kw("INSERT") {
+            TriggerEvent.Insert
+        } else if p.eat_kw("UPDATE") {
+            TriggerEvent.Update
+        } else if p.eat_kw("DELETE") {
+            TriggerEvent.Delete
+        } else {
+            let t = p.peek()
+            fail ParseError { msg: "Expected INSERT, UPDATE, or DELETE in CREATE TRIGGER", pos: t.pos }
+        }
+        p.expect_kw("ON")?
+        let dt = p.parse_db_table()?
+        p.expect_kw("FOR")?
+        p.expect_kw("EACH")?
+        p.expect_kw("ROW")?
+        let action = p.parse_trigger_action()?
+        return .CreateTrigger { db: dt.0, name, timing, event, table: dt.1, action }
     }
     if p.eat_kw("VIEW") {
         let dt = p.parse_db_table()?
@@ -734,6 +891,11 @@ priv fn Parser.parse_drop_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         let name = p.parse_ident()?
         return .DropDb { name, if_exists }
     }
+    if p.eat_kw("TRIGGER") {
+        let if_exists = p.eat_if_exists()
+        let dt = p.parse_db_table()?
+        return .DropTrigger { db: dt.0, name: dt.1, if_exists }
+    }
     if p.eat_kw("TABLE") {
         let if_exists = p.eat_if_exists()
         let names: Vec<str> = []
@@ -1078,7 +1240,7 @@ priv fn Parser.parse_select_stmt(mut p: Parser) -> SelectStmt fails { ParseError
 
 priv fn Parser.parse_table_factor(mut p: Parser) -> TableFactor fails { ParseError } {
     if p.eat_kind(.LParen) {
-        if p.is_kw("SELECT") || p.is_kw("WITH") {
+        if p.is_kw("SELECT") || p.is_kw("WITH") || (p.peek().kind == .LParen && (p.is_kw_at(1u64, "SELECT") || p.is_kw_at(1u64, "WITH"))) {
             let q = p.parse_select_stmt()?
             p.expect_kind(.RParen, ")")?
             let _ = p.eat_kw("AS")
@@ -1156,6 +1318,56 @@ priv fn Parser.parse_joins(mut p: Parser) -> Vec<JoinClause> fails { ParseError 
         }
     }
     joins
+}
+
+priv fn Parser.parse_window_frame_bound(mut p: Parser) -> WindowFrameBound fails { ParseError } {
+    if p.eat_kw("UNBOUNDED") {
+        if p.eat_kw("PRECEDING") { return .UnboundedPreceding }
+        if p.eat_kw("FOLLOWING") { return .UnboundedFollowing }
+        let t = p.peek()
+        fail ParseError { msg: "Expected PRECEDING or FOLLOWING in window frame", pos: t.pos }
+    }
+    if p.eat_kw("CURRENT") {
+        p.expect_kw("ROW")?
+        return .CurrentRow
+    }
+    let n_expr = p.parse_expr()?
+    let n: u64 = match n_expr {
+        .Lit(.Int(v)) => if v < 0 { 0u64 } else { v.to_u64() },
+        .Lit(.Dec(d)) => Decimal.rescale(d, 0u8).val.to_u64(),
+        _ => 0u64,
+    }
+    if p.eat_kw("PRECEDING") { return .Preceding(n) }
+    if p.eat_kw("FOLLOWING") { return .Following(n) }
+    let t = p.peek()
+    fail ParseError { msg: "Expected window frame bound", pos: t.pos }
+}
+
+priv fn Parser.parse_window_spec(mut p: Parser) -> WindowSpec fails { ParseError } {
+    p.expect_kind(.LParen, "OVER (")?
+    let partition_by: Vec<Expr> = []
+    if p.eat_kw("PARTITION") {
+        p.expect_kw("BY")?
+        loop {
+            partition_by.push(p.parse_expr()?)
+            if !p.eat_kind(.Comma) { break }
+        }
+    }
+    let order_by = p.parse_order_by()?
+    let frame: Option<WindowFrame> = .None
+    if p.eat_kw("ROWS") {
+        if p.eat_kw("BETWEEN") {
+            let start = p.parse_window_frame_bound()?
+            p.expect_kw("AND")?
+            let end = p.parse_window_frame_bound()?
+            frame = .Some(WindowFrame { start, end })
+        } else {
+            let start = p.parse_window_frame_bound()?
+            frame = .Some(WindowFrame { start, end: .CurrentRow })
+        }
+    }
+    p.expect_kind(.RParen, ") after OVER")?
+    WindowSpec { partition_by, order_by, frame }
 }
 
 priv fn Parser.parse_order_by(mut p: Parser) -> Vec<OrderItem> fails { ParseError } {
@@ -1358,9 +1570,10 @@ priv fn Parser.parse_unary_expr(mut p: Parser) -> Expr fails { ParseError } {
         return p.parse_unary_expr()?
     }
     let e = p.parse_primary_expr()?
-    // Optional COLLATE <name>
+    // Optional COLLATE <name>: preserved as an internal function so grouping can honor binary vs case-insensitive semantics
     if p.eat_kw("COLLATE") {
-        let _ = p.parse_ident()?
+        let coll = p.parse_ident()?
+        return .Func { name: "__COLLATE", args: [.Lit(.Text(coll)), e], distinct: false, over: .None }
     }
     e
 }
@@ -1445,11 +1658,11 @@ priv fn Parser.parse_primary_expr(mut p: Parser) -> Expr fails { ParseError } {
                 while p.peek().kind != .RParen && p.peek().kind != .Eof { p.advance() }
                 let _ = p.eat_kind(.RParen)
             }
-            return .Func { name: "NOW", args: [], distinct: false }
+            return .Func { name: "NOW", args: [], distinct: false, over: .None }
         }
         if up == "CURRENT_DATE" {
             p.advance()
-            return .Func { name: "CURDATE", args: [], distinct: false }
+            return .Func { name: "CURDATE", args: [], distinct: false, over: .None }
         }
         if up == "EXISTS" {
             p.advance()
@@ -1539,7 +1752,10 @@ priv fn Parser.parse_primary_expr(mut p: Parser) -> Expr fails { ParseError } {
                 if !p.eat_kind(.Comma) { break }
             }
             p.expect_kind(.RParen, ")")?
-            return .Func { name: up, args, distinct }
+            let over: Option<WindowSpec> = if p.eat_kw("OVER") {
+                .Some(p.parse_window_spec()?)
+            } else { .None }
+            return .Func { name: up, args, distinct, over }
         }
     }
     // Identifier or table.col or table.*

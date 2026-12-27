@@ -220,6 +220,18 @@ priv fn json_arr_get(doc: str, target_idx: u64) -> Option<str> {
 // Arithmetic helper preserving exact Decimal whenever either side is Decimal!
 pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
     if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+    if (op == .Add || op == .Sub) && lv is .Text(_) && rv is .Int(_) {
+        if parse_datetime_epoch(Value.to_text(lv)) is .Some(base) {
+            let n = Value.as_i64(rv) ?? 0
+            return .Text(epoch_to_datetime_str(if op == .Add { base + n } else { base - n }))
+        }
+    }
+    if op == .Add && lv is .Int(_) && rv is .Text(_) {
+        if parse_datetime_epoch(Value.to_text(rv)) is .Some(base) {
+            let n = Value.as_i64(lv) ?? 0
+            return .Text(epoch_to_datetime_str(base + n))
+        }
+    }
     // If either is Float, use f64
     let is_float = (lv is .Float(_)) || (rv is .Float(_))
     if is_float {
@@ -270,6 +282,15 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
         .BitXor => .Int(a ^ b),
         _ => .Null,
     }
+}
+
+pub fn mysql_tz_offset_seconds(s: str) -> i64 {
+    let t = s.trim()
+    if t.len() < 6u64 { return 0 }
+    let sign: i64 = if t.starts_with("-") { -1 } else { 1 }
+    let hh = std.num.parse_i64(t[1u64..3u64]) catch { _ => 0 }
+    let mm = std.num.parse_i64(t[4u64..6u64]) catch { _ => 0 }
+    sign * (hh * 3600 + mm * 60)
 }
 
 // Date formatting for MySQL DATE_FORMAT(dt, '%Y-%m-%d %H:%i:%s')
@@ -436,9 +457,42 @@ pub fn eval_scalar_func(
         return .Null
     }
     if name == "CONVERT_TZ" {
-        if args.len >= 1u64 && !Value.is_null(args[0]) {
-            return .Text(Value.to_text(args[0]))
+        if args.len >= 3u64 && !Value.is_null(args[0]) {
+            if parse_datetime_epoch(Value.to_text(args[0])) is .Some(base) {
+                let from_off = mysql_tz_offset_seconds(Value.to_text(args[1]))
+                let to_off = mysql_tz_offset_seconds(Value.to_text(args[2]))
+                return .Text(epoch_to_datetime_str(base + to_off - from_off))
+            }
         }
+        return .Null
+    }
+    if name == "HOUR" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let s = Value.to_text(args[0])
+            if s.len() >= 13u64 {
+                return .Int(std.num.parse_i64(s[11u64..13u64]) catch { _ => 0 })
+            }
+        }
+        return .Null
+    }
+    if name == "MINUTE" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let s = Value.to_text(args[0])
+            if s.len() >= 16u64 {
+                return .Int(std.num.parse_i64(s[14u64..16u64]) catch { _ => 0 })
+            }
+        }
+        return .Null
+    }
+    if name == "MOD" {
+        if args.len >= 2u64 && !Value.is_null(args[0]) && !Value.is_null(args[1]) {
+            return eval_arith(.Mod, args[0], args[1])
+        }
+        return .Null
+    }
+    if name == "__COLLATE" {
+        // The value itself is unchanged by a collation; grouping keys apply ci folding (eval_group_key).
+        if args.len >= 2u64 { return args[1].clone() }
         return .Null
     }
     if name == "CONCAT" {
@@ -723,8 +777,8 @@ pub fn is_agg_func(name: str) -> bool {
 
 pub fn expr_has_agg(e: Expr) -> bool {
     match e {
-        .Func { name, args, .. } => {
-            if is_agg_func(name) { return true }
+        .Func { name, args, over, .. } => {
+            if over is .None && is_agg_func(name) { return true }
             let i: u64 = 0u64
             while i < args.len() {
                 if expr_has_agg(args[i]) { return true }
@@ -757,4 +811,15 @@ test "eval like json and date_format" {
     assert !sql_like_match("Test Drink", "%burger%")
     assert json_extract_path("{\"a\":{\"b\":\"hello\"}}", "$.a.b", true) == .Text("hello")
     assert mysql_date_format("2026-12-27 19:15:03", "%Y-%m-%d %H:%i") == "2026-12-27 19:15"
+}
+
+test "timezone conversion datetime arithmetic and parts" {
+    provide { std.sys.Clock.Live } {
+        assert eval_scalar_func("CONVERT_TZ", [.Text("2026-07-02 08:00:00"), .Text("+00:00"), .Text("+03:00")], Session.new(1u64, "")) == .Text("2026-07-02 11:00:00")
+        let shifted = eval_arith(.Sub, .Text("2026-07-02 11:00:00"), .Int(21600))
+        assert shifted == .Text("2026-07-02 05:00:00")
+        assert eval_scalar_func("HOUR", [.Text("2026-07-02 11:30:00")], Session.new(1u64, "")) == .Int(11)
+        assert eval_scalar_func("MINUTE", [.Text("2026-07-02 11:30:00")], Session.new(1u64, "")) == .Int(30)
+        assert eval_scalar_func("MOD", [.Int(700), .Int(1440)], Session.new(1u64, "")) == .Int(700)
+    }
 }

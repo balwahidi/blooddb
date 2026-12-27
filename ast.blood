@@ -56,6 +56,27 @@ pub enum FkAction {
     NoAction,
 }
 
+
+@derive(Copy, Eq)
+pub enum WindowFrameBound {
+    UnboundedPreceding,
+    Preceding(u64),
+    CurrentRow,
+    Following(u64),
+    UnboundedFollowing,
+}
+
+pub struct WindowFrame {
+    pub start: WindowFrameBound,
+    pub end: WindowFrameBound,
+}
+
+pub struct WindowSpec {
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<OrderItem>,
+    pub frame: Option<WindowFrame>,
+}
+
 pub struct WhenBranch {
     pub cond: Expr,
     pub then_expr: Expr,
@@ -75,7 +96,7 @@ pub enum Expr {
     InList { expr: Expr, list: Vec<Expr>, negated: bool },
     InSubquery { expr: Expr, query: SelectStmt, negated: bool },
     Like { expr: Expr, pattern: Expr, negated: bool },
-    Func { name: str, args: Vec<Expr>, distinct: bool },
+    Func { name: str, args: Vec<Expr>, distinct: bool, over: Option<WindowSpec> },
     Case { operand: Option<Expr>, branches: Vec<WhenBranch>, else_expr: Option<Expr> },
     Cast { expr: Expr, target: ColType },
     Subquery(SelectStmt),
@@ -182,6 +203,27 @@ pub struct SetVarItem {
     pub expr: Expr,
 }
 
+
+@derive(Copy, Eq)
+pub enum TriggerTiming {
+    Before,
+    After,
+}
+
+@derive(Copy, Eq)
+pub enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
+
+pub enum TriggerAction {
+    Signal { sqlstate: str, message: str, mysql_errno: u16 },
+    IfNewNullSignal { col: str, negated: bool, sqlstate: str, message: str, mysql_errno: u16 },
+    PartialIfNewNullSignal { col: str, negated: bool, sqlstate: str, message: str, mysql_errno: u16 },
+    PartialNewNull { col: str, negated: bool },
+}
+
 pub enum AlterOp {
     AddColumn(ColDef),
     DropColumn(str),
@@ -222,6 +264,10 @@ pub enum Stmt {
     CreateIndex { db: str, table: str, def: IndexDef },
     DropIndex { db: str, table: str, name: str },
     CreateView { db: str, name: str, replace: bool, query: SelectStmt },
+    CreateTrigger { db: str, name: str, timing: TriggerTiming, event: TriggerEvent, table: str, action: TriggerAction },
+    DropTrigger { db: str, name: str, if_exists: bool },
+    TriggerSignalPart { sqlstate: str, message: str, mysql_errno: u16 },
+    TriggerEndPart,
     DropView { db: str, name: str, if_exists: bool },
     Insert {
         db: str,
@@ -262,5 +308,8 @@ pub enum Stmt {
     Show { kind: str, target: str, like_pat: str },
     Describe { db: str, table: str },
     DoExpr(Vec<Expr>),
+    PrepareSql { name: str, expr: Expr },
+    ExecuteSql { name: str, using: Vec<Expr> },
+    DeallocatePrepare { name: str },
     Noop,
 }
