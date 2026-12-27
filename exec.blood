@@ -17,26 +17,7 @@ pub enum ExecResult {
 // ─── WAL Recovery ─────────────────────────────────────────────────────────────
 
 pub fn recover_from_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.sys.Clock } {
-    let records = wal_read_all(eng.wal_path)
-    let sess = Session.new(0u64, "")
-    let applied: u64 = 0u64
-    let ri: u64 = 0u64
-    while ri < records.len() {
-        match records[ri] {
-            .Ddl { db, sql } => {
-                sess.current_db = db.clone()
-                if !db.is_empty() { let _ = eng.ensure_db(db) }
-                let _ = execute_sql_internal(mut eng, mut sess, sql, [], false)
-                applied = applied + 1u64
-            }
-            .Commit(ops) => {
-                apply_committed_ops_direct(mut eng, ops)
-                applied = applied + 1u64
-            }
-        }
-        ri = ri + 1u64
-    }
-    applied
+    recover_snapshot_and_wal(mut eng)
 }
 
 priv fn apply_committed_ops_direct(mut eng: Engine, ops: [TxOp]) {

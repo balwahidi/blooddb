@@ -134,9 +134,7 @@ pub fn FulltextIndex.add_row(mut ft: FulltextIndex, row_id: u64, vals: [Value]) 
     while ki < keys.len {
         let term = keys[ki].clone()
         let tf = term_counts.lookup(term) ?? 1u32
-        let list = ft.postings.remove(term) ?? []
-        list.push(FtPosting { row_id, tf })
-        ft.postings.insert(move term, move list)
+        ft.postings.push_entry(move term, FtPosting { row_id, tf })
         ki = ki + 1u64
     }
 }
@@ -320,6 +318,82 @@ priv fn covered_by_int_pk(t: Table, idx: TableIndex, vals: [Value]) -> bool {
     }
 }
 
+// Repack vectors whose growth capacity exceeds their live length. Blood/allocator
+// capacities are size-class quantized, so this is intentionally done only when the
+// input actually has spare capacity; it never changes ordering or values.
+priv fn repack_values_exact(move vals: Vec<Value>) -> Vec<Value> {
+    let n = vals.len()
+    // Capacity includes allocator slack. One spare slot is often the floor even
+    // for an exactly sized allocation; repack only for real growth excess.
+    if vals.cap() < n + 2u64 { return vals }
+    let out: Vec<Value> = Vec.with_capacity(n)
+    let zi: u64 = 0u64
+    while zi < n {
+        out.push(.Null)
+        zi = zi + 1u64
+    }
+    while vals.len() > 0u64 {
+        let v = vals.pop() ?? .Null
+        let at = vals.len()
+        let _ = out.replace(at, move v) ?? .Null
+    }
+    out
+}
+
+// Same canonical encoding as encode_index_key, but starts in the small
+// allocation size class. Most single-column integer keys are nine bytes; the
+// shared encoder's 32-byte preallocation otherwise leaves 56 bytes of capacity
+// in every persistent key. The byte format is unchanged.
+priv fn encode_index_key_compact(vals: [Value]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    let i: u64 = 0u64
+    while i < vals.len {
+        match vals[i] {
+            .Null => out.push_byte(0u8),
+            .Int(n) => {
+                out.push_byte(1u8)
+                out.push_u64_be(n.to_u64() ^ 0x8000_0000_0000_0000u64)
+            }
+            .Dec(d) => {
+                let norm = Decimal.rescale(d, 6u8)
+                out.push_byte(2u8)
+                out.push_u64_be(norm.val.to_u64() ^ 0x8000_0000_0000_0000u64)
+            }
+            .Float(f) => {
+                out.push_byte(3u8)
+                out.push_str(std.text.show(f))
+                out.push_byte(0u8)
+            }
+            .Text(s) => {
+                out.push_byte(4u8)
+                let b: [u8] = s
+                let j: u64 = 0u64
+                while j < b.len {
+                    let c = ascii_lower_byte(b[j])
+                    if c == 0u8 {
+                        out.push_byte(1u8)
+                        out.push_byte(1u8)
+                    } else if c == 1u8 {
+                        out.push_byte(1u8)
+                        out.push_byte(2u8)
+                    } else {
+                        out.push_byte(c)
+                    }
+                    j = j + 1u64
+                }
+                out.push_byte(0u8)
+            }
+            .Blob(b) => {
+                out.push_byte(5u8)
+                out.push_u32_be(b.len().to_u32())
+                out.push_bytes(b.view_of())
+            }
+        }
+        i = i + 1u64
+    }
+    out.into_vec()
+}
+
 priv fn extract_key_vals(vals: [Value], col_idxs: [u64]) -> (Vec<Value>, bool) {
     let out: Vec<Value> = Vec.with_capacity(col_idxs.len)
     let has_null = false
@@ -336,6 +410,21 @@ priv fn extract_key_vals(vals: [Value], col_idxs: [u64]) -> (Vec<Value>, bool) {
         i = i + 1u64
     }
     (out, has_null)
+}
+
+// Encode a row's index key without cloning single-column key values into a
+// temporary Vec<Value>. Composite/out-of-range keys retain the canonical tuple
+// encoding and NULL semantics through extract_key_vals.
+priv fn encode_row_index_key(vals: [Value], col_idxs: [u64]) -> Vec<u8> {
+    if col_idxs.len == 1u64 {
+        let ci = col_idxs[0]
+        if ci < vals.len {
+            return encode_index_key_compact(vals[ci..ci + 1u64])
+        }
+        return encode_index_key_compact([.Null])
+    }
+    let kv = extract_key_vals(vals, col_idxs)
+    encode_index_key_compact(kv.0.view_of())
 }
 
 pub fn Table.check_unique(t: Table, vals: [Value], skip_row_id: Option<u64>) -> Option<u64> fails { DbError } {
@@ -396,11 +485,8 @@ pub fn Table.index_row_add(mut t: Table, row_id: u64, vals: [Value]) {
             ii = ii + 1u64
             continue
         }
-        let kv = extract_key_vals(vals, t.indexes[ii].col_idxs.view_of())
-        let key = encode_index_key(kv.0.view_of())
-        let list = t.indexes[ii].entries.remove(key) ?? []
-        list.push(row_id)
-        t.indexes[ii].entries.insert(move key, move list)
+        let key = encode_row_index_key(vals, t.indexes[ii].col_idxs.view_of())
+        t.indexes[ii].entries.push_entry(move key, row_id)
         ii = ii + 1u64
     }
     let fi: u64 = 0u64
@@ -424,8 +510,7 @@ pub fn Table.index_row_remove(mut t: Table, row_id: u64, vals: [Value]) {
             ii = ii + 1u64
             continue
         }
-        let kv = extract_key_vals(vals, t.indexes[ii].col_idxs.view_of())
-        let key = encode_index_key(kv.0.view_of())
+        let key = encode_row_index_key(vals, t.indexes[ii].col_idxs.view_of())
         if t.indexes[ii].entries.remove(key) is .Some(list) {
             let kept: Vec<u64> = []
             let li: u64 = 0u64
@@ -447,6 +532,7 @@ pub fn Table.index_row_remove(mut t: Table, row_id: u64, vals: [Value]) {
 }
 
 pub fn Table.insert_row_direct(mut t: Table, move vals: Vec<Value>) -> u64 {
+    let vals = repack_values_exact(move vals)
     // Update auto_inc if any auto_increment column has a value >= auto_inc
     let ci: u64 = 0u64
     while ci < t.cols.len() {
@@ -458,30 +544,35 @@ pub fn Table.insert_row_direct(mut t: Table, move vals: Vec<Value>) -> u64 {
         ci = ci + 1u64
     }
     let row_id: u64 = if t.free_slots.len() > 0u64 {
-        let slot = t.free_slots.pop() ?? t.rows.len()
-        t.rows[slot] = RowSlot { alive: true, vals: vals.clone() }
-        slot
+        t.free_slots.pop() ?? t.rows.len()
     } else {
-        let slot = t.rows.len()
-        t.rows.push(RowSlot { alive: true, vals: vals.clone() })
-        slot
+        t.rows.len()
+    }
+    // Index first while the decoded/constructed vector is independently owned,
+    // then move that same vector into the row slot. This avoids the historical
+    // extra full-row clone on every inserted row.
+    t.index_row_add(row_id, vals.view_of())
+    if row_id < t.rows.len() {
+        t.rows[row_id] = RowSlot { alive: true, vals }
+    } else {
+        t.rows.push(RowSlot { alive: true, vals })
     }
     t.live_count = t.live_count + 1u64
-    t.index_row_add(row_id, vals.view_of())
     row_id
 }
 
 pub fn Table.update_row_direct(mut t: Table, row_id: u64, move new_vals: Vec<Value>) {
     if row_id >= t.rows.len() || !t.rows[row_id].alive { return }
-    let old_vals = t.rows[row_id].vals.clone()
+    let new_vals = repack_values_exact(move new_vals)
+    let old_vals = std.mem.replace(mut t.rows[row_id].vals, [])
     t.index_row_remove(row_id, old_vals.view_of())
-    t.rows[row_id].vals = new_vals.clone()
     t.index_row_add(row_id, new_vals.view_of())
+    t.rows[row_id].vals = new_vals
 }
 
 pub fn Table.delete_row_direct(mut t: Table, row_id: u64) {
     if row_id >= t.rows.len() || !t.rows[row_id].alive { return }
-    let old_vals = t.rows[row_id].vals.clone()
+    let old_vals = std.mem.replace(mut t.rows[row_id].vals, [])
     t.index_row_remove(row_id, old_vals.view_of())
     t.rows[row_id] = RowSlot { alive: false, vals: [] }
     t.free_slots.push(row_id)
@@ -853,6 +944,37 @@ pub fn Engine.compact_storage(mut eng: Engine) -> u64 {
         dbi = dbi + 1u64
     }
     removed
+}
+
+test "storage row update delete and slot reuse preserve indexes" {
+    assert encode_index_key_compact([.Int(-42), .Text("MixedCASE"), .Null, .Dec(Decimal.parse("12.50") ?? Decimal.zero(2u8))]) ==
+        encode_index_key([.Int(-42), .Text("MixedCASE"), .Null, .Dec(Decimal.parse("12.50") ?? Decimal.zero(2u8))])
+    let cols: Vec<ColDef> = [
+        ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+        ColDef { name: "grp", ty: .Int, raw_type: "INT", nullable: false, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+        ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(64)", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+    ]
+    let idxs: Vec<IndexDef> = [IndexDef { name: "grp_idx", kind: .Normal, cols: ["grp"] }]
+    let tbl = Table.new("items", cols, idxs, [])
+    let r0 = tbl.insert_row_direct([.Int(1), .Int(7), .Text("alpha")])
+    let r1 = tbl.insert_row_direct([.Int(2), .Int(7), .Text("beta")])
+    assert tbl.lookup_by_col(1u64, .Int(7)) is .Some(ids) && ids.len() == 2u64
+
+    tbl.update_row_direct(r0, [.Int(1), .Int(8), .Text("alpha2")])
+    assert tbl.lookup_by_col(1u64, .Int(7)) is .Some(ids7) && ids7.len() == 1u64 && ids7[0] == r1
+    assert tbl.lookup_by_col(1u64, .Int(8)) is .Some(ids8) && ids8.len() == 1u64 && ids8[0] == r0
+    assert tbl.rows[r0].vals[2] == .Text("alpha2")
+
+    tbl.delete_row_direct(r1)
+    assert !tbl.rows[r1].alive
+    assert tbl.free_slots.len() == 1u64
+    assert tbl.lookup_by_col(1u64, .Int(7)) is .Some(empty7) && empty7.len() == 0u64
+
+    let r2 = tbl.insert_row_direct([.Int(3), .Int(9), .Text("gamma")])
+    assert r2 == r1
+    assert tbl.rows[r2].alive
+    assert tbl.live_count == 2u64
+    assert tbl.lookup_by_col(1u64, .Int(9)) is .Some(ids9) && ids9.len() == 1u64 && ids9[0] == r2
 }
 
 test "storage table indexes fulltext and deadlock detection" {

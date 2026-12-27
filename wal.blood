@@ -287,7 +287,7 @@ pub fn wal_encode_commit_frame(ops: [TxOp]) -> Vec<u8> {
     frame.push_u32_le(body.len().to_u32())
     frame.push_u64_le(csum)
     frame.push_bytes(body.view_of())
-    frame.view_of().to_vec()
+    frame.into_vec()
 }
 
 pub fn wal_log_commit(mut eng: Engine, ops: [TxOp]) needs { std.sys.Fs } {
@@ -679,6 +679,44 @@ priv fn read_snapshot(path: str) -> Option<SnapshotData> needs { std.sys.Fs } {
     decode_snapshot_bytes(raw)
 }
 
+priv struct SnapshotMeta {
+    cpid: u64,
+    ddls: Vec<SnapDdl>,
+}
+
+// Reads only checkpoint metadata and schema history. It still verifies the whole
+// checksum/length envelope, but does not allocate or decode any row images. This
+// keeps automatic checkpoints from materializing the previous multi-year snapshot
+// solely to find its id or DDL prefix.
+priv fn decode_snapshot_meta(raw: Vec<u8>) -> Option<SnapshotMeta> {
+    let buf = raw.view_of()
+    if validate_snapshot_bytes(buf) is .None { return .None }
+    let end = buf.len - 8u64
+    let pos: u64 = 8u64
+    let cpid = read_u64_le(buf, pos)
+    pos = pos + 8u64
+    let ddl_count = read_u32_le(buf, pos).to_u64()
+    pos = pos + 4u64
+    let ddls: Vec<SnapDdl> = Vec.with_capacity(ddl_count)
+    let di: u64 = 0u64
+    while di < ddl_count {
+        let db = decode_str(buf, mut pos) ?? ""
+        let sql = decode_str(buf, mut pos) ?? ""
+        ddls.push(SnapDdl { db, sql })
+        di = di + 1u64
+    }
+    if pos > end { return .None }
+    .Some(SnapshotMeta { cpid, ddls })
+}
+
+priv fn read_snapshot_meta(path: str) -> Option<SnapshotMeta> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if !exists { return .None }
+    let raw = std.sys.Fs.read(path) catch { _ => { return .None } }
+    decode_snapshot_meta(raw)
+}
+
 priv fn null_vals(n: u32) -> Vec<Value> {
     let out: Vec<Value> = Vec.with_capacity(n.to_u64())
     let i: u64 = 0u64
@@ -772,6 +810,271 @@ priv fn snapshot_to_records(move snap: SnapshotData) -> Vec<WalRecord> {
     out
 }
 
+
+// ─── Streaming snapshot recovery ─────────────────────────────────────────────
+// The validator scans the checksummed image without materializing rows. The
+// apply pass then decodes one table at a time directly into RowSlot/Table state,
+// avoiding the old snapshot -> Vec<WalRecord> -> TxOp -> row-copy pipeline.
+
+priv fn skip_str_bytes(buf: [u8], end: u64, mut pos: u64) -> bool {
+    if pos + 4u64 > end { return false }
+    let n = read_u32_le(buf, pos).to_u64()
+    pos = pos + 4u64
+    if pos + n > end { return false }
+    pos = pos + n
+    true
+}
+
+priv fn skip_value_bytes(buf: [u8], end: u64, mut pos: u64) -> bool {
+    if pos >= end { return false }
+    let tag = buf[pos]
+    pos = pos + 1u64
+    if tag == 0u8 { return true }
+    if tag == 1u8 {
+        if pos + 8u64 > end { return false }
+        pos = pos + 8u64
+        return true
+    }
+    if tag == 2u8 || tag == 4u8 {
+        return skip_str_bytes(buf, end, mut pos)
+    }
+    if tag == 3u8 {
+        if pos + 9u64 > end { return false }
+        pos = pos + 9u64
+        return true
+    }
+    if tag == 5u8 {
+        if pos + 4u64 > end { return false }
+        let n = read_u32_le(buf, pos).to_u64()
+        pos = pos + 4u64
+        if pos + n > end { return false }
+        pos = pos + n
+        return true
+    }
+    false
+}
+
+// Validates the complete snapshot envelope and all length-prefixed payloads.
+// Returns the checkpoint id only when the cursor lands exactly on the checksum.
+priv fn validate_snapshot_bytes(buf: [u8]) -> Option<u64> {
+    if buf.len < 33u64 { return .None }
+    if read_u32_le(buf, 0u64) != SNAP_MAGIC { return .None }
+    if read_u16_le(buf, 4u64) != SNAP_VERSION { return .None }
+    let end = buf.len - 8u64
+    let expected = read_u64_le(buf, end)
+    if fnv1a_64(buf[0..end]) != expected { return .None }
+
+    let pos: u64 = 8u64
+    if pos + 8u64 > end { return .None }
+    let cpid = read_u64_le(buf, pos)
+    pos = pos + 8u64
+
+    if pos + 4u64 > end { return .None }
+    let ddl_count = read_u32_le(buf, pos).to_u64()
+    pos = pos + 4u64
+    let di: u64 = 0u64
+    while di < ddl_count {
+        if !skip_str_bytes(buf, end, mut pos) { return .None }
+        if !skip_str_bytes(buf, end, mut pos) { return .None }
+        di = di + 1u64
+    }
+
+    if pos + 4u64 > end { return .None }
+    let table_count = read_u32_le(buf, pos).to_u64()
+    pos = pos + 4u64
+    let ti: u64 = 0u64
+    while ti < table_count {
+        if !skip_str_bytes(buf, end, mut pos) { return .None }
+        if !skip_str_bytes(buf, end, mut pos) { return .None }
+        if pos + 16u64 > end { return .None }
+        pos = pos + 16u64 // col_count + auto_col + auto_inc
+        if pos + 4u64 > end { return .None }
+        let free_count = read_u32_le(buf, pos).to_u64()
+        pos = pos + 4u64
+        if pos + free_count * 8u64 > end { return .None }
+        pos = pos + free_count * 8u64
+        if pos + 4u64 > end { return .None }
+        let row_count = read_u32_le(buf, pos).to_u64()
+        pos = pos + 4u64
+        let ri: u64 = 0u64
+        while ri < row_count {
+            if pos >= end { return .None }
+            let alive = buf[pos] == 1u8
+            pos = pos + 1u64
+            if alive {
+                if pos + 4u64 > end { return .None }
+                let vcnt = read_u32_le(buf, pos).to_u64()
+                pos = pos + 4u64
+                let vi: u64 = 0u64
+                while vi < vcnt {
+                    if !skip_value_bytes(buf, end, mut pos) { return .None }
+                    vi = vi + 1u64
+                }
+            }
+            ri = ri + 1u64
+        }
+        ti = ti + 1u64
+    }
+    if pos != end { return .None }
+    .Some(cpid)
+}
+
+priv fn replay_snapshot_ddl(mut eng: Engine, mut sess: Session, db: str, sql: str) needs { std.sys.Fs, std.sys.Clock } {
+    sess.current_db = db.clone()
+    if !db.is_empty() { eng.ensure_db(db) }
+    let stmt = parse_sql(sql) catch { _ => Stmt.Noop }
+    let _ = execute_stmt(mut eng, mut sess, stmt, sql, [], false)
+}
+
+priv fn decode_snapshot_row_valid(buf: [u8], end: u64, mut pos: u64) -> RowSlot {
+    let alive = buf[pos] == 1u8
+    pos = pos + 1u64
+    if !alive { return RowSlot { alive: false, vals: [] } }
+    let vcnt = read_u32_le(buf, pos).to_u64()
+    pos = pos + 4u64
+    let vals: Vec<Value> = Vec.with_capacity(vcnt)
+    let vi: u64 = 0u64
+    while vi < vcnt {
+        vals.push(decode_value(buf, mut pos) ?? .Null)
+        vi = vi + 1u64
+    }
+    RowSlot { alive: true, vals }
+}
+
+// Applies an already validated snapshot image. Rows move directly into RowSlots;
+// indexes and FULLTEXT postings are rebuilt once from those vectors without
+// cloning rows through synthetic TxOps. Returns DDL+table units applied.
+priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let end = buf.len - 8u64
+    let pos: u64 = 16u64
+    let applied: u64 = 0u64
+    let sess = Session.new(0u64, "")
+
+    let ddl_count = read_u32_le(buf, pos).to_u64()
+    pos = pos + 4u64
+    let di: u64 = 0u64
+    while di < ddl_count {
+        let db = decode_str(buf, mut pos) ?? ""
+        let sql = decode_str(buf, mut pos) ?? ""
+        replay_snapshot_ddl(mut eng, mut sess, db, sql)
+        applied = applied + 1u64
+        di = di + 1u64
+    }
+
+    let table_count = read_u32_le(buf, pos).to_u64()
+    pos = pos + 4u64
+    let ti: u64 = 0u64
+    while ti < table_count {
+        let db_name = decode_str(buf, mut pos) ?? ""
+        let table_name = decode_str(buf, mut pos) ?? ""
+        let _col_count = read_u32_le(buf, pos)
+        pos = pos + 4u64
+        let _auto_col = read_u32_le(buf, pos)
+        pos = pos + 4u64
+        let auto_inc = read_u64_le(buf, pos).to_i64()
+        pos = pos + 8u64
+        let free_count = read_u32_le(buf, pos).to_u64()
+        pos = pos + 4u64
+        let free_slots: Vec<u64> = Vec.with_capacity(free_count)
+        let fi: u64 = 0u64
+        while fi < free_count {
+            free_slots.push(read_u64_le(buf, pos))
+            pos = pos + 8u64
+            fi = fi + 1u64
+        }
+        let row_count = read_u32_le(buf, pos).to_u64()
+        pos = pos + 4u64
+        let new_rows: Vec<RowSlot> = Vec.with_capacity(row_count)
+        let ri: u64 = 0u64
+        while ri < row_count {
+            new_rows.push(decode_snapshot_row_valid(buf, end, mut pos))
+            ri = ri + 1u64
+        }
+
+        let db_k = ascii_to_lower(db_name)
+        let tbl_k = ascii_to_lower(table_name)
+        if eng.dbs.remove(db_k) is .Some(d) {
+            if d.tables.remove(tbl_k) is .Some(t) {
+                t.truncate()
+                t.free_slots = move free_slots
+                t.auto_inc = auto_inc
+                let ai: u64 = 0u64
+                while ai < new_rows.len() {
+                    if new_rows[ai].alive {
+                        t.index_row_add(ai, new_rows[ai].vals.view_of())
+                        t.live_count = t.live_count + 1u64
+                    }
+                    ai = ai + 1u64
+                }
+                t.rows = move new_rows
+                d.tables.insert(tbl_k, move t)
+                applied = applied + 1u64
+            }
+            eng.dbs.insert(db_k, move d)
+        }
+        ti = ti + 1u64
+    }
+    applied
+}
+
+priv fn apply_recovery_record(mut eng: Engine, mut sess: Session, r: WalRecord) needs { std.sys.Fs, std.sys.Clock } {
+    match r {
+        .Ddl { db, sql } => replay_snapshot_ddl(mut eng, mut sess, db, sql),
+        .Commit(ops) => apply_ops_direct(mut eng, ops.view_of()),
+    }
+}
+
+// Streaming recovery entry point for startup integration. It loads snapshot.bdbs
+// directly into tables, then applies only complete WAL records after the matching
+// checkpoint marker. Returns DDL/table/WAL recovery units applied.
+pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let applied: u64 = 0u64
+    let snap_cpid: u64 = 0u64
+    let has_snapshot = false
+    let snap_path = Engine.snapshot_path(eng)
+    let exists = std.sys.Fs.exists(snap_path) catch { _ => false }
+    if exists {
+        let raw_snap = std.sys.Fs.read(snap_path) catch { _ => [] }
+        if validate_snapshot_bytes(raw_snap.view_of()) is .Some(cpid) {
+            applied = applied + apply_snapshot_stream_valid(mut eng, raw_snap.view_of())
+            snap_cpid = cpid
+            has_snapshot = true
+            if eng.next_checkpoint_id <= cpid {
+                eng.next_checkpoint_id = cpid + 1u64
+            }
+        }
+    }
+
+    let raw = wal_read_raw(eng.wal_path)
+    let start: u64 = 0u64
+    if has_snapshot {
+        let found = false
+        let mi: u64 = raw.marks.len()
+        while mi > 0u64 {
+            let ix = mi - 1u64
+            if raw.marks[ix].cpid == snap_cpid {
+                start = raw.marks[ix].record_index
+                found = true
+                break
+            }
+            mi = ix
+        }
+        if !found && raw.records.len() > 0u64 {
+            start = raw.records.len()
+        }
+    }
+
+    let sess = Session.new(0u64, "")
+    let ri: u64 = start
+    while ri < raw.records.len() {
+        apply_recovery_record(mut eng, mut sess, raw.records[ri])
+        applied = applied + 1u64
+        ri = ri + 1u64
+    }
+    let _ = std.mem.trim_heap()
+    applied
+}
+
 priv fn clone_wal_record(r: WalRecord) -> WalRecord {
     match r {
         .Ddl { db, sql } => .Ddl { db: db.clone(), sql: sql.clone() },
@@ -832,7 +1135,7 @@ pub fn wal_read_all(wal_path: str) -> Vec<WalRecord> needs { std.sys.Fs } {
 priv fn collect_schema_ddls(eng: Engine) -> Vec<SnapDdl> needs { std.sys.Fs } {
     let out: Vec<SnapDdl> = []
     let snap_path = Engine.snapshot_path(eng)
-    if read_snapshot(snap_path) is .Some(old) {
+    if read_snapshot_meta(snap_path) is .Some(old) {
         let i: u64 = 0u64
         while i < old.ddls.len() {
             out.push(SnapDdl { db: old.ddls[i].db.clone(), sql: old.ddls[i].sql.clone() })
@@ -868,7 +1171,7 @@ pub fn Engine.checkpoint(mut eng: Engine) -> u64 needs { std.sys.Fs } {
     // WAL before allocating the next one; otherwise a crash before rename could make
     // an old snapshot and a new marker indistinguishable.
     let highest_seen: u64 = 0u64
-    if read_snapshot(Engine.snapshot_path(eng)) is .Some(old_snap) {
+    if read_snapshot_meta(Engine.snapshot_path(eng)) is .Some(old_snap) {
         if old_snap.cpid > highest_seen { highest_seen = old_snap.cpid }
     }
     let existing_raw = wal_read_raw(eng.wal_path)
@@ -922,6 +1225,10 @@ pub fn Engine.checkpoint(mut eng: Engine) -> u64 needs { std.sys.Fs } {
     eng.next_checkpoint_id = cpid + 1u64
     eng.wal_frames_since_checkpoint = 0u64
     eng.wal_bytes_since_checkpoint = 0u64
+    // Checkpointing releases the old row-image encode buffer and WAL decode
+    // temporaries. Trim the allocator at this infrequent durable boundary so
+    // those temporaries do not permanently inflate RSS under years of churn.
+    let _ = std.mem.trim_heap()
     cpid
 }
 
@@ -1066,32 +1373,20 @@ priv fn apply_ops_direct(mut eng: Engine, ops: [TxOp]) {
     }
 }
 
-// Loads snapshot.bdbs into this engine and returns the number of materialized
-// recovery records. DDL is replayed with WAL logging disabled; row images are
-// applied through the same binary slot reconstruction used by startup recovery.
+// Loads snapshot.bdbs directly into this engine without materializing synthetic
+// recovery records. Returns DDL+table units applied; invalid images are ignored.
 pub fn Engine.load_snapshot(mut eng: Engine) -> u64 needs { std.sys.Fs, std.sys.Clock } {
     let snap_path = Engine.snapshot_path(eng)
-    if read_snapshot(snap_path) is .Some(snap) {
-        let cpid = snap.cpid
-        let records = snapshot_to_records(move snap)
-        let sess = Session.new(0u64, "")
-        let ri: u64 = 0u64
-        while ri < records.len() {
-            match records[ri] {
-                .Ddl { db, sql } => {
-                    sess.current_db = db.clone()
-                    if !db.is_empty() { eng.ensure_db(db) }
-                    let stmt = parse_sql(sql) catch { _ => Stmt.Noop }
-                    let _ = execute_stmt(mut eng, mut sess, stmt, sql, [], false)
-                }
-                .Commit(ops) => apply_ops_direct(mut eng, ops.view_of()),
-            }
-            ri = ri + 1u64
-        }
+    let exists = std.sys.Fs.exists(snap_path) catch { _ => false }
+    if !exists { return 0u64 }
+    let raw = std.sys.Fs.read(snap_path) catch { _ => [] }
+    if validate_snapshot_bytes(raw.view_of()) is .Some(cpid) {
+        let applied = apply_snapshot_stream_valid(mut eng, raw.view_of())
         if eng.next_checkpoint_id <= cpid {
             eng.next_checkpoint_id = cpid + 1u64
         }
-        return records.len()
+        let _ = std.mem.trim_heap()
+        return applied
     }
     0u64
 }
@@ -1151,6 +1446,51 @@ test "wal checkpoint snapshot compaction and exact slot recovery" {
         // user commit frames have been compacted away.
         assert recs.len() == 3u64
 
+    }
+}
+
+test "streaming snapshot recovery preserves slots and replays post-checkpoint wal" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/streamcp", true)
+        eng.ensure_db("benchdb")
+        let cols: Vec<ColDef> = [
+            ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+            ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(64)", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+        ]
+        let tbl = Table.new("items", cols, [], [])
+        let r1 = tbl.insert_row_direct([.Int(1), .Text("one")])
+        let r2 = tbl.insert_row_direct([.Int(2), .Text("two")])
+        let r3 = tbl.insert_row_direct([.Int(3), .Text("three")])
+        tbl.delete_row_direct(r2)
+        tbl.auto_inc = 9
+        if eng.dbs.remove("benchdb") is .Some(d) {
+            d.tables.insert("items", move tbl)
+            eng.dbs.insert("benchdb", move d)
+        }
+        wal_log_ddl(mut eng, "benchdb", "CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64))")
+        let cpid = Engine.checkpoint(mut eng)
+        assert cpid == 1u64
+        wal_log_commit(mut eng, [TxOp { kind: .Update, db: "benchdb", table: "items", row_id: r1, vals: [.Int(1), .Text("updated")] }])
+
+        let recovered = Engine.new("/streamcp", true)
+        let units = recover_snapshot_and_wal(mut recovered)
+        assert units >= 3u64
+        assert recovered.next_checkpoint_id == 2u64
+        if recovered.dbs.get_view("benchdb") is .Some(d) {
+            if d.tables.get_view("items") is .Some(t) {
+                assert t.rows.len() == 3u64
+                assert t.free_slots.len() == 1u64
+                assert t.rows[r1].alive
+                assert !t.rows[r2].alive
+                assert t.rows[r3].alive
+                assert t.rows[r1].vals[1] == .Text("updated")
+                assert t.auto_inc == 9
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
     }
 }
 
