@@ -1240,7 +1240,14 @@ priv fn exec_stmt_with_lock_retry(
 
     // 2a. SET variables: evaluate left-to-right ONCE per item; route any real
     // autocommit 0 -> 1 transition through write-ahead group commit before flipping autocommit.
+    // Restore prior global/session state if the implicit commit fails so SET is atomic.
     if eff_stmt is .SetVars(items) {
+        let prev_default_ac = std.sync.Shared.with_mutex(eng_shared) { eng => eng.default_autocommit }
+        let prev_sess_ac = sess.autocommit
+        let prev_fk = sess.fk_checks
+        let prev_lwt = sess.lock_wait_timeout_ms
+        let prev_mst = sess.max_statement_time_ms
+        let prev_user_vars = sess.user_vars.clone()
         let i: u64 = 0u64
         while i < items.len() {
             let need_ac_commit = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
@@ -1249,6 +1256,14 @@ priv fn exec_stmt_with_lock_retry(
             if need_ac_commit {
                 let cres = commit_active_tx_write_ahead(eng_shared, gc_sink, mut sess, deadline_ns)
                 if cres is .Err { .. } {
+                    let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+                        eng.default_autocommit = prev_default_ac
+                    }
+                    sess.autocommit = prev_sess_ac
+                    sess.fk_checks = prev_fk
+                    sess.lock_wait_timeout_ms = prev_lwt
+                    sess.max_statement_time_ms = prev_mst
+                    sess.user_vars = move prev_user_vars
                     return cres
                 }
                 sess.autocommit = true

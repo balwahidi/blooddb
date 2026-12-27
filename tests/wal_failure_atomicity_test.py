@@ -291,15 +291,17 @@ def test_review_regressions_ordered_publish_and_set_vars(port: int) -> None:
                   await c.query('SET autocommit = 0');
                   await c.query('UPDATE t SET n = 66 WHERE id = 1');
                   let err = null;
-                  try {{ await c.query('SET @enable = 1, autocommit = @enable'); }} catch (e) {{ err = e.errno; }}
+                  try {{ await c.query('SET GLOBAL autocommit = 0, @enable = 1, autocommit = @enable'); }} catch (e) {{ err = e.errno; }}
                   const [[r]] = await c2.query('SELECT n FROM t WHERE id = 1');
-                  await c.end(); await c2.end();
-                  console.log(JSON.stringify({{err, seenByC2: Number(r.n)}}));
+                  const c3 = await mysql.createConnection(cfg);
+                  const [[acRow]] = await c3.query('SELECT @@autocommit AS ac');
+                  await c.end(); await c2.end(); await c3.end();
+                  console.log(JSON.stringify({{err, seenByC2: Number(r.n), newConnAc: Number(acRow.ac)}}));
                 }})();
                 """
             )
         )
-        assert res_set["err"] == 1021 and res_set["seenByC2"] == 10, f"SET write-ahead failed: {res_set}"
+        assert res_set["err"] == 1021 and res_set["seenByC2"] == 10 and res_set["newConnAc"] == 1, f"SET write-ahead failed: {res_set}"
         resource.prlimit(srv.pid, resource.RLIMIT_FSIZE, (orig_soft, orig_hard))
 
         # 2. Concurrent autocommit inserts + deletes on PK table & concurrent insert + TRUNCATE on no-index table

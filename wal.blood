@@ -1274,10 +1274,12 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
     }
 
     let sess = Session.new(0u64, "")
+    let wal_replayed: u64 = 0u64
     let ri: u64 = start
     while ri < raw.records.len() {
         apply_recovery_record(mut eng, mut sess, raw.records[ri])
         applied = applied + 1u64
+        wal_replayed = wal_replayed + 1u64
         ri = ri + 1u64
     }
     let highest_seen: u64 = 0u64
@@ -1296,7 +1298,7 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
         if stat_result is .Ok(st) {
             eng.wal_bytes_since_checkpoint = st.len
         }
-        eng.wal_frames_since_checkpoint = applied
+        eng.wal_frames_since_checkpoint = wal_replayed
         eng.wal_counters_initialized = true
     }
     let _ = std.mem.trim_heap()
