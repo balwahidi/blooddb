@@ -116,61 +116,97 @@ pub fn tokenize(sql: str) -> Vec<Token> {
 
         let start = i
 
-        // Backtick-quoted identifier
+        // Backtick-quoted identifier (fast slice path when no escaped ``)
         if c == 96u8 {
             i = i + 1u64
-            let buf = std.bytes.Bytes.with_capacity(24u64)
+            let inner = i
+            let has_esc = false
             while i < n {
                 if b[i] == 96u8 {
                     if i + 1u64 < n && b[i + 1u64] == 96u8 {
-                        buf.push_byte(96u8)
+                        has_esc = true
                         i = i + 2u64
                     } else {
-                        i = i + 1u64
                         break
                     }
                 } else {
-                    buf.push_byte(b[i])
                     i = i + 1u64
                 }
             }
-            let txt = buf.to_str() ?? ""
+            let end_inner = i
+            if i < n && b[i] == 96u8 { i = i + 1u64 }
+            let txt = if !has_esc {
+                std.text.from_utf8_slice(b[inner..end_inner]) ?? ""
+            } else {
+                let buf = std.bytes.Bytes.with_capacity(end_inner - inner)
+                let k = inner
+                while k < end_inner {
+                    if b[k] == 96u8 && k + 1u64 < end_inner && b[k + 1u64] == 96u8 {
+                        buf.push_byte(96u8)
+                        k = k + 2u64
+                    } else {
+                        buf.push_byte(b[k])
+                        k = k + 1u64
+                    }
+                }
+                buf.to_str() ?? ""
+            }
             out.push(Token { kind: .QuotedIdent, text: txt, pos: start })
             continue
         }
 
-        // String literal '...' or "..."
+        // String literal '...' or "..." (fast slice path when no escape)
         if c == 39u8 || c == 34u8 {
             let quote = c
             i = i + 1u64
-            let buf = std.bytes.Bytes.with_capacity(32u64)
+            let inner = i
+            let has_esc = false
             while i < n {
                 let ch = b[i]
-                if ch == 92u8 && i + 1u64 < n { // backslash escape
-                    let nxt = b[i + 1u64]
-                    if nxt == 110u8 { buf.push_byte(10u8) }
-                    else if nxt == 114u8 { buf.push_byte(13u8) }
-                    else if nxt == 116u8 { buf.push_byte(9u8) }
-                    else if nxt == 48u8 { buf.push_byte(0u8) }
-                    else if nxt == 92u8 { buf.push_byte(92u8) }
-                    else if nxt == 39u8 { buf.push_byte(39u8) }
-                    else if nxt == 34u8 { buf.push_byte(34u8) }
-                    else { buf.push_byte(nxt) }
+                if ch == 92u8 && i + 1u64 < n {
+                    has_esc = true
                     i = i + 2u64
                 } else if ch == quote {
                     if i + 1u64 < n && b[i + 1u64] == quote {
-                        buf.push_byte(quote)
+                        has_esc = true
                         i = i + 2u64
                     } else {
-                        i = i + 1u64
                         break
                     }
                 } else {
-                    buf.push_byte(ch)
                     i = i + 1u64
                 }
             }
-            let txt = buf.to_str() ?? ""
+            let end_inner = i
+            if i < n && b[i] == quote { i = i + 1u64 }
+            let txt = if !has_esc {
+                std.text.from_utf8_slice(b[inner..end_inner]) ?? ""
+            } else {
+                let buf = std.bytes.Bytes.with_capacity(end_inner - inner)
+                let k = inner
+                while k < end_inner {
+                    let ch = b[k]
+                    if ch == 92u8 && k + 1u64 < end_inner {
+                        let nxt = b[k + 1u64]
+                        if nxt == 110u8 { buf.push_byte(10u8) }
+                        else if nxt == 114u8 { buf.push_byte(13u8) }
+                        else if nxt == 116u8 { buf.push_byte(9u8) }
+                        else if nxt == 48u8 { buf.push_byte(0u8) }
+                        else if nxt == 92u8 { buf.push_byte(92u8) }
+                        else if nxt == 39u8 { buf.push_byte(39u8) }
+                        else if nxt == 34u8 { buf.push_byte(34u8) }
+                        else { buf.push_byte(nxt) }
+                        k = k + 2u64
+                    } else if ch == quote && k + 1u64 < end_inner && b[k + 1u64] == quote {
+                        buf.push_byte(quote)
+                        k = k + 2u64
+                    } else {
+                        buf.push_byte(ch)
+                        k = k + 1u64
+                    }
+                }
+                buf.to_str() ?? ""
+            }
             out.push(Token { kind: .Str, text: txt, pos: start })
             continue
         }
