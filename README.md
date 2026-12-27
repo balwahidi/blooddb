@@ -22,7 +22,7 @@ The release build produces a self-contained ~1.1 MB native binary (`./blooddb`) 
 
 ## Run
 
-BloodDB **fails closed by default**, even on loopback: a non-empty `mysql_native_password` credential is required before the TCP listener will start. Configure credentials via environment variables or `--password-file` (preferred over `--password` so secrets are not exposed in process arguments).
+BloodDB **fails closed by default**, even on loopback: a non-empty `mysql_native_password` credential is required before the TCP listener will start. Configure credentials via environment variables (`BLOODDB_PASSWORD`) or `--password-file` / `BLOODDB_PASSWORD_FILE` (command-line `--password` is rejected so secrets are never exposed in process arguments).
 
 ```bash
 BLOODDB_USER=root BLOODDB_PASSWORD='your-strong-secret' \
@@ -34,8 +34,8 @@ Options:
 - `--data <dir>` — durable WAL + snapshot data directory (default: `./blooddb-data`)
 - `--db <name>` — optional default database to pre-create on startup
 - `--user <name>` / `BLOODDB_USER` — MySQL username (default: `root`, must be non-empty)
-- `--password-file <path>` / `BLOODDB_PASSWORD_FILE` — read `mysql_native_password` secret from a file (trailing newlines trimmed)
-- `--password <pw>` / `BLOODDB_PASSWORD` — `mysql_native_password` secret (required; startup fails if absent or empty)
+- `--password-file <path>` / `BLOODDB_PASSWORD_FILE` — read `mysql_native_password` secret from a file (only trailing CR/LF line endings trimmed)
+- `BLOODDB_PASSWORD` — `mysql_native_password` secret via environment variable (required if no password file is set; startup fails if absent or empty)
 - `--workers <n>` — bounded connection worker count (default: `32`, range `1..=256`)
 - `--no-fsync` — disable per-commit `fsync` (faster for ephemeral test fixtures; default is `fsync=on`)
 

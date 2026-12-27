@@ -712,12 +712,13 @@ pub fn LockManager.clear_wait(mut lm: LockManager, tx_id: u64) {
 
 pub fn LockManager.has_other_tx_lock_on_table(lm: LockManager, db: str, table: str, except_tx: u64) -> bool {
     let p_row = "${ascii_to_lower(db)}.${ascii_to_lower(table)}:"
+    let p_uk = "UK:${p_row}"
     let p_uniq = "u:${p_row}"
     let keys = lm.row_locks.keys()
     let i: u64 = 0u64
     while i < keys.len() {
         let k = keys[i]
-        if k.starts_with(p_row) || k.starts_with(p_uniq) {
+        if k.starts_with(p_row) || k.starts_with(p_uk) || k.starts_with(p_uniq) {
             if lm.row_locks.lookup(k) is .Some(holder) {
                 if holder != except_tx { return true }
             }
@@ -895,6 +896,8 @@ pub struct Engine {
     pub checkpoint_meta_initialized: bool,
     pub last_snapshot_bytes: u64,
     pub last_snapshot_live_rows: u64,
+    pub default_autocommit: bool,
+    pub wal_repair_failed: bool,
 }
 
 pub fn Engine.snapshot_path(eng: Engine) -> str {
@@ -928,6 +931,8 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         checkpoint_meta_initialized: false,
         last_snapshot_bytes: 0u64,
         last_snapshot_live_rows: 0u64,
+        default_autocommit: true,
+        wal_repair_failed: false,
     }
 }
 

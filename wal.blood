@@ -338,6 +338,7 @@ priv struct WalCheckpointMark {
 priv struct RawWalRead {
     records: Vec<WalRecord>,
     marks: Vec<WalCheckpointMark>,
+    repair_failed: bool,
 }
 
 priv fn decode_commit_body(body: [u8]) -> Option<Vec<TxOp>> {
@@ -422,17 +423,17 @@ priv fn migrate_legacy_wal(wal_path: str) needs { std.sys.Fs } {
 priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
     let out: Vec<WalRecord> = []
     let marks: Vec<WalCheckpointMark> = []
-    if wal_path.is_empty() { return RawWalRead { records: out, marks } }
+    if wal_path.is_empty() { return RawWalRead { records: out, marks, repair_failed: false } }
     migrate_legacy_wal(wal_path)
     let exists = std.sys.Fs.exists(wal_path) catch { _ => false }
-    if !exists { return RawWalRead { records: out, marks } }
-    let raw = std.sys.Fs.read(wal_path) catch { _ => { return RawWalRead { records: out, marks } } }
+    if !exists { return RawWalRead { records: out, marks, repair_failed: false } }
+    let raw = std.sys.Fs.read(wal_path) catch { _ => { return RawWalRead { records: out, marks, repair_failed: false } } }
     let buf = raw.view_of()
     let pos: u64 = 0u64
     if buf.len >= 8u64 && read_u32_le(buf, 0u64) == WAL_FILE_MAGIC {
         let version = read_u16_le(buf, 4u64)
         if version != WAL_FILE_VERSION {
-            return RawWalRead { records: out, marks }
+            return RawWalRead { records: out, marks, repair_failed: false }
         }
         pos = 8u64
     }
@@ -472,6 +473,7 @@ priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
     // If a torn/corrupt tail was encountered, truncate and durably fsync the WAL
     // at valid_end BEFORE any new frames can be appended, so subsequent commits
     // remain reachable across future restarts.
+    let repair_failed = false
     if valid_end < buf.len {
         let clean = buf[0u64..valid_end]
         let tmp_wal = "${wal_path}.trunc.tmp"
@@ -482,9 +484,9 @@ priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
             if !parent.is_empty() { sync_dir_quiet(parent) }
             true
         } catch { _ => false }
-        let _ = ok
+        if !ok { repair_failed = true }
     }
-    RawWalRead { records: out, marks }
+    RawWalRead { records: out, marks, repair_failed }
 }
 
 priv struct SnapRow {
@@ -606,11 +608,18 @@ priv fn snapshot_encode_capacity(eng: Engine, ddls: [SchemaDdl]) -> u64 {
     let size = eng.last_snapshot_bytes
     let live = live_row_count(eng)
     let avg_row_bytes = if eng.last_snapshot_live_rows > 0u64 { eng.last_snapshot_bytes / eng.last_snapshot_live_rows } else { 64u64 }
+    // Bound per-new-row estimate so a single multi-MB outlier row followed by many
+    // small inserts never requests gigabytes up front; Bytes grows dynamically if needed.
+    let capped_per_row = if avg_row_bytes + 16u64 > 256u64 { 256u64 } else { avg_row_bytes + 16u64 }
     if live > eng.last_snapshot_live_rows {
-        size = size + (live - eng.last_snapshot_live_rows) * (avg_row_bytes + 16u64)
+        let added = live - eng.last_snapshot_live_rows
+        let grow = added * capped_per_row
+        let max_grow: u64 = 32u64 * 1024u64 * 1024u64
+        size = size + (if grow > max_grow { max_grow } else { grow })
     } else if live < eng.last_snapshot_live_rows {
         let shrink_rows = eng.last_snapshot_live_rows - live
-        let shrink = shrink_rows * ((avg_row_bytes / 2u64) + 8u64)
+        let shrink_per = if (avg_row_bytes / 2u64) + 8u64 > 256u64 { 256u64 } else { (avg_row_bytes / 2u64) + 8u64 }
+        let shrink = shrink_rows * shrink_per
         if shrink < size / 2u64 {
             size = size - shrink
         } else {
@@ -1196,6 +1205,9 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
     }
 
     let raw = wal_read_raw(eng.wal_path)
+    if raw.repair_failed {
+        eng.wal_repair_failed = true
+    }
     let start: u64 = 0u64
     if has_snapshot {
         let found = false
@@ -1209,8 +1221,26 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
             }
             mi = ix
         }
-        if !found && raw.records.len() > 0u64 {
-            start = raw.records.len()
+        if !found {
+            if raw.records.len() > 0u64 {
+                start = raw.records.len()
+            } else if !eng.wal_path.is_empty() && !raw.repair_failed {
+                // Snapshot-only startup (missing or empty WAL): seed WAL with the
+                // snapshot's checkpoint marker so subsequent commits survive restart.
+                let payload = checkpoint_payload(snap_cpid)
+                let marker = encode_frame(WAL_KIND_CHECKPOINT, payload.view_of())
+                let seed = std.bytes.Bytes.with_capacity(8u64 + marker.len())
+                let hdr = wal_file_header()
+                seed.push_bytes(hdr.view_of())
+                seed.push_bytes(marker.view_of())
+                let seeded = try {
+                    std.sys.Fs.write_durable(eng.wal_path, seed.view_of(), std.os.SyncMode.Ordered)?
+                    let parent = std.path.parent(eng.wal_path) catch { _ => "" }
+                    if !parent.is_empty() { sync_dir_quiet(parent) }
+                    true
+                } catch { _ => false }
+                if !seeded { eng.wal_repair_failed = true }
+            }
         }
     }
 
@@ -1354,7 +1384,6 @@ pub fn Engine.checkpoint(mut eng: Engine) -> u64 needs { std.sys.Fs } {
     // The lazy fallback preserves direct-Engine correctness without making steady
     // checkpoints reread the prior snapshot or WAL.
     ensure_checkpoint_meta(mut eng)
-    let _ = Engine.compact_storage(mut eng)
     let cpid = eng.next_checkpoint_id
     let ddls = collect_schema_ddls(eng)
     let image = encode_snapshot(eng, cpid, ddls.view_of())
@@ -1393,6 +1422,7 @@ pub fn Engine.checkpoint(mut eng: Engine) -> u64 needs { std.sys.Fs } {
     } catch { _ => false }
     if !rotated { return 0u64 }
 
+    let _ = Engine.compact_storage(mut eng)
     note_snapshot_image(mut eng, image.len())
     eng.next_checkpoint_id = cpid + 1u64
     eng.wal_frames_since_checkpoint = 0u64
@@ -1418,7 +1448,6 @@ pub struct PreparedCheckpoint {
 pub fn Engine.prepare_checkpoint_image(mut eng: Engine) -> Option<PreparedCheckpoint> needs { std.sys.Fs } {
     if eng.wal_path.is_empty() || eng.data_dir.is_empty() { return .None }
     ensure_checkpoint_meta(mut eng)
-    let _ = Engine.compact_storage(mut eng)
     let cpid = eng.next_checkpoint_id
     let ddls = collect_schema_ddls(eng)
     let image = encode_snapshot(eng, cpid, ddls.view_of())
@@ -1517,6 +1546,7 @@ pub fn Engine.finish_checkpoint_rotate(
     } catch { _ => false }
     if !rotated { return 0u64 }
 
+    let _ = Engine.compact_storage(mut eng)
     note_snapshot_image(mut eng, image_len)
 
     // Adaptive WAL checkpoint threshold: scale with dataset size (2 MiB .. 16 MiB)
@@ -1828,5 +1858,72 @@ test "torn WAL tail truncation allows subsequent durable commits to survive seco
         let s3 = Session.new(3u64, "tdb")
         let q2 = execute_sql(mut eng3, mut s3, "SELECT COUNT(*), SUM(v) FROM t", [])
         assert q2 is .Rows { rows, .. } && rows[0][0] == .Int(2) && rows[0][1] == .Int(300)
+    }
+}
+
+test "mixed-size snapshot capacity stays bounded after large row then small inserts" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let dir = "/mixedcapdb"
+        let eng = Engine.new(dir, true)
+        let s1 = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut s1, "CREATE DATABASE mdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "USE mdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE blobs (id INT PRIMARY KEY, body TEXT)", []) is .Ok { .. }
+
+        let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let kb = "${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}"
+        let big_b = std.bytes.Bytes.with_capacity(1048576u64)
+        let bi: u64 = 0u64
+        while bi < 1024u64 {
+            big_b.push_str(kb)
+            bi = bi + 1u64
+        }
+        let big = std.text.from_utf8_slice(big_b.view_of()) ?? ""
+        assert execute_sql(mut eng, mut s1, "INSERT INTO blobs VALUES (1, ?)", [.Text(big)]) is .Ok { .. }
+        assert Engine.checkpoint(mut eng) > 0u64
+
+        let i: i64 = 2
+        while i <= 2049 {
+            assert execute_sql(mut eng, mut s1, "INSERT INTO blobs VALUES (?, 'x')", [.Int(i)]) is .Ok { .. }
+            i = i + 1
+        }
+        let ddls = collect_schema_ddls(eng)
+        let cap = snapshot_encode_capacity(eng, ddls.view_of())
+        assert cap < 40u64 * 1024u64 * 1024u64
+        assert Engine.checkpoint(mut eng) > 0u64
+
+        let eng2 = Engine.new(dir, true)
+        let _ = recover_snapshot_and_wal(mut eng2)
+        let s2 = Session.new(2u64, "mdb")
+        let cnt = execute_sql(mut eng2, mut s2, "SELECT COUNT(*) FROM blobs", [])
+        assert cnt is .Rows { rows, .. } && rows[0][0] == .Int(2049)
+        let big_len = execute_sql(mut eng2, mut s2, "SELECT LENGTH(body) FROM blobs WHERE id = 1", [])
+        assert big_len is .Rows { rows, .. } && rows[0][0] == .Int(1048576)
+    }
+}
+
+test "snapshot-only startup seeds WAL marker so subsequent writes survive restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let dir = "/snaponlydb"
+        let eng1 = Engine.new(dir, true)
+        let s1 = Session.new(1u64, "")
+        assert execute_sql(mut eng1, mut s1, "CREATE DATABASE sdb", []) is .Ok { .. }
+        assert execute_sql(mut eng1, mut s1, "USE sdb", []) is .Ok { .. }
+        assert execute_sql(mut eng1, mut s1, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng1, mut s1, "INSERT INTO t VALUES (1, 10)", []) is .Ok { .. }
+        assert Engine.checkpoint(mut eng1) > 0u64
+
+        std.sys.Fs.remove(eng1.wal_path)?
+
+        let eng2 = Engine.new(dir, true)
+        let _ = recover_snapshot_and_wal(mut eng2)
+        let s2 = Session.new(2u64, "sdb")
+        assert execute_sql(mut eng2, mut s2, "INSERT INTO t VALUES (2, 20)", []) is .Ok { .. }
+
+        let eng3 = Engine.new(dir, true)
+        let _ = recover_snapshot_and_wal(mut eng3)
+        let s3 = Session.new(3u64, "sdb")
+        let q = execute_sql(mut eng3, mut s3, "SELECT COUNT(*), SUM(v) FROM t", [])
+        assert q is .Rows { rows, .. } && rows[0][0] == .Int(2) && rows[0][1] == .Int(30)
     }
 }

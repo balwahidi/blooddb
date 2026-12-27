@@ -228,14 +228,16 @@ async function run() {
     assert.notEqual(noPw.status, 0, 'server must refuse to start with missing password');
     const emptyPw = spawnSync(BIN, ['--port', String(PORT), '--data', DATA_DIR], { env: { ...cleanEnv, BLOODDB_PASSWORD: '' }, encoding: 'utf8' });
     assert.notEqual(emptyPw.status, 0, 'server must refuse to start with empty password');
+    const cliPw = spawnSync(BIN, ['--port', String(PORT), '--data', DATA_DIR, '--password', 'secret'], { env: cleanEnv, encoding: 'utf8' });
+    assert.notEqual(cliPw.status, 0, 'server must refuse --password CLI flag');
 
-    // 8b. Start via --password-file (never logging the secret)
+    // 8b. Start via --password-file (strips only trailing CR/LF, preserves trailing space, never logs secret)
     const pwFile = `${DATA_DIR}/test.pw`;
-    fs.writeFileSync(pwFile, 'test-secret-42\n', { mode: 0o600 });
+    fs.writeFileSync(pwFile, 'test-secret-42 \r\n', { mode: 0o600 });
     srv = await startServer(['--user', 'admin', '--password-file', pwFile], { BLOODDB_PASSWORD: '' });
     assert.ok(!srv.stderr.includes('test-secret-42'), 'server startup log must never contain password');
 
-    // 8c. Empty client password, wrong password, wrong username all rejected with 1045
+    // 8c. Empty client password, wrong password, stripped-space password, wrong username all rejected with 1045
     let emptyClientErr = null;
     try {
       const cEmpty = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'admin', password: '' });
@@ -245,20 +247,20 @@ async function run() {
 
     let badPwErr = null;
     try {
-      const cBad = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'admin', password: 'wrong' });
+      const cBad = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'admin', password: 'test-secret-42' });
       await cBad.end();
     } catch (e) { badPwErr = e; }
-    assert.ok(badPwErr && badPwErr.errno === 1045, 'wrong password must fail with ER_ACCESS_DENIED_ERROR (1045)');
+    assert.ok(badPwErr && badPwErr.errno === 1045, 'password without preserved trailing space must fail with 1045');
 
     let badUserErr = null;
     try {
-      const cBadU = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'root', password: 'test-secret-42' });
+      const cBadU = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'root', password: 'test-secret-42 ' });
       await cBadU.end();
     } catch (e) { badUserErr = e; }
     assert.ok(badUserErr && badUserErr.errno === 1045, 'wrong username must fail with ER_ACCESS_DENIED_ERROR (1045)');
 
-    // 8d. Valid credentials succeed
-    const cAuth = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'admin', password: 'test-secret-42' });
+    // 8d. Valid credentials with preserved trailing space succeed
+    const cAuth = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'admin', password: 'test-secret-42 ' });
     const [[authRow]] = await cAuth.query('SELECT 1 + 1 AS s');
     assert.equal(Number(authRow.s), 2);
     await cAuth.end();

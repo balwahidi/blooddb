@@ -5,11 +5,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const mysql = require('mysql2/promise');
 
-const BIN = process.env.BLOODDB_BIN || path.resolve(import.meta.dirname, '..', 'blooddb');
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const BIN = process.env.BLOODDB_BIN || path.resolve(THIS_DIR, '..', 'blooddb');
 const PORT = Number(process.env.BLOODDB_PORT || 3321);
 const DATA_DIR = process.env.BLOODDB_DATA || '/tmp/blooddb-multiyear-bench';
 const WAL = path.join(DATA_DIR, 'wal.bdb');
@@ -446,7 +448,7 @@ async function run() {
       [`UPDATE inventory_events SET qty_after = qty_after + 1 WHERE event_day % 13 = 0`, 'update_events'],
       [`DELETE FROM sale_lines WHERE id BETWEEN 5001 AND 8000`, 'delete_interior_1'],
       [`DELETE FROM sale_lines WHERE id BETWEEN 20001 AND 22500`, 'delete_interior_2'],
-      [`DELETE FROM inventory_events WHERE id BETWEEN 14001 AND 15000`, 'delete_trailing_events'],
+      [`DELETE FROM inventory_events WHERE id BETWEEN ${Math.max(1, EVENT_COUNT - 999)} AND ${EVENT_COUNT}`, 'delete_trailing_events'],
     ]) {
       const beforeCp = checkpointId();
       state.maxWalBytes = Math.max(state.maxWalBytes, fileSize(WAL));
@@ -562,7 +564,8 @@ async function run() {
       elapsed_ms: performance.now() - started,
     };
     console.log(JSON.stringify(result, null, 2));
-    if (!countsMatch || !checksumsMatch || !autoIncPreserved || checkpointIds.length < 2 || concurrentCheckpoint.matched_checkpoint_windows.length === 0) {
+    const minCheckpoints = Number(process.env.BENCH_MIN_CHECKPOINTS ?? (DAYS >= 365 && EVENT_COUNT >= 15000 ? 2 : 0));
+    if (!countsMatch || !checksumsMatch || !autoIncPreserved || checkpointIds.length < minCheckpoints || (minCheckpoints > 0 && concurrentCheckpoint.matched_checkpoint_windows.length === 0)) {
       process.exitCode = 1;
     }
     await recovered.end();

@@ -622,14 +622,34 @@ pub fn execute_stmt(
                 return .Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout exceeded; table is locked by an active transaction" }
             }
             // TRUNCATE TABLE is DDL: discard any buffered uncommitted ops for this table
+            // and adjust savepoint op_len offsets so ROLLBACK TO SAVEPOINT remains exact.
             if sess.tx.active {
                 let kept: Vec<TxOp> = []
+                let new_sp_lens: Vec<u64> = []
+                let si: u64 = 0u64
+                while si < sess.tx.savepoints.len() {
+                    new_sp_lens.push(0u64)
+                    si = si + 1u64
+                }
                 let oi: u64 = 0u64
                 while oi < sess.tx.ops.len() {
                     if !(sess.tx.ops[oi].db == target_db && sess.tx.ops[oi].table == tbl_k) {
+                        let kept_idx = kept.len()
                         kept.push(sess.tx.ops[oi].clone())
+                        let sj: u64 = 0u64
+                        while sj < sess.tx.savepoints.len() {
+                            if oi < sess.tx.savepoints[sj].op_len {
+                                new_sp_lens[sj] = kept_idx + 1u64
+                            }
+                            sj = sj + 1u64
+                        }
                     }
                     oi = oi + 1u64
+                }
+                let sk: u64 = 0u64
+                while sk < sess.tx.savepoints.len() {
+                    sess.tx.savepoints[sk].op_len = new_sp_lens[sk]
+                    sk = sk + 1u64
                 }
                 sess.tx.ops = move kept
             }
@@ -807,16 +827,18 @@ pub fn execute_stmt(
                     sess.user_vars.insert(low, move v)
                 } else {
                     if low == "autocommit" {
-                        if !it.is_global {
-                            let new_ac = match it.expr {
-                                .Col { name: kw, .. } => {
-                                    let up = ascii_to_upper(kw)
-                                    if up == "ON" || up == "TRUE" { true }
-                                    else if up == "OFF" || up == "FALSE" { false }
-                                    else { Value.is_truthy(v) }
-                                }
-                                _ => Value.is_truthy(v),
+                        let new_ac = match it.expr {
+                            .Col { name: kw, .. } => {
+                                let up = ascii_to_upper(kw)
+                                if up == "ON" || up == "TRUE" { true }
+                                else if up == "OFF" || up == "FALSE" { false }
+                                else { Value.is_truthy(v) }
                             }
+                            _ => Value.is_truthy(v),
+                        }
+                        if it.is_global {
+                            eng.default_autocommit = new_ac
+                        } else {
                             if new_ac && !sess.autocommit && sess.tx.active {
                                 let _ = commit_tx(mut eng, mut sess, log_wal)
                             }
@@ -1493,9 +1515,10 @@ priv fn try_indexed_scan(
                 }
             }
         }
-        if extract_range_pred(w, eng, sess, params) is .Some((col_name, lo_val, hi_val)) {
+        if extract_range_pred(w, tbl_k, tbl_k, eng, sess, params) is .Some((col_name, lo_val, hi_val)) {
             if Value.as_i64(lo_val) is .Some(lo_i) && Value.as_i64(hi_val) is .Some(hi_i) {
-                if hi_i >= lo_i && (hi_i - lo_i) <= 4096 {
+                let width_u: u64 = if hi_i >= lo_i { hi_i.to_u64() - lo_i.to_u64() } else { 9999u64 }
+                if hi_i >= lo_i && width_u <= 4096u64 {
                     if eng.dbs.get_view(db_k) is .Some(d) {
                         if d.tables.get_view(tbl_k) is .Some(t) {
                             if t.col_index(col_name) is .Some(ci) {
@@ -1522,7 +1545,7 @@ priv fn try_indexed_scan(
                                 if has_idx {
                                     let out: Vec<LiveRow> = []
                                     let k = lo_i
-                                    while k <= hi_i {
+                                    while true {
                                         if t.lookup_by_col(ci, .Int(k)) is .Some(rids) {
                                             let ri: u64 = 0u64
                                             while ri < rids.len() {
@@ -1533,6 +1556,7 @@ priv fn try_indexed_scan(
                                                 ri = ri + 1u64
                                             }
                                         }
+                                        if k == hi_i { break }
                                         k = k + 1
                                     }
                                     return .Some((t.cols.clone(), out))
@@ -1593,12 +1617,18 @@ priv fn extract_eq_pred(e: Expr, eng: Engine, sess: Session, params: [Value]) ->
     }
 }
 
-priv fn extract_range_pred(e: Expr, eng: Engine, sess: Session, params: [Value]) -> Option<(str, Value, Value)> needs { std.sys.Clock } {
+priv fn col_matches_target_table(col_tbl: str, tbl_k: str, alias: str) -> bool {
+    if col_tbl.is_empty() { return true }
+    let low = ascii_to_lower(col_tbl)
+    low == tbl_k || (!alias.is_empty() && low == alias)
+}
+
+priv fn extract_range_pred(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value]) -> Option<(str, Value, Value)> needs { std.sys.Clock } {
     match e {
         .Between { expr, lo, hi, negated } => {
             if !negated {
-                if expr is .Col { name, .. } {
-                    if is_const_expr(lo) && is_const_expr(hi) {
+                if expr is .Col { table: col_tbl, name } {
+                    if col_matches_target_table(col_tbl, tbl_k, alias) && is_const_expr(lo) && is_const_expr(hi) {
                         let lv = eval_expr(eng, sess, lo, EvalRow.empty(), params)
                         let hv = eval_expr(eng, sess, hi, EvalRow.empty(), params)
                         return .Some((name.clone(), lv, hv))
@@ -1612,8 +1642,9 @@ priv fn extract_range_pred(e: Expr, eng: Engine, sess: Session, params: [Value])
                 // Match (col >= lo AND col <= hi) or (col <= hi AND col >= lo)
                 if left is .Binary { op: lop, left: ll, right: lr } && right is .Binary { op: rop, left: rl, right: rr } {
                     if lop == .Ge && rop == .Le {
-                        if ll is .Col { name: n1, .. } && rl is .Col { name: n2, .. } {
-                            if ascii_to_lower(n1) == ascii_to_lower(n2) && is_const_expr(lr) && is_const_expr(rr) {
+                        if ll is .Col { table: t1, name: n1 } && rl is .Col { table: t2, name: n2 } {
+                            if col_matches_target_table(t1, tbl_k, alias) && col_matches_target_table(t2, tbl_k, alias) &&
+                               ascii_to_lower(n1) == ascii_to_lower(n2) && is_const_expr(lr) && is_const_expr(rr) {
                                 let lv = eval_expr(eng, sess, lr, EvalRow.empty(), params)
                                 let hv = eval_expr(eng, sess, rr, EvalRow.empty(), params)
                                 return .Some((n1.clone(), lv, hv))
@@ -1621,8 +1652,8 @@ priv fn extract_range_pred(e: Expr, eng: Engine, sess: Session, params: [Value])
                         }
                     }
                 }
-                if extract_range_pred(left, eng, sess, params) is .Some(p) { return .Some(p) }
-                return extract_range_pred(right, eng, sess, params)
+                if extract_range_pred(left, tbl_k, alias, eng, sess, params) is .Some(p) { return .Some(p) }
+                return extract_range_pred(right, tbl_k, alias, eng, sess, params)
             }
             .None
         }
@@ -2046,8 +2077,8 @@ priv fn fast_group_plan(sel: SelectStmt, t: Table, tbl_k: str, alias: str) -> Op
             } else {
                 return .None
             }
-        } else if e is .Func { name, args, distinct, .. } {
-            if distinct { return .None }
+        } else if e is .Func { name, args, distinct, over } {
+            if distinct || over is .Some(_) { return .None }
             let kind_opt: Option<FastAggKind> = if name == "COUNT" {
                 if args.len() == 0u64 || (args.len() > 0u64 && args[0] is .Star { .. }) {
                     .Some(.CountStar)
@@ -2131,8 +2162,28 @@ priv fn fast_eval_simple_expr(
                         .Le => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) }),
                         .Gt => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) }),
                         .Ge => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) }),
-                        .And => .Some(.Int(if Value.is_truthy(lv) && Value.is_truthy(rv) { 1 } else { 0 })),
-                        .Or => .Some(.Int(if Value.is_truthy(lv) || Value.is_truthy(rv) { 1 } else { 0 })),
+                        .And => {
+                            let l_null = Value.is_null(lv)
+                            let r_null = Value.is_null(rv)
+                            if (!l_null && !Value.is_truthy(lv)) || (!r_null && !Value.is_truthy(rv)) {
+                                .Some(.Int(0))
+                            } else if l_null || r_null {
+                                .Some(.Null)
+                            } else {
+                                .Some(.Int(1))
+                            }
+                        }
+                        .Or => {
+                            let l_null = Value.is_null(lv)
+                            let r_null = Value.is_null(rv)
+                            if (!l_null && Value.is_truthy(lv)) || (!r_null && Value.is_truthy(rv)) {
+                                .Some(.Int(1))
+                            } else if l_null || r_null {
+                                .Some(.Null)
+                            } else {
+                                .Some(.Int(0))
+                            }
+                        }
                         .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor => .Some(eval_arith(op, lv, rv)),
                         _ => .None,
                     }
@@ -2296,7 +2347,7 @@ priv fn try_fast_group_select(
             if sel.where_expr is .Some(w_idx) && t.rows.len() > 256u64 {
                 let indexed_col: Option<str> = if extract_eq_pred(w_idx, eng, sess, params) is .Some((col_eq, _)) {
                     .Some(col_eq)
-                } else if extract_range_pred(w_idx, eng, sess, params) is .Some((col_rg, _, _)) {
+                } else if extract_range_pred(w_idx, tbl_k, alias, eng, sess, params) is .Some((col_rg, _, _)) {
                     .Some(col_rg)
                 } else {
                     .None
@@ -2366,7 +2417,16 @@ priv fn try_fast_group_select(
                                         scan_g = scan_g + 1u64
                                     }
                                 } else {
-                                    let key = encode_all_vals_key(key_vals)
+                                    let folded: Vec<Value> = []
+                                    let fi: u64 = 0u64
+                                    while fi < key_vals.len() {
+                                        folded.push(match key_vals[fi] {
+                                            .Text(s) => .Text(ascii_to_lower(s)),
+                                            other => other.clone(),
+                                        })
+                                        fi = fi + 1u64
+                                    }
+                                    let key = encode_all_vals_key(folded)
                                     if key_to_g.lookup(key) is .Some(existing) {
                                         found_g = .Some(existing)
                                     }
@@ -2375,7 +2435,16 @@ priv fn try_fast_group_select(
                                     existing
                                 } else {
                                     let nidx = accs.len()
-                                    let key = encode_all_vals_key(key_vals)
+                                    let folded: Vec<Value> = []
+                                    let fi: u64 = 0u64
+                                    while fi < key_vals.len() {
+                                        folded.push(match key_vals[fi] {
+                                            .Text(s) => .Text(ascii_to_lower(s)),
+                                            other => other.clone(),
+                                        })
+                                        fi = fi + 1u64
+                                    }
+                                    let key = encode_all_vals_key(folded)
                                     key_to_g.insert(key, nidx)
                                     let states: Vec<FastAggState> = []
                                     let z: u64 = 0u64
@@ -5093,5 +5162,80 @@ test "integer primary key swap through spare key preserves PK lookups" {
         assert r1 is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Text("b")
         let r2 = execute_sql(mut eng, mut s1, "SELECT v FROM t WHERE id = 2", [])
         assert r2 is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Text("a")
+    }
+}
+
+test "review fixes: BIGINT bounds, correlated range, truncate savepoints, window, 3VL, >16 CI groups, global autocommit, UK lock" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memrevfixes", false)
+        let s1 = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut s1, "CREATE DATABASE rdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "USE rdb", []) is .Ok { .. }
+
+        // 1. BIGINT range near i64::MAX and wide negative-to-positive range
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE bigt (id BIGINT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO bigt VALUES (-5000000000000000000, 1), (9223372036854775806, 2), (9223372036854775807, 3)", []) is .Ok { .. }
+        let b1 = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM bigt WHERE id BETWEEN 9223372036854775805 AND 9223372036854775807", [])
+        assert b1 is .Rows { rows, .. } && rows[0][0] == .Int(2)
+        let b2 = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM bigt WHERE id BETWEEN -9000000000000000000 AND 9000000000000000000", [])
+        assert b2 is .Rows { rows, .. } && rows[0][0] == .Int(1)
+
+        // 2. Correlated range predicate qualifier check
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE o (id INT PRIMARY KEY)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE i (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO o VALUES (2)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO i VALUES (10, 77)", []) is .Ok { .. }
+        let cr = execute_sql(mut eng, mut s1, "SELECT (SELECT COUNT(*) FROM i WHERE o.id BETWEEN 1 AND 5) FROM o", [])
+        assert cr is .Rows { rows, .. } && rows[0][0] == .Int(1)
+
+        // 3. TRUNCATE TABLE inside tx adjusts savepoint op_len
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE t1 (id INT PRIMARY KEY)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE t2 (id INT PRIMARY KEY)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t1 VALUES (1)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "SAVEPOINT sp1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t2 VALUES (10)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "TRUNCATE TABLE t1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "ROLLBACK TO SAVEPOINT sp1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "COMMIT", []) is .Ok { .. }
+        let t2c = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM t2", [])
+        assert t2c is .Rows { rows, .. } && rows[0][0] == .Int(0)
+
+        // 4. Window COUNT(*) OVER () must not collapse rows
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE wt (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO wt VALUES (1, 10), (2, 20), (3, 30)", []) is .Ok { .. }
+        let wr = execute_sql(mut eng, mut s1, "SELECT COUNT(*) OVER () FROM wt", [])
+        assert wr is .Rows { rows, .. } && rows.len() == 3u64 && rows[0][0] == .Int(3)
+
+        // 5. Fast aggregate predicate 3VL NULL handling
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE n3 (id INT PRIMARY KEY, a INT, b INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO n3 VALUES (1, NULL, 1), (2, NULL, 0), (3, 1, NULL)", []) is .Ok { .. }
+        let n3r = execute_sql(mut eng, mut s1, "SELECT COUNT(*) FROM n3 WHERE NOT (a = 1 AND b = 1)", [])
+        // Row 1: NULL AND TRUE = NULL -> NOT NULL = NULL (excluded)
+        // Row 2: NULL AND FALSE = FALSE -> NOT FALSE = TRUE (included)
+        // Row 3: TRUE AND NULL = NULL -> NOT NULL = NULL (excluded)
+        assert n3r is .Rows { rows, .. } && rows[0][0] == .Int(1)
+
+        // 6. Case-insensitive GROUP BY > 16 groups
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE cg (id INT PRIMARY KEY, g VARCHAR(16))", []) is .Ok { .. }
+        let gi: i64 = 1
+        while gi <= 18 {
+            assert execute_sql(mut eng, mut s1, "INSERT INTO cg VALUES (?, ?)", [.Int(gi), .Text("grp${gi}")]) is .Ok { .. }
+            gi = gi + 1
+        }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO cg VALUES (19, 'GRP1')", []) is .Ok { .. }
+        let cgr = execute_sql(mut eng, mut s1, "SELECT g, COUNT(*) FROM cg GROUP BY g", [])
+        assert cgr is .Rows { rows, .. } && rows.len() == 18u64
+
+        // 7. SET GLOBAL autocommit updates Engine.default_autocommit
+        assert eng.default_autocommit == true
+        assert execute_sql(mut eng, mut s1, "SET GLOBAL autocommit = 0", []) is .Ok { .. }
+        assert eng.default_autocommit == false
+
+        // 8. LockManager detects UK: locks for TRUNCATE TABLE
+        let _ = eng.locks.try_acquire(42u64, "UK:rdb.wt:k1")
+        assert eng.locks.has_other_tx_lock_on_table("rdb", "wt", 99u64) == true
+        eng.locks.release_all(42u64)
+        assert eng.locks.has_other_tx_lock_on_table("rdb", "wt", 99u64) == false
     }
 }

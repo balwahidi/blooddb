@@ -27,9 +27,9 @@ pub fn main() fails { std.sys.IoError } {
             } else if args[i] == "--user" && i + 1u64 < args.len() {
                 auth_user = args[i + 1u64].clone()
                 i = i + 2u64
-            } else if args[i] == "--password" && i + 1u64 < args.len() {
-                auth_password = args[i + 1u64].clone()
-                i = i + 2u64
+            } else if args[i] == "--password" {
+                std.sys.Stdio.eprintln("BloodDB refused --password on the command line (exposed in process arguments). Use BLOODDB_PASSWORD or --password-file / BLOODDB_PASSWORD_FILE.")
+                fail std.sys.io_of(std.os.EINVAL, "CLI --password flag is disabled for security")
             } else if args[i] == "--password-file" && i + 1u64 < args.len() {
                 auth_password_file = args[i + 1u64].clone()
                 i = i + 2u64
@@ -47,14 +47,19 @@ pub fn main() fails { std.sys.IoError } {
 
         if !auth_password_file.is_empty() {
             let pw_bytes = std.sys.Fs.read(auth_password_file)?
-            let pw_txt = std.text.from_utf8_slice(pw_bytes.view_of()) ?? ""
-            auth_password = pw_txt.trim_end().clone()
+            // Strip only trailing CR/LF line endings so passwords ending in spaces/tabs stay intact.
+            let end_len = pw_bytes.len()
+            while end_len > 0u64 && (pw_bytes[end_len - 1u64] == 10u8 || pw_bytes[end_len - 1u64] == 13u8) {
+                end_len = end_len - 1u64
+            }
+            let pw_txt = std.text.from_utf8_slice(pw_bytes.view_of()[0u64..end_len]) ?? ""
+            auth_password = pw_txt.clone()
         }
 
         // Fail closed: refuse to start without non-empty credentials even on loopback.
         // Never print the password value in logs or errors.
         if auth_user.is_empty() || auth_password.is_empty() {
-            std.sys.Stdio.eprintln("BloodDB refused to start: non-empty credentials required. Set BLOODDB_PASSWORD (or --password-file / --password) and BLOODDB_USER.")
+            std.sys.Stdio.eprintln("BloodDB refused to start: non-empty credentials required. Set BLOODDB_PASSWORD (or --password-file / BLOODDB_PASSWORD_FILE) and BLOODDB_USER.")
             fail std.sys.io_of(std.os.EINVAL, "missing authentication credentials")
         }
 
@@ -63,6 +68,10 @@ pub fn main() fails { std.sys.IoError } {
 
         let eng = Engine.new(data_dir, no_fsync)
         let replayed = recover_from_wal(mut eng)
+        if eng.wal_repair_failed {
+            std.sys.Stdio.eprintln("BloodDB refused to start: torn WAL tail repair failed; fix filesystem permissions/space before accepting new writes.")
+            fail std.sys.io_of(std.os.EIO, "WAL torn-tail repair failed")
+        }
         if !default_db.is_empty() {
             let _ = eng.ensure_db(ascii_to_lower(default_db))
         }
