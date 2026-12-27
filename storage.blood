@@ -719,6 +719,8 @@ pub struct Engine {
     pub wal_path: str,
     pub no_fsync: bool,
     pub wal_writes: u64,
+    pub defer_wal_flush: bool,
+    pub pending_wal: std.bytes.Bytes,
 }
 
 pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
@@ -733,7 +735,18 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         wal_path,
         no_fsync,
         wal_writes: 0u64,
+        defer_wal_flush: false,
+        pending_wal: std.bytes.Bytes.with_capacity(4096u64),
     }
+}
+
+pub fn Engine.take_pending_wal(mut eng: Engine) -> Vec<u8> {
+    if eng.pending_wal.len() == 0u64 {
+        return []
+    }
+    let out = eng.pending_wal.view_of().to_vec()
+    eng.pending_wal.clear()
+    out
 }
 
 pub fn Engine.alloc_tx_id(mut eng: Engine) -> u64 {

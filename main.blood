@@ -49,6 +49,8 @@ pub fn main() fails { std.sys.IoError } {
         if !default_db.is_empty() {
             let _ = eng.ensure_db(ascii_to_lower(default_db))
         }
+        let wal_path = eng.wal_path.clone()
+        eng.defer_wal_flush = true
 
         let eng_shared = std.sync.Shared.new_mutex(move eng)
         defer std.sync.Shared.release_mutex(move eng_shared)
@@ -60,10 +62,15 @@ pub fn main() fails { std.sys.IoError } {
 
         let fsync_lbl = if no_fsync { "off" } else { "on" }
         let auth_lbl = if auth_password.is_empty() { "open" } else { "mysql_native_password" }
-        std.sys.Stdio.eprintln("BloodDB v0.2 listening on 127.0.0.1:$bound_port (data=$data_dir, wal_replayed=$replayed, fsync=$fsync_lbl, auth=$auth_lbl, workers=$worker_count)")
+        std.sys.Stdio.eprintln("BloodDB v0.2 listening on 127.0.0.1:$bound_port (data=$data_dir, wal_replayed=$replayed, fsync=$fsync_lbl, group_commit=on, auth=$auth_lbl, workers=$worker_count)")
 
         let ch: std.sync.Channel<(std.os.Fd, u64)> = std.sync.Channel.new(256u64)
+        let gc_ch: std.sync.Channel<WalFlusherCmd> = std.sync.Channel.new(256u64)
+        let gc_sink = GroupCommitSink { sink: gc_ch.sink() }
         scope {
+            let flusher = fork {
+                run_group_commit_flusher(wal_path, no_fsync, gc_ch)
+            }
             let acceptor = fork {
                 let next_conn_id: u64 = 1u64
                 while true {
@@ -85,16 +92,21 @@ pub fn main() fails { std.sys.IoError } {
             }
             std.tasks.for_n_bounded(worker_count, worker_count) { _ =>
                 let shared_w = eng_shared.share()
+                let gc_w = gc_sink.share()
                 let cfg_w = AuthConfig { user: auth_user.clone(), password: auth_password.clone() }
                 while true {
                     let item = ch.recv() catch { _ => break }
                     let (cfd, cid) = item
-                    handle_mysql_client(move cfd, cid, shared_w, cfg_w)
+                    handle_mysql_client(move cfd, cid, shared_w, gc_w, cfg_w)
                 }
+                GroupCommitSink.release(move gc_w)
                 std.sync.Shared.release_mutex(move shared_w)
             }
             std.tasks.Task.join_ok(move acceptor)
+            GroupCommitSink.release(move gc_sink)
+            std.tasks.Task.join_ok(move flusher)
         }
+        drain_group_commit_channel(move gc_ch)
         std.sync.Channel.close_drain(move ch) { move item =>
             let (cfd, _) = item
             std.sys.Net.close_quiet(move cfd)

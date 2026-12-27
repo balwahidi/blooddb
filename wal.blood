@@ -127,7 +127,7 @@ priv fn decode_value(buf: [u8], mut pos: u64) -> Option<Value> {
     .None
 }
 
-priv fn append_wal_frame(eng: Engine, kind: u8, payload: [u8]) needs { std.sys.Fs } {
+priv fn append_wal_frame(mut eng: Engine, kind: u8, payload: [u8]) needs { std.sys.Fs } {
     if eng.wal_path.is_empty() { return }
     let body = std.bytes.Bytes.with_capacity(payload.len + 1u64)
     body.push_byte(kind)
@@ -139,6 +139,11 @@ priv fn append_wal_frame(eng: Engine, kind: u8, payload: [u8]) needs { std.sys.F
     frame.push_u32_le(body.len().to_u32())
     frame.push_u64_le(csum)
     frame.push_bytes(body.view_of())
+
+    if eng.defer_wal_flush {
+        eng.pending_wal.push_bytes(frame.view_of())
+        return
+    }
 
     let _ = try {
         if !eng.data_dir.is_empty() {
@@ -160,7 +165,7 @@ pub fn wal_log_ddl(mut eng: Engine, db: str, sql: str) needs { std.sys.Fs } {
     let buf = std.bytes.Bytes.with_capacity(sql.len() + db.len() + 16u64)
     encode_str(mut buf, db)
     encode_str(mut buf, sql)
-    append_wal_frame(eng, WAL_KIND_DDL, buf.view_of())
+    append_wal_frame(mut eng, WAL_KIND_DDL, buf.view_of())
     eng.wal_writes = eng.wal_writes + 1u64
 }
 
@@ -188,7 +193,7 @@ pub fn wal_log_commit(mut eng: Engine, ops: [TxOp]) needs { std.sys.Fs } {
         }
         i = i + 1u64
     }
-    append_wal_frame(eng, WAL_KIND_COMMIT, buf.view_of())
+    append_wal_frame(mut eng, WAL_KIND_COMMIT, buf.view_of())
     eng.wal_writes = eng.wal_writes + 1u64
 }
 
