@@ -962,15 +962,27 @@ pub fn prepare_commit_wal(mut eng: Engine, sess: Session) -> Result<Vec<u8>, Exe
     }
     let tx_id = sess.tx.tx_id
     let ops = sess.tx.ops.view_of()
+    // If any op deletes a row, mutates a temp row inserted earlier in the same tx,
+    // or modifies the same table more than once (where earlier ops can free or
+    // change unique keys for later ops), fall back to synchronous commit_tx so
+    // ops apply in exact sequential order.
+    let seen_tables: Map<str, bool> = Map.new()
+    let ci_chk: u64 = 0u64
+    while ci_chk < ops.len {
+        let op = ops[ci_chk]
+        if op.kind == .Delete || (op.row_id >= TEMP_ROW_BASE && op.kind != .Insert) {
+            return .Err(.Err { code: 0u16, sqlstate: "00000", msg: "FALLBACK_SYNC" })
+        }
+        let tk = "${op.db}.${op.table}"
+        if seen_tables.contains(tk) {
+            return .Err(.Err { code: 0u16, sqlstate: "00000", msg: "FALLBACK_SYNC" })
+        }
+        seen_tables.insert(tk, true)
+        ci_chk = ci_chk + 1u64
+    }
     let i: u64 = 0u64
     while i < ops.len {
         let op = ops[i]
-        // If an op updates/deletes a temp row inserted in the same tx, fall back to
-        // synchronous commit_tx (rare case) by returning empty marker? Actually we
-        // can check unique keys here cleanly for all ops on base rows.
-        if op.row_id >= TEMP_ROW_BASE && op.kind != .Insert {
-            return .Err(.Err { code: 0u16, sqlstate: "00000", msg: "FALLBACK_SYNC" })
-        }
         if op.kind == .Insert || op.kind == .Update {
             if eng.dbs.get_view(op.db) is .Some(d) {
                 if d.tables.get_view(op.table) is .Some(t) {
@@ -2456,6 +2468,8 @@ priv fn run_select_joined_scoped(
     let proj_rows: Vec<JoinedRow> = []
 
     if has_agg {
+        // Collect any column aliases produced with an explicit *_bin COLLATE in a derived subquery
+        let bin_cols = collect_bin_collated_cols(sel.from)
         // Group rows
         let group_keys: Vec<Vec<u8>> = []
         let groups: Vec<Vec<JoinedRow>> = []
@@ -2466,7 +2480,7 @@ priv fn run_select_joined_scoped(
             let gvals: Vec<Value> = []
             let gi: u64 = 0u64
             while gi < sel.group_by.len() {
-                gvals.push(eval_group_key(eng, sess, sel.group_by[gi], filtered[ri].eval_row, params))
+                gvals.push(eval_group_key(eng, sess, sel.group_by[gi], filtered[ri].eval_row, params, bin_cols.view_of()))
                 gi = gi + 1u64
             }
             let gkey = encode_all_vals_key(gvals)
@@ -2702,7 +2716,38 @@ priv fn compare_sort_keys(a: [Value], b: [Value], order_by: [OrderItem]) -> Orde
     Ordering.Equal
 }
 
-priv fn eval_group_key(eng: Engine, sess: Session, e: Expr, row: EvalRow, params: [Value]) -> Value needs { std.sys.Clock } {
+priv fn collect_bin_cols_from_select(sel: SelectStmt, mut out: Vec<str>) {
+    let i: u64 = 0u64
+    while i < sel.items.len() {
+        let item = sel.items[i]
+        if item.expr is .Func { name, args, .. } {
+            if name == "__COLLATE" && args.len() >= 2u64 {
+                if args[0] is .Lit(v) {
+                    if ascii_to_lower(Value.to_text(v)).ends_with("_bin") {
+                        let cname = if !item.alias.is_empty() { ascii_to_lower(item.alias) } else { ascii_to_lower(select_item_name(item, i)) }
+                        out.push(cname)
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if sel.union_next is .Some(nq) {
+        collect_bin_cols_from_select(nq, mut out)
+    }
+}
+
+priv fn collect_bin_collated_cols(from: Option<TableFactor>) -> Vec<str> {
+    let out: Vec<str> = []
+    if from is .Some(tf) {
+        if tf is .Subquery { query, .. } {
+            collect_bin_cols_from_select(query, mut out)
+        }
+    }
+    out
+}
+
+priv fn eval_group_key(eng: Engine, sess: Session, e: Expr, row: EvalRow, params: [Value], bin_cols: [str]) -> Value needs { std.sys.Clock } {
     if e is .Func { name, args, .. } {
         if name == "__COLLATE" && args.len() >= 2u64 {
             let coll = ascii_to_lower(Value.to_text(eval_expr(eng, sess, args[0], row, params)))
@@ -2712,9 +2757,17 @@ priv fn eval_group_key(eng: Engine, sess: Session, e: Expr, row: EvalRow, params
         }
     }
     let v = eval_expr(eng, sess, e, row, params)
-    // Default MySQL collation for uncollated text GROUP BY / PARTITION BY keys is
-    // case-insensitive (while explicit *_bin COLLATE above stays byte-exact).
-    if v is .Text(txt) { return .Text(ascii_to_lower(txt)) }
+    if v is .Text(txt) {
+        if e is .Col { name, .. } {
+            let low_n = ascii_to_lower(name)
+            let bi: u64 = 0u64
+            while bi < bin_cols.len {
+                if bin_cols[bi] == low_n { return .Text(txt.clone()) }
+                bi = bi + 1u64
+            }
+        }
+        return .Text(ascii_to_lower(txt))
+    }
     v
 }
 
@@ -3508,6 +3561,39 @@ priv fn exec_insert(
             }
         }
 
+        // Acquire PK / UNIQUE key locks before duplicate check so concurrent
+        // transactions (including INSERT ... ON DUPLICATE KEY UPDATE) serialize
+        // on the same key instead of racing into ER_DUP_ENTRY.
+        let uk_blocked = false
+        if eng.dbs.get_view(db_k) is .Some(d) {
+            if d.tables.get_view(tbl_k) is .Some(t) {
+                let ui: u64 = 0u64
+                while ui < t.indexes.len() {
+                    let idx_kind = t.indexes[ui].def.kind
+                    if idx_kind == .Primary || idx_kind == .Unique {
+                        let kv = extract_key_vals(full_vals.view_of(), t.indexes[ui].col_idxs.view_of())
+                        if idx_kind == .Primary || !kv.1 {
+                            let ukey = encode_index_key(kv.0.view_of())
+                            let lk = "UK:${db_k}.${tbl_k}:${ui}:${ukey}"
+                            match eng.locks.try_acquire(sess.tx.tx_id, lk) {
+                                .Acquired => {}
+                                .Blocked(_) => { uk_blocked = true; break }
+                                .Deadlock => {
+                                    if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                                    return .Err { code: 1213u16, sqlstate: "40001", msg: "Deadlock found when trying to get lock" }
+                                }
+                            }
+                        }
+                    }
+                    ui = ui + 1u64
+                }
+            }
+        }
+        if uk_blocked {
+            if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+            return .Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout exceeded" }
+        }
+
         // Check UNIQUE / PK conflict (against both base table and uncommitted overlay)
         let dup_rid = find_duplicate_row(eng, sess, db_k, tbl_k, tcols, full_vals)
         if dup_rid is .Some(existing_rid) {
@@ -3710,16 +3796,32 @@ priv fn find_duplicate_row(
                 }
                 ii = ii + 1u64
             }
-            // Also check uncommitted tx inserts for same table
+            // Also check uncommitted tx inserts/updates for same table across PK & all UNIQUE indexes
             if sess.tx.active {
                 let oi: u64 = 0u64
                 while oi < sess.tx.ops.len() {
                     let op = sess.tx.ops[oi]
-                    if op.kind == .Insert && op.db == db_k && op.table == tbl_k {
+                    if (op.kind == .Insert || op.kind == .Update) && op.db == db_k && op.table == tbl_k {
                         if t.pk_int_col is .Some(pk_ci) {
                             if !Value.is_null(vals[pk_ci]) && Value.cmp(vals[pk_ci], op.vals[pk_ci]) == Ordering.Equal {
                                 return .Some(op.row_id)
                             }
+                        }
+                        let ui: u64 = 0u64
+                        while ui < t.indexes.len() {
+                            let idx_kind = t.indexes[ui].def.kind
+                            if idx_kind == .Unique || idx_kind == .Primary {
+                                let kv_new = extract_key_vals(vals, t.indexes[ui].col_idxs.view_of())
+                                if idx_kind == .Primary || !kv_new.1 {
+                                    let kv_op = extract_key_vals(op.vals.view_of(), t.indexes[ui].col_idxs.view_of())
+                                    if idx_kind == .Primary || !kv_op.1 {
+                                        if encode_index_key(kv_new.0.view_of()) == encode_index_key(kv_op.0.view_of()) {
+                                            return .Some(op.row_id)
+                                        }
+                                    }
+                                }
+                            }
+                            ui = ui + 1u64
                         }
                     }
                     oi = oi + 1u64
