@@ -105,7 +105,8 @@ pub fn run_group_commit_flusher(
 ) needs { std.sys.Fs } {
     let batch_buf = std.bytes.Bytes.with_capacity(65536u64)
     let fd = std.sys.Fs.open(wal_path, std.sys.OpenHow.Append) catch { _ => return }
-    let _ = try {
+    let wal_faulted = false
+    let valid_len: u64 = try {
         let sz = std.sys.Fs.size(fd)?
         if sz == 0u64 {
             let hdr = wal_file_header()
@@ -113,8 +114,16 @@ pub fn run_group_commit_flusher(
             if !no_fsync {
                 std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
             }
+            hdr.len()
+        } else {
+            sz
         }
-    } catch { _ => () }
+    } catch {
+        _ => {
+            wal_faulted = true
+            0u64
+        }
+    }
 
     while true {
         let first = rx.recv() catch { _ => break }
@@ -154,18 +163,47 @@ pub fn run_group_commit_flusher(
             }
         }
 
+        if wal_faulted {
+            for w in move waiters {
+                let _ = w.try_send(false)
+                std.sync.Sink.release(move w)
+            }
+            continue
+        }
+
         let batch_ok = true
         if batch_buf.len() > 0u64 {
+            let pre_len = valid_len
             batch_ok = try {
                 std.sys.Fs.write_all(fd, batch_buf.view_of())?
                 if !no_fsync {
                     std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
                 }
+                valid_len = pre_len + batch_buf.len()
                 true
             } catch { _ => false }
+            if !batch_ok {
+                // Repair any partial/torn write back to pre_len and fsync before
+                // accepting any subsequent append. If repair fails, latch wal_faulted
+                // so no later commit can ever be acknowledged past a damaged record.
+                let repaired = try {
+                    let cur_sz = std.sys.Fs.size(fd)?
+                    if cur_sz != pre_len {
+                        std.sys.Fs.truncate(fd, pre_len)?
+                    }
+                    if !no_fsync {
+                        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                    }
+                    let after_sz = std.sys.Fs.size(fd)?
+                    after_sz == pre_len
+                } catch { _ => false }
+                if !repaired {
+                    wal_faulted = true
+                }
+            }
         }
 
-        if need_reopen {
+        if need_reopen && batch_ok && !wal_faulted {
             let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
             fd = std.sys.Fs.open(wal_path, std.sys.OpenHow.Append) catch { _ => {
                 for w in move waiters {
@@ -174,6 +212,14 @@ pub fn run_group_commit_flusher(
                 }
                 return
             } }
+            let sz_ok = try {
+                valid_len = std.sys.Fs.size(fd)?
+                true
+            } catch { _ => false }
+            if !sz_ok {
+                wal_faulted = true
+                batch_ok = false
+            }
         }
 
         for w in move waiters {
@@ -287,5 +333,39 @@ test "write-ahead group commit hides uncommitted-to-disk rows and aborts cleanly
         let s3 = Session.new(3u64, "d1")
         let rec = execute_sql(mut eng2, mut s3, "SELECT v FROM t WHERE id = 1", [])
         assert rec is .Rows { rows, .. } && rows[0][0] == .Int(20)
+    }
+}
+
+test "prepare_ddl_wal validates without mutating Engine and flusher fails closed on unrecoverable WAL" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // 1. prepare_ddl_wal never mutates Engine on valid, invalid, or no-op DDL
+        let eng = Engine.new("/memddlwa", true)
+        let s = Session.new(1u64, "")
+        let create_db = parse_sql("CREATE DATABASE d1") catch { _ => Stmt.Noop }
+        let p1 = prepare_ddl_wal(eng, s, create_db, "CREATE DATABASE d1")
+        assert p1 is .Ok(.Some(_))
+        // Engine MUST NOT have d1 yet because WAL has not been flushed/applied
+        assert !eng.dbs.contains("d1")
+
+        // Apply d1 now; duplicate CREATE DATABASE must fail, IF NOT EXISTS is no-op (.None)
+        assert execute_sql(mut eng, mut s, "CREATE DATABASE d1", []) is .Ok { .. }
+        assert prepare_ddl_wal(eng, s, create_db, "CREATE DATABASE d1") is .Err(.Err { code: 1007u16, .. })
+        let create_db_ine = parse_sql("CREATE DATABASE IF NOT EXISTS d1") catch { _ => Stmt.Noop }
+        assert prepare_ddl_wal(eng, s, create_db_ine, "CREATE DATABASE IF NOT EXISTS d1") is .Ok(.None)
+
+        // 2. Group-commit flusher fails closed when WAL path cannot be opened/written
+        let ch: std.sync.Channel<WalFlusherCmd> = std.sync.Channel.new(16u64)
+        let sink = GroupCommitSink { sink: ch.sink() }
+        scope {
+            let flusher = fork {
+                run_group_commit_flusher("/no_such_dir/wal.bdb", false, ch)
+            }
+            // Wait for flusher exit on unopenable path; subsequent submissions must fail closed
+            std.tasks.Task.join_ok(move flusher)
+        }
+        drain_group_commit_channel(move ch)
+        let ok_after_exit = sink.submit_and_wait([1u8, 2u8, 3u8])
+        assert !ok_after_exit
+        GroupCommitSink.release(move sink)
     }
 }
