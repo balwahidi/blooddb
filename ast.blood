@@ -301,6 +301,7 @@ pub enum Stmt {
     BeginConsistent,
     SetTxIsolation { is_global: bool, is_next_only: bool, level: str },
     Commit,
+    Checkpoint,
     Rollback,
     Savepoint(str),
     RollbackTo(str),

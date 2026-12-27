@@ -1206,7 +1206,7 @@ priv fn commit_active_tx_write_ahead(
             .None => {
                 let (res, need_cp) = finalize_in_wal_order(eng_shared, mut sess, flush_ok, flen, my_seq)
                 if need_cp {
-                    run_decoupled_checkpoint(eng_shared, gc_sink)
+                    let _ = run_decoupled_checkpoint(eng_shared, gc_sink, false)
                 }
                 return res
             }
@@ -1373,7 +1373,7 @@ priv fn exec_stmt_with_lock_retry(
                 return fin_res
             }
             if need_cp {
-                run_decoupled_checkpoint(eng_shared, gc_sink)
+                let _ = run_decoupled_checkpoint(eng_shared, gc_sink, false)
             }
             return stmt_res
         }
@@ -1418,10 +1418,29 @@ priv fn exec_stmt_with_lock_retry(
                 continue
             }
             if need_cp {
-                run_decoupled_checkpoint(eng_shared, gc_sink)
+                let _ = run_decoupled_checkpoint(eng_shared, gc_sink, false)
             }
             return ddl_res
         }
+    }
+
+    // 4a-2. Explicit SQL CHECKPOINT: runs the same 3-phase pinned outside-mutex
+    // durable checkpoint with contiguous WAL-prefix guard (in_flight_wal_commits == 0).
+    if stmt is .Checkpoint {
+        if sess.tx.active {
+            return .Err { code: 1399u16, sqlstate: "XAE07", msg: "CHECKPOINT is not allowed inside an active transaction" }
+        }
+        let cp_deadline = std.sys.Clock.now() + 5_000_000_000u64
+        let cp_backoff = 1
+        while std.sys.Clock.now() < cp_deadline {
+            let cpid = run_decoupled_checkpoint(eng_shared, gc_sink, true)
+            if cpid > 0u64 {
+                return .Ok { affected_rows: 0u64, last_insert_id: cpid, info: "checkpoint=${cpid}" }
+            }
+            std.sys.Clock.sleep(std.time.millis(cp_backoff))
+            if cp_backoff < 4 { cp_backoff = cp_backoff * 2 }
+        }
+        return .Err { code: 1205u16, sqlstate: "HY000", msg: "Checkpoint deferred while commits are in flight or retention is busy" }
     }
 
     // 4b. Outside-global-mutex read routing for standalone non-locking SELECTs
@@ -1471,7 +1490,7 @@ priv fn exec_stmt_with_lock_retry(
                 Engine.should_auto_checkpoint(eng)
             }
             if need_cp {
-                run_decoupled_checkpoint(eng_shared, gc_sink)
+                let _ = run_decoupled_checkpoint(eng_shared, gc_sink, false)
             }
         }
         if res is .Err { code: 1205u16, .. } {
@@ -1489,55 +1508,72 @@ priv fn exec_stmt_with_lock_retry(
 priv fn run_decoupled_checkpoint(
     eng_shared: std.sync.Shared<std.sync.Mutex<Engine>>,
     gc_sink: GroupCommitSink,
-) needs { std.sys.Fs } {
-    // Phase 1: encode snapshot & write WAL checkpoint marker under Engine mutex
+    force: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    // Phase 1 (<1 ms under Engine mutex): ensure contiguous durable WAL prefix
+    // (in_flight_wal_commits == 0), atomically pin all alive PageStore tables,
+    // and append the WAL checkpoint marker frame.
+    let now_ns = std.sys.Clock.now()
     let prep = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
-        if !Engine.should_auto_checkpoint(eng) {
+        if !force && !Engine.should_auto_checkpoint(eng) {
+            Option.None
+        } else if eng.in_flight_wal_commits > 0u64 {
+            Option.None
+        } else if !gc_sink.reopen_and_wait() {
             Option.None
         } else {
-            // Drain any queued WAL appends first; abort if WAL flusher is faulted
-            if !gc_sink.reopen_and_wait() {
-                Option.None
-            } else {
-                let pc_opt = Engine.prepare_checkpoint_image(mut eng)
-                if pc_opt is .Some(_) {
+            let pc_opt = Engine.prepare_pinned_checkpoint(mut eng, now_ns)
+            match pc_opt {
+                .Some(pc) => {
                     // Refresh flusher valid_len so it includes the checkpoint marker frame
                     if !gc_sink.reopen_and_wait() {
+                        Engine.unpin_checkpoint(mut eng, move pc)
                         Option.None
                     } else {
-                        pc_opt
+                        Option.Some(move pc)
                     }
-                } else {
-                    Option.None
                 }
+                .None => Option.None,
             }
         }
     }
-    if prep is .Some(pc) {
-        let image_len = pc.image.len()
-        // Phase 2: write + fsync snapshot.bdbs.tmp OUTSIDE Engine mutex so
-        // concurrent readers and writers are not stalled by disk I/O
-        let wrote = try {
-            std.sys.Fs.write_durable(pc.tmp_path, pc.image.view_of(), std.os.SyncMode.Ordered)?
-            true
-        } catch { _ => false }
-        if wrote {
-            // Phase 3: drain any concurrent Phase-2 appends, publish snapshot,
-            // preserve WAL tail, rotate wal.bdb, and reopen flusher fd
-            let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
-                if gc_sink.reopen_and_wait() {
-                    let _ = Engine.finish_checkpoint_rotate(
+    match move prep {
+        .Some(pc) => {
+            // Phase 2 (OUTSIDE Engine mutex): serialize the frozen pinned snapshot
+            // and fsync snapshot.bdbs.tmp so concurrent readers & writers experience
+            // zero encode or disk-I/O stall.
+            let image = encode_pinned_checkpoint(pc)
+            let image_len = image.len()
+            let wrote = try {
+                std.sys.Fs.write_durable(pc.tmp_path, image.view_of(), std.os.SyncMode.Ordered)?
+                true
+            } catch { _ => false }
+            let cpid = pc.cpid
+            let tmp_path = pc.tmp_path.clone()
+            let snap_path = pc.snap_path.clone()
+            let wal_tail_offset = pc.wal_tail_offset
+            // Phase 3 (under Engine mutex): ALWAYS release the checkpoint pin first,
+            // then if Phase 2 succeeded, drain concurrent Phase-2 appends, publish
+            // snapshot.bdbs atomically, preserve WAL tail, and rotate wal.bdb.
+            std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+                Engine.unpin_checkpoint(mut eng, move pc)
+                if wrote && gc_sink.reopen_and_wait() {
+                    let res_cp = Engine.finish_checkpoint_rotate(
                         mut eng,
-                        pc.cpid,
-                        pc.tmp_path,
-                        pc.snap_path,
-                        pc.wal_tail_offset,
+                        cpid,
+                        tmp_path,
+                        snap_path,
+                        wal_tail_offset,
                         image_len,
                     )
                     let _ = gc_sink.reopen_and_wait()
+                    res_cp
+                } else {
+                    0u64
                 }
             }
         }
+        .None => 0u64,
     }
 }
 

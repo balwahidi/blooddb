@@ -1136,6 +1136,9 @@ pub fn Engine.ensure_db(mut eng: Engine, name: str) {
 // Compacts trailing row-array tombstones in every table. Returns the number of
 // slots removed. Live row ids and free-list reuse order are preserved.
 pub fn Engine.compact_storage(mut eng: Engine) -> u64 {
+    if eng.page_store.active_pins.len() > 0u64 {
+        return 0u64
+    }
     let removed: u64 = 0u64
     let db_names = eng.dbs.keys_view().to_vec()
     let dbi: u64 = 0u64
