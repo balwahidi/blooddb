@@ -1322,6 +1322,19 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
         eng.next_checkpoint_id = highest_seen + 1u64
     }
     eng.checkpoint_meta_initialized = true
+    if !eng.data_dir.is_empty() {
+        let dir_res = try std.sys.Fs.list(eng.data_dir)
+        if dir_res is .Ok(entries) {
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                let name = entries[ei].name
+                if (name.starts_with("snapshot.bdbs.") && name.ends_with(".tmp")) || name.starts_with(".snapshot.bdbs.") || name.starts_with(".wal.bdb.blood-tmp-") {
+                    let _ = try std.sys.Fs.remove("${eng.data_dir}/${name}")
+                }
+                ei = ei + 1u64
+            }
+        }
+    }
     if !eng.wal_path.is_empty() {
         let stat_result = try std.sys.Fs.stat(eng.wal_path)
         if stat_result is .Ok(st) {
