@@ -9,18 +9,18 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const mysql = require('mysql2/promise');
 
-const BIN = process.env.BLOODDB_BIN || '/home/ubuntu/repos/blooddb/blooddb';
+const BIN = process.env.BLOODDB_BIN || path.resolve(import.meta.dirname, '..', 'blooddb');
 const PORT = Number(process.env.BLOODDB_PORT || 3321);
 const DATA_DIR = process.env.BLOODDB_DATA || '/tmp/blooddb-multiyear-bench';
 const WAL = path.join(DATA_DIR, 'wal.bdb');
 const SNAPSHOT = path.join(DATA_DIR, 'snapshot.bdbs');
 
-const DAYS = 730;
-const SALES_PER_DAY = 50;
-const SALE_COUNT = DAYS * SALES_PER_DAY; // 36,500
+const DAYS = Number(process.env.BENCH_DAYS || 730);
+const SALES_PER_DAY = Number(process.env.BENCH_SALES_PER_DAY || 50);
+const SALE_COUNT = DAYS * SALES_PER_DAY;
 const ITEM_COUNT = 500;
-const ITEM_ROWS_TARGET = 60_000;
-const EVENT_COUNT = 15_000;
+const ITEM_ROWS_TARGET = Number(process.env.BENCH_SALE_LINES || 60_000);
+const EVENT_COUNT = Number(process.env.BENCH_EVENTS || 15_000);
 
 function startServer() {
   return new Promise((resolve, reject) => {
@@ -28,7 +28,7 @@ function startServer() {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderr = '';
-    const timer = setTimeout(() => reject(new Error('startup timeout: ' + stderr)), 30000);
+    const timer = setTimeout(() => reject(new Error('startup timeout: ' + stderr)), 120000);
     proc.stderr.on('data', (chunk) => {
       stderr += chunk.toString();
       if (stderr.includes('listening on')) {
