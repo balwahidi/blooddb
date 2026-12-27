@@ -1603,6 +1603,9 @@ priv fn run_decoupled_checkpoint(
                 } else {
                     0u64
                 }
+                if res_cp == 0u64 {
+                    let _ = try std.sys.Fs.remove(tmp_path)
+                }
                 eng.checkpoint_in_progress = false
                 res_cp
             }
