@@ -1274,36 +1274,13 @@ priv fn exec_stmt_with_lock_retry(
     // session-only SET never overwrites a concurrent SET GLOBAL autocommit.
     if eff_stmt is .SetVars(items) {
         let prev_sess_ac = sess.autocommit
+        let prev_iso = sess.isolation_level.clone()
         let prev_fk = sess.fk_checks
         let prev_lwt = sess.lock_wait_timeout_ms
         let prev_mst = sess.max_statement_time_ms
         let prev_user_vars = sess.user_vars.clone()
         let staged_global_ac: Option<bool> = .None
-        // Pre-validate all isolation-level assignments BEFORE any autocommit=1 commit can run
-        let pvi: u64 = 0u64
-        while pvi < items.len() {
-            let pit = items[pvi]
-            if !pit.is_user {
-                let plow = ascii_to_lower(pit.name)
-                if plow == "transaction_isolation" || plow == "tx_isolation" {
-                    let is_def = pit.expr is .Col { name: kw, .. } && ascii_to_upper(kw) == "DEFAULT"
-                    if !is_def {
-                        let raw = std.sync.Shared.with_mutex(eng_shared) { eng =>
-                            Value.to_text(eval_expr(eng, sess, pit.expr, EvalRow.empty(), params))
-                        }
-                        let norm = ascii_to_upper(raw.trim())
-                        if norm != "REPEATABLE READ" && norm != "REPEATABLE-READ" && norm != "READ COMMITTED" && norm != "READ-COMMITTED" {
-                            return .Err {
-                                code: 1235u16,
-                                sqlstate: "42000",
-                                msg: "Unsupported transaction isolation level '$raw'; BloodDB supports REPEATABLE READ and READ COMMITTED",
-                            }
-                        }
-                    }
-                }
-            }
-            pvi = pvi + 1u64
-        }
+        let deferred_ac_commit = false
         let i: u64 = 0u64
         while i < items.len() {
             let item = items[i]
@@ -1321,26 +1298,32 @@ priv fn exec_stmt_with_lock_retry(
                     .Ok(b) => b,
                     .Err(serr) => {
                         sess.autocommit = prev_sess_ac
-                        sess.fk_checks = prev_fk
-                        sess.lock_wait_timeout_ms = prev_lwt
-                        sess.max_statement_time_ms = prev_mst
-                        return serr
-                    }
-                }
-                if need_ac_commit {
-                    let cres = commit_active_tx_write_ahead(eng_shared, gc_sink, mut sess, deadline_ns)
-                    if cres is .Err { .. } {
-                        sess.autocommit = prev_sess_ac
+                        sess.isolation_level = prev_iso
                         sess.fk_checks = prev_fk
                         sess.lock_wait_timeout_ms = prev_lwt
                         sess.max_statement_time_ms = prev_mst
                         sess.user_vars = move prev_user_vars
-                        return cres
+                        return serr
                     }
-                    sess.autocommit = true
+                }
+                if need_ac_commit {
+                    deferred_ac_commit = true
                 }
             }
             i = i + 1u64
+        }
+        if deferred_ac_commit {
+            let cres = commit_active_tx_write_ahead(eng_shared, gc_sink, mut sess, deadline_ns)
+            if cres is .Err { .. } {
+                sess.autocommit = prev_sess_ac
+                sess.isolation_level = prev_iso
+                sess.fk_checks = prev_fk
+                sess.lock_wait_timeout_ms = prev_lwt
+                sess.max_statement_time_ms = prev_mst
+                sess.user_vars = move prev_user_vars
+                return cres
+            }
+            sess.autocommit = true
         }
         if staged_global_ac is .Some(gv) {
             let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
