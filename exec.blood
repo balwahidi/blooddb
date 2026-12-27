@@ -1027,7 +1027,19 @@ pub fn execute_stmt(
 
         .Describe { table, .. } => exec_show(eng, sess, "COLUMNS", table),
 
-        .Select(sel) => exec_select(mut eng, mut sess, sel, params),
+        .Select(sel) => {
+            let sr = exec_select(mut eng, mut sess, sel, params)
+            if sr is .Rows { rows, .. } {
+                let ri: u64 = 0u64
+                while ri < rows.len() {
+                    if row_has_decimal_overflow(rows[ri]) {
+                        return .Err { code: 1690u16, sqlstate: "22003", msg: "DECIMAL value is out of range in arithmetic" }
+                    }
+                    ri = ri + 1u64
+                }
+            }
+            sr
+        }
 
         .Insert { db, table, cols, rows, select_src, ignore, replace, on_dup } => {
             let prev_cr = sess.tx_current_read
@@ -2639,10 +2651,10 @@ pub fn eval_expr(
                     match v {
                         .Null => .Null,
                         .Int(n) => .Int(0 - n),
-                        .Dec(d) => .Dec(Decimal { val: 0 - d.val, scale: d.scale }),
+                        .Dec(d) => .Dec(Decimal.neg(d)),
                         .Float(f) => .Float(0.0 - f),
                         _ => {
-                            if Value.as_decimal(v) is .Some(d) { .Dec(Decimal { val: 0 - d.val, scale: d.scale }) }
+                            if Value.as_decimal(v) is .Some(d) { .Dec(Decimal.neg(d)) }
                             else { .Null }
                         }
                     }
@@ -2784,7 +2796,13 @@ pub fn eval_expr(
         .Cast { expr, target } => {
             let v = eval_expr(eng, sess, expr, row, params)
             if Value.is_null(v) { return .Null }
-            coerce_value(v, target)
+            let cv = coerce_value(v, target)
+            if cv is .Dec(d) && !Decimal.is_overflow(d) {
+                if target is .Decimal { prec, .. } {
+                    if Decimal.exceeds_precision(d, prec) { return .Dec(Decimal.overflow()) }
+                }
+            }
+            cv
         }
         .MatchAgainst { cols, query, boolean_mode } => {
             let qv = eval_expr(eng, sess, query, row, params)
@@ -2988,8 +3006,20 @@ struct FastGroupAcc {
     states: Vec<FastAggState>,
 }
 
+priv fn avg_div_decimal(sum_d: Decimal, cnt: i64) -> Decimal {
+    if Decimal.is_overflow(sum_d) { return sum_d }
+    let cntd = Decimal.from_i64(cnt, 0u8)
+    if Decimal.div(sum_d, cntd, 4u8) is .Some(q) {
+        if !Decimal.is_overflow(q) { return q }
+    }
+    if Decimal.div(sum_d, cntd, 0u8) is .Some(q2) {
+        if !Decimal.is_overflow(q2) { return q2 }
+    }
+    Decimal.overflow()
+}
+
 priv fn fast_agg_state_new() -> FastAggState {
-    FastAggState { count: 0u64, sum_val: .None, sum_dec: Decimal.zero(4u8), best: .None }
+    FastAggState { count: 0u64, sum_val: .None, sum_dec: Decimal.zero(0u8), best: .None }
 }
 
 priv fn fast_col_index(
@@ -3392,8 +3422,7 @@ priv fn fast_agg_result(spec: FastAggSpec, st: FastAggState) -> Value {
         .Sum => st.sum_val.clone() ?? .Null,
         .Avg => {
             if st.count == 0u64 { return .Null }
-            if Decimal.div(st.sum_dec, Decimal.from_i64(st.count.to_i64(), 0u8), 4u8) is .Some(q) { return .Dec(q) }
-            .Null
+            .Dec(avg_div_decimal(st.sum_dec, st.count.to_i64()))
         }
         .Min | .Max => st.best.clone() ?? .Null,
     }
@@ -3783,7 +3812,7 @@ priv fn window_agg_values(
     }
     if name == "AVG" {
         if args.len() == 0u64 { return .Null }
-        let sum_d = Decimal.zero(4u8)
+        let sum_d = Decimal.zero(0u8)
         let cnt: i64 = 0
         let pi = sp
         while pi <= ep {
@@ -3799,8 +3828,7 @@ priv fn window_agg_values(
             pi = pi + 1
         }
         if cnt == 0 { return .Null }
-        if Decimal.div(sum_d, Decimal.from_i64(cnt, 0u8), 4u8) is .Some(q) { return .Dec(q) }
-        return .Null
+        return .Dec(avg_div_decimal(sum_d, cnt))
     }
     if name == "MIN" || name == "MAX" {
         if args.len() == 0u64 { return .Null }
@@ -4513,7 +4541,7 @@ priv fn eval_agg_expr(
             }
             if name == "AVG" {
                 if args.len() == 0u64 { return .Null }
-                let sum_d = Decimal.zero(4u8)
+                let sum_d = Decimal.zero(0u8)
                 let cnt: i64 = 0
                 let i: u64 = 0u64
                 while i < grp.len {
@@ -4527,8 +4555,7 @@ priv fn eval_agg_expr(
                     i = i + 1u64
                 }
                 if cnt == 0 { return .Null }
-                if Decimal.div(sum_d, Decimal.from_i64(cnt, 0u8), 4u8) is .Some(q) { return .Dec(q) }
-                return .Null
+                return .Dec(avg_div_decimal(sum_d, cnt))
             }
             if name == "MIN" || name == "MAX" {
                 if args.len() == 0u64 { return .Null }
@@ -5158,6 +5185,11 @@ priv fn exec_insert(
     let ri: u64 = 0u64
     while ri < raw_rows.len() {
         let full_vals = build_full_insert_row(eng, sess, tcols, cols, raw_rows[ri], mut next_ai, params)
+        if validate_decimal_row_vals(full_vals, tcols) is .Some((dec_code, dec_msg)) {
+            while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+            if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+            return .Err { code: dec_code, sqlstate: "22003", msg: dec_msg }
+        }
         if before_trigger_error(eng, db_k, tbl_k, .Insert, tcols, full_vals) is .Some((trg_code, trg_state, trg_msg)) {
             while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
             if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
@@ -5289,6 +5321,40 @@ priv fn exec_insert(
     if last_id > 0u64 { sess.last_insert_id = last_id }
     sess.affected_rows = affected
     .Ok { affected_rows: affected, last_insert_id: last_id, info: "" }
+}
+
+// Boundary validation for DECIMAL safety: scan a fully-coerced row image for
+// (a) the arithmetic overflow sentinel -> MySQL 1690 / 22003, and
+// (b) values exceeding their declared DECIMAL(M, D) precision -> MySQL 1264 / 22003.
+// Runs BEFORE any op is pushed, so a violation never partially mutates anything.
+priv fn validate_decimal_row_vals(vals: [Value], tcols: [ColDef]) -> Option<(u16, str)> {
+    let i: u64 = 0u64
+    while i < vals.len && i < tcols.len {
+        if vals[i] is .Dec(d) {
+            if Decimal.is_overflow(d) {
+                return .Some((1690u16, "DECIMAL value is out of range in arithmetic"))
+            }
+            if tcols[i].ty is .Decimal { prec, .. } {
+                if Decimal.exceeds_precision(d, prec) {
+                    return .Some((1264u16, "Out of range value for column '${tcols[i].name}'"))
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// True when any value in a result row carries the arithmetic overflow sentinel.
+priv fn row_has_decimal_overflow(vals: [Value]) -> bool {
+    let i: u64 = 0u64
+    while i < vals.len {
+        if vals[i] is .Dec(d) {
+            if Decimal.is_overflow(d) { return true }
+        }
+        i = i + 1u64
+    }
+    false
 }
 
 priv fn build_full_insert_row(
@@ -5724,6 +5790,11 @@ priv fn exec_update(
                 ai = ai + 1u64
             }
             recompute_generated_cols(eng, sess, tcols, mut new_vals, params)
+            if validate_decimal_row_vals(new_vals, tcols) is .Some((dec_code, dec_msg)) {
+                while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                return .Err { code: dec_code, sqlstate: "22003", msg: dec_msg }
+            }
             if before_trigger_error(eng, db_k, tbl_k, .Update, tcols, new_vals) is .Some((trg_code, trg_state, trg_msg)) {
                 while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
                 if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
@@ -6147,6 +6218,15 @@ pub fn exec_select_on_snapshot(
     let r = exec_select(mut snap.snap_eng, mut sess, sel, params)
     if snap.snap_eng.is_snapshot_aborted() {
         return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" }
+    }
+    if r is .Rows { rows, .. } {
+        let ri: u64 = 0u64
+        while ri < rows.len() {
+            if row_has_decimal_overflow(rows[ri]) {
+                return .Err { code: 1690u16, sqlstate: "22003", msg: "DECIMAL value is out of range in arithmetic" }
+            }
+            ri = ri + 1u64
+        }
     }
     r
 }
@@ -7524,5 +7604,114 @@ test "Repeatable Read autocommit=0, READ COMMITTED, unsupported levels, slot reu
         assert sa.tx.active && sa.tx.isolation_level == "READ COMMITTED"
         assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
         assert execute_sql(mut eng, mut sa, "SET autocommit = 1", []) is .Ok { .. }
+    }
+}
+
+test "decimal overflow SQL errors 1690 and 1264 with full DML atomicity" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_decovf", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE amounts (id INT PRIMARY KEY, v DECIMAL(18,2))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO amounts VALUES (1, 9999999999999999.99)", []) is .Ok { .. }
+
+        // Regression: 9999999999999999.99 + 0.01 exceeds DECIMAL(18,2) precision -> 1264/22003, zero mutation
+        let r1 = execute_sql(mut eng, mut sa, "UPDATE amounts SET v = v + 0.01 WHERE id = 1", [])
+        assert r1 is .Err { code: 1264u16, .. } || r1 is .Err { code: 1690u16, .. }
+        let chk1 = execute_sql(mut eng, mut sa, "SELECT v FROM amounts WHERE id = 1", [])
+        assert chk1 is .Rows { rows, .. } && Value.to_text(rows[0][0]) == "9999999999999999.99"
+
+        // pure arithmetic overflow in SELECT projection -> 1690
+        let r2 = execute_sql(mut eng, mut sa, "SELECT v * 10000000000 FROM amounts WHERE id = 1", [])
+        assert r2 is .Err { code: 1690u16, .. }
+
+        // exact large multiplication must succeed with exact result
+        let r3 = execute_sql(mut eng, mut sa, "SELECT CAST(1000000.000000 AS DECIMAL(18,6)) * CAST(1000000.000000 AS DECIMAL(18,6))", [])
+        assert r3 is .Rows { .. }
+        if r3 is .Rows { rows, .. } {
+            assert Value.to_text(rows[0][0]) == "1000000000000.000000"
+        }
+
+        // 1e9 * 1e9 exact
+        let r4 = execute_sql(mut eng, mut sa, "SELECT CAST(1000000000 AS DECIMAL(18,0)) * CAST(1000000000 AS DECIMAL(18,0))", [])
+        assert r4 is .Rows { .. }
+        if r4 is .Rows { rows, .. } {
+            assert rows[0][0] != .Null
+            assert Decimal.rescale(Value.as_decimal(rows[0][0]) ?? Decimal.zero(0u8), 0u8).val == 1000000000000000000
+        }
+
+        // multi-row INSERT atomicity: second row out of precision -> entire statement fails, zero rows written
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE smalls (id INT PRIMARY KEY, v DECIMAL(5,2))", []) is .Ok { .. }
+        let r5 = execute_sql(mut eng, mut sa, "INSERT INTO smalls VALUES (2, 100.00), (3, 1000.00)", [])
+        assert r5 is .Err { code: 1264u16, .. }
+        let chk5 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM smalls", [])
+        assert chk5 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+        // in-range multi-row insert still works
+        assert execute_sql(mut eng, mut sa, "INSERT INTO smalls VALUES (2, 100.00), (3, 999.99)", []) is .Ok { affected_rows: 2u64, .. }
+
+        // multi-row UPDATE atomicity inside explicit tx: rollback leaves original value
+        assert execute_sql(mut eng, mut sa, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO amounts VALUES (5, 10.00)", []) is .Ok { .. }
+        let r6 = execute_sql(mut eng, mut sa, "UPDATE amounts SET v = v * 100 WHERE id IN (1, 5)", [])
+        assert r6 is .Err { .. }
+        assert execute_sql(mut eng, mut sa, "ROLLBACK", []) is .Ok { .. }
+        let chk6 = execute_sql(mut eng, mut sa, "SELECT v FROM amounts WHERE id = 1", [])
+        assert chk6 is .Rows { rows, .. } && Value.to_text(rows[0][0]) == "9999999999999999.99"
+
+        // negative overflow in UPDATE arithmetic -> error, no mutation
+        let r7 = execute_sql(mut eng, mut sa, "UPDATE amounts SET v = 0 - v * 10000000000 WHERE id = 1", [])
+        assert r7 is .Err { .. }
+        let chk7 = execute_sql(mut eng, mut sa, "SELECT v FROM amounts WHERE id = 1", [])
+        assert chk7 is .Rows { rows, .. } && Value.to_text(rows[0][0]) == "9999999999999999.99"
+    }
+}
+
+test "decimal SUM and AVG aggregates never wrap silently" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_decagg", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE big (id INT PRIMARY KEY, v DECIMAL(18,2))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO big VALUES (1, 9999999999999999.99), (2, 9999999999999999.99)", []) is .Ok { .. }
+
+        // SUM of two max-precision values is exact (no error, no wrap)
+        let r1ok = execute_sql(mut eng, mut sa, "SELECT SUM(v) FROM big", [])
+        assert r1ok is .Rows { .. }
+        if r1ok is .Rows { rows, .. } {
+            assert Value.to_text(rows[0][0]) == "19999999999999999.98"
+        }
+
+        // SUM accumulating past the exact integer range -> explicit 1690, never a wrapped negative
+        assert execute_sql(mut eng, mut sa, "INSERT INTO big SELECT id + 10, v FROM big", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO big SELECT id + 20, v FROM big", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO big SELECT id + 40, v FROM big", []) is .Ok { .. }
+        let r1 = execute_sql(mut eng, mut sa, "SELECT SUM(v) FROM big", [])
+        assert r1 is .Err { code: 1690u16, .. }
+
+        // AVG of the same values is exact and correct
+        let r2 = execute_sql(mut eng, mut sa, "SELECT AVG(v) FROM big WHERE id IN (1, 2)", [])
+        assert r2 is .Rows { .. }
+        if r2 is .Rows { rows, .. } {
+            let avgd = Value.as_decimal(rows[0][0]) ?? Decimal.zero(2u8)
+            assert !Decimal.is_overflow(avgd)
+            assert Decimal.rescale(avgd, 2u8).val == Decimal.rescale(Decimal.parse("9999999999999999.99") ?? Decimal.zero(2u8), 2u8).val
+        }
+
+        // SUM within range is exact: 0.1 + 0.2 style exactness at scale
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE sm (id INT PRIMARY KEY, v DECIMAL(10,4))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO sm VALUES (1, 0.1000), (2, 0.2000), (3, 0.3000)", []) is .Ok { .. }
+        let r3 = execute_sql(mut eng, mut sa, "SELECT SUM(v) FROM sm", [])
+        assert r3 is .Rows { .. }
+        if r3 is .Rows { rows, .. } {
+            assert Decimal.rescale(Value.as_decimal(rows[0][0]) ?? Decimal.zero(4u8), 4u8).val == 6000
+        }
+
+        // negative-to-positive sum boundary
+        assert execute_sql(mut eng, mut sa, "INSERT INTO big VALUES (3, -9999999999999999.99)", []) is .Ok { .. }
+        let r4 = execute_sql(mut eng, mut sa, "SELECT SUM(v) FROM big WHERE id IN (1, 3)", [])
+        assert r4 is .Rows { .. }
+        if r4 is .Rows { rows, .. } {
+            assert Decimal.rescale(Value.as_decimal(rows[0][0]) ?? Decimal.zero(2u8), 2u8).val == 0
+        }
     }
 }
