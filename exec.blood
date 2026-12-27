@@ -629,6 +629,7 @@ pub fn execute_stmt(
                     if d.tables.remove(tbl_k) is .Some(t) {
                         if !log_wal {
                             eng.page_store.drop_table_committed(t.page_table_id, now_ns)
+                            let _ = std.mem.trim_heap()
                             removed = true
                         } else {
                             match eng.page_store.drop_table(t.page_table_id, now_ns) {
@@ -2074,6 +2075,9 @@ priv fn estimate_tx_shared_retention_bytes(eng: Engine, canon: [TxOp]) -> u64 {
 }
 
 pub fn prepare_commit_wal(mut eng: Engine, mut sess: Session) -> Result<Vec<u8>, ExecResult> needs { std.sys.Clock } {
+    if eng.checkpoint_draining {
+        return .Err(.Err { code: 1205u16, sqlstate: "HY000", msg: "Waiting for checkpoint boundary" })
+    }
     if !sess.tx.active || sess.tx.ops.len() == 0u64 {
         return .Ok([])
     }
@@ -2940,10 +2944,10 @@ enum FastAggKind {
     Max,
 }
 
-@derive(Copy, Eq)
 struct FastAggSpec {
     kind: FastAggKind,
     col_idx: Option<u64>,
+    arg_expr: Option<Expr>,
     item_ix: u64,
 }
 
@@ -2958,10 +2962,18 @@ struct FastProj {
     item_ix: u64,
 }
 
+struct FastOrderKey {
+    out_col: u64,
+    desc: bool,
+}
+
 struct FastGroupPlan {
     group_cols: Vec<u64>,
     aggs: Vec<FastAggSpec>,
     projects: Vec<FastProj>,
+    order_keys: Vec<FastOrderKey>,
+    limit: Option<u64>,
+    offset: u64,
 }
 
 struct FastAggState {
@@ -2994,13 +3006,122 @@ priv fn fast_col_index(
     .None
 }
 
-priv fn fast_group_plan(sel: SelectStmt, t: Table, tbl_k: str, alias: str) -> Option<FastGroupPlan> {
-    // Keep the conservative shape small and exact: anything richer uses the general executor.
-    if sel.distinct || sel.having is .Some(_) || sel.order_by.len() > 0u64 ||
-       sel.limit is .Some(_) || sel.offset is .Some(_) || sel.union_next is .Some(_) ||
-       sel.lock_mode != .None {
+priv fn fast_expr_is_simple(e: Expr, t: Table, tbl_k: str, alias: str) -> bool {
+    match e {
+        .Lit(_) | .Placeholder(_) => true,
+        .Col { .. } => fast_col_index(e, t, tbl_k, alias).is_some(),
+        .Unary { expr, .. } => fast_expr_is_simple(expr, t, tbl_k, alias),
+        .Binary { op, left, right } => {
+            let ok_op = match op {
+                .NullSafeEq | .Eq | .Neq | .Lt | .Le | .Gt | .Ge | .And | .Or |
+                .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor => true,
+                _ => false,
+            }
+            ok_op && fast_expr_is_simple(left, t, tbl_k, alias) && fast_expr_is_simple(right, t, tbl_k, alias)
+        }
+        .IsNull { expr, .. } => fast_expr_is_simple(expr, t, tbl_k, alias),
+        .Between { expr, lo, hi, .. } => {
+            fast_expr_is_simple(expr, t, tbl_k, alias) && fast_expr_is_simple(lo, t, tbl_k, alias) && fast_expr_is_simple(hi, t, tbl_k, alias)
+        }
+        .Cast { expr, .. } => fast_expr_is_simple(expr, t, tbl_k, alias),
+        _ => false,
+    }
+}
+
+priv fn resolve_fast_order_col(
+    oe: Expr,
+    sel: SelectStmt,
+    t: Table,
+    tbl_k: str,
+    alias: str,
+    group_cols: [u64],
+    projects: [FastProj],
+) -> Option<u64> {
+    if oe is .Lit(lv) {
+        if Value.as_i64(lv) is .Some(ord) {
+            if ord >= 1 && ord.to_u64() <= projects.len {
+                return .Some(ord.to_u64() - 1u64)
+            }
+        }
         return .None
     }
+    if oe is .Col { table, name } {
+        let nl = ascii_to_lower(name)
+        let tl = ascii_to_lower(table)
+        if tl.is_empty() {
+            let pi: u64 = 0u64
+            while pi < projects.len {
+                let it = sel.items[projects[pi].item_ix]
+                if !it.alias.is_empty() && ascii_to_lower(it.alias) == nl {
+                    return .Some(pi)
+                }
+                pi = pi + 1u64
+            }
+        }
+        if fast_col_index(oe, t, tbl_k, alias) is .Some(ci) {
+            let pi: u64 = 0u64
+            while pi < projects.len {
+                if projects[pi].kind is .GroupCol(gpos) {
+                    if gpos < group_cols.len && group_cols[gpos] == ci {
+                        return .Some(pi)
+                    }
+                }
+                pi = pi + 1u64
+            }
+        }
+        return .None
+    }
+    if oe is .Func { name, args, distinct, over } {
+        if distinct || over is .Some(_) { return .None }
+        let pi: u64 = 0u64
+        while pi < projects.len {
+            let it = sel.items[projects[pi].item_ix]
+            if it.expr is .Func { name: n2, args: a2, distinct: d2, over: o2 } {
+                if !d2 && o2 is .None && name == n2 && args.len() == a2.len() {
+                    let same = true
+                    let ai: u64 = 0u64
+                    while ai < args.len() {
+                        let a_star = args[ai] is .Star { .. } && a2[ai] is .Star { .. }
+                        let a_col = if fast_col_index(args[ai], t, tbl_k, alias) is .Some(c1) {
+                            if fast_col_index(a2[ai], t, tbl_k, alias) is .Some(c2) { c1 == c2 } else { false }
+                        } else { false }
+                        if !a_star && !a_col { same = false; break }
+                        ai = ai + 1u64
+                    }
+                    if same { return .Some(pi) }
+                }
+            }
+            pi = pi + 1u64
+        }
+    }
+    .None
+}
+
+priv fn fast_group_plan(sel: SelectStmt, t: Table, tbl_k: str, alias: str, params: [Value]) -> Option<FastGroupPlan> {
+    if sel.distinct || sel.having is .Some(_) || sel.union_next is .Some(_) || sel.lock_mode != .None {
+        return .None
+    }
+    let lim_opt: Option<u64> = if sel.limit is .Some(le) {
+        let lv = match le {
+            .Lit(v) => v,
+            .Placeholder(ix) => if ix < params.len { params[ix].clone() } else { return .None },
+            _ => return .None,
+        }
+        if Value.as_i64(lv) is .Some(n) {
+            .Some(if n < 0 { 0u64 } else { n.to_u64() })
+        } else { return .None }
+    } else { .None }
+    let off_val: u64 = if sel.offset is .Some(oe) {
+        let ov = match oe {
+            .Lit(v) => v,
+            .Placeholder(ix) => if ix < params.len { params[ix].clone() } else { return .None },
+            _ => return .None,
+        }
+        if Value.as_i64(ov) is .Some(n) {
+            if n < 0 { 0u64 } else { n.to_u64() }
+        } else { return .None }
+    } else { 0u64 }
+
     let group_cols: Vec<u64> = []
     let gi: u64 = 0u64
     while gi < sel.group_by.len() {
@@ -3044,16 +3165,19 @@ priv fn fast_group_plan(sel: SelectStmt, t: Table, tbl_k: str, alias: str) -> Op
             else { .None }
             if kind_opt is .Some(kind) {
                 let cidx: Option<u64> = .None
+                let aexpr: Option<Expr> = .None
                 if kind != .CountStar {
                     if args.len() != 1u64 { return .None }
                     if fast_col_index(args[0], t, tbl_k, alias) is .Some(ci) {
                         cidx = .Some(ci)
+                    } else if fast_expr_is_simple(args[0], t, tbl_k, alias) {
+                        aexpr = .Some(args[0].clone())
                     } else {
                         return .None
                     }
                 }
                 let agg_ix = aggs.len()
-                aggs.push(FastAggSpec { kind, col_idx: cidx, item_ix: ii })
+                aggs.push(FastAggSpec { kind, col_idx: cidx, arg_expr: aexpr, item_ix: ii })
                 projects.push(FastProj { kind: .Agg(agg_ix), item_ix: ii })
             } else {
                 return .None
@@ -3066,7 +3190,19 @@ priv fn fast_group_plan(sel: SelectStmt, t: Table, tbl_k: str, alias: str) -> Op
         ii = ii + 1u64
     }
     if aggs.len() == 0u64 { return .None }
-    .Some(FastGroupPlan { group_cols, aggs, projects })
+
+    let order_keys: Vec<FastOrderKey> = []
+    let oi: u64 = 0u64
+    while oi < sel.order_by.len() {
+        if resolve_fast_order_col(sel.order_by[oi].expr, sel, t, tbl_k, alias, group_cols.view_of(), projects.view_of()) is .Some(oc) {
+            order_keys.push(FastOrderKey { out_col: oc, desc: sel.order_by[oi].desc })
+        } else {
+            return .None
+        }
+        oi = oi + 1u64
+    }
+
+    .Some(FastGroupPlan { group_cols, aggs, projects, order_keys, limit: lim_opt, offset: off_val })
 }
 
 // Evaluate the small deterministic predicate subset needed by reporting scans without
@@ -3325,7 +3461,7 @@ priv fn try_fast_group_select(
                     }
                 }
             }
-            if fast_group_plan(sel, t, tbl_k, alias) is .Some(plan) {
+            if fast_group_plan(sel, t, tbl_k, alias, params) is .Some(plan) {
                 let accs: Vec<FastGroupAcc> = []
                 let key_to_g: Map<Vec<u8>, u64> = Map.new()
                 if plan.group_cols.len() == 0u64 {
@@ -3416,46 +3552,49 @@ priv fn try_fast_group_select(
                                 }
                             }
                             let ai: u64 = 0u64
-                            while ai < plan.aggs.len() {
+                            while ai < plan.aggs.len() && !bail {
                                 let spec = plan.aggs[ai]
-                                let col_idx: u64 = if spec.col_idx is .Some(cix) { cix } else { 18446744073709551615u64 }
-                                let has_val = col_idx < vals.len
-                                match spec.kind {
-                                    .CountStar => {
-                                        accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
+                                if spec.kind == .CountStar {
+                                    accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
+                                } else {
+                                    let val_opt: Option<Value> = if spec.col_idx is .Some(cix) {
+                                        if cix < vals.len { .Some(vals[cix].clone()) } else { .None }
+                                    } else if spec.arg_expr is .Some(ae) {
+                                        fast_eval_simple_expr(ae, t, tbl_k, alias, vals, sess, params)
+                                    } else {
+                                        .None
                                     }
-                                    .CountCol => {
-                                        if has_val && !Value.is_null(vals[col_idx]) {
-                                            accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
-                                        }
-                                    }
-                                    .Sum => {
-                                        if has_val && !Value.is_null(vals[col_idx]) {
-                                            let v = vals[col_idx].clone()
-                                            let prev_opt = accs[gidx].states[ai].sum_val.clone()
-                                            accs[gidx].states[ai].sum_val = if prev_opt is .Some(prev) {
-                                                .Some(eval_arith(.Add, prev, v))
-                                            } else { .Some(v) }
-                                        }
-                                    }
-                                    .Avg => {
-                                        if has_val && !Value.is_null(vals[col_idx]) {
-                                            if Value.as_decimal(vals[col_idx]) is .Some(dv) {
-                                                accs[gidx].states[ai].sum_dec = Decimal.add(accs[gidx].states[ai].sum_dec, dv)
-                                                accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
+                                    if val_opt is .Some(v) {
+                                        if !Value.is_null(v) {
+                                            match spec.kind {
+                                                .CountCol => {
+                                                    accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
+                                                }
+                                                .Sum => {
+                                                    let prev_opt = accs[gidx].states[ai].sum_val.clone()
+                                                    accs[gidx].states[ai].sum_val = if prev_opt is .Some(prev) {
+                                                        .Some(eval_arith(.Add, prev, v))
+                                                    } else { .Some(v) }
+                                                }
+                                                .Avg => {
+                                                    if Value.as_decimal(v) is .Some(dv) {
+                                                        accs[gidx].states[ai].sum_dec = Decimal.add(accs[gidx].states[ai].sum_dec, dv)
+                                                        accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
+                                                    }
+                                                }
+                                                .Min | .Max => {
+                                                    let is_max = spec.kind == .Max
+                                                    let prev_opt = accs[gidx].states[ai].best.clone()
+                                                    accs[gidx].states[ai].best = if prev_opt is .Some(prev) {
+                                                        let cmp_v = Value.cmp(v, prev)
+                                                        if (is_max && cmp_v == Ordering.Greater) || (!is_max && cmp_v == Ordering.Less) { .Some(v) } else { .Some(prev) }
+                                                    } else { .Some(v) }
+                                                }
+                                                _ => {}
                                             }
                                         }
-                                    }
-                                    .Min | .Max => {
-                                        if has_val && !Value.is_null(vals[col_idx]) {
-                                            let v = vals[col_idx].clone()
-                                            let is_max = spec.kind == .Max
-                                            let prev_opt = accs[gidx].states[ai].best.clone()
-                                            accs[gidx].states[ai].best = if prev_opt is .Some(prev) {
-                                                let cmp_v = Value.cmp(v, prev)
-                                                if (is_max && cmp_v == Ordering.Greater) || (!is_max && cmp_v == Ordering.Less) { .Some(v) } else { .Some(prev) }
-                                            } else { .Some(v) }
-                                        }
+                                    } else if spec.arg_expr is .Some(_) {
+                                        bail = true
                                     }
                                 }
                                 ai = ai + 1u64
@@ -3463,6 +3602,9 @@ priv fn try_fast_group_select(
                         }
                                 }
                                 seen = seen + 1u64
+                                if (seen & 4095u64) == 0u64 && eng.is_snapshot_aborted() {
+                                    bail = true
+                                }
                                 si = si + 1u64
                             }
                         }
@@ -3495,6 +3637,57 @@ priv fn try_fast_group_select(
                     let er = EvalRow { col_names: names, qual_names: quals, vals: vals_out }
                     out.push(JoinedRow { eval_row: er, targets: [] })
                     gi = gi + 1u64
+                }
+                // Post-aggregation ORDER BY on the small G-row output (insertion sort preserves tie stability)
+                if plan.order_keys.len() > 0u64 && out.len() > 1u64 {
+                    let si2: u64 = 1u64
+                    while si2 < out.len() {
+                        let j = si2
+                        while j > 0u64 {
+                            let cmp_ord = Ordering.Equal
+                            let ki: u64 = 0u64
+                            while ki < plan.order_keys.len() {
+                                let ok = plan.order_keys[ki]
+                                let a = out[j - 1u64].eval_row.vals[ok.out_col]
+                                let b = out[j].eval_row.vals[ok.out_col]
+                                let c = Value.cmp(a, b)
+                                if c != Ordering.Equal {
+                                    cmp_ord = if ok.desc {
+                                        if c == Ordering.Less { Ordering.Greater } else { Ordering.Less }
+                                    } else { c }
+                                    break
+                                }
+                                ki = ki + 1u64
+                            }
+                            if cmp_ord == Ordering.Greater {
+                                let tmp = out[j - 1u64].clone()
+                                out[j - 1u64] = out[j].clone()
+                                out[j] = move tmp
+                                j = j - 1u64
+                            } else {
+                                break
+                            }
+                        }
+                        si2 = si2 + 1u64
+                    }
+                }
+                // Apply OFFSET / LIMIT to the tiny post-aggregation output
+                if plan.offset > 0u64 || plan.limit is .Some(_) {
+                    let sliced: Vec<JoinedRow> = []
+                    let start_ix = plan.offset
+                    let end_ix = match plan.limit {
+                        .Some(lim) => {
+                            let e = start_ix + lim
+                            if e < out.len() { e } else { out.len() }
+                        }
+                        .None => out.len(),
+                    }
+                    let ri = start_ix
+                    while ri < end_ix && ri < out.len() {
+                        sliced.push(out[ri].clone())
+                        ri = ri + 1u64
+                    }
+                    return .Some((cols, sliced))
                 }
                 return .Some((cols, out))
             }
@@ -6056,14 +6249,30 @@ test "streaming aggregate fast path plan and exact totals" {
         if stmt is .Select(sel) {
             if eng.dbs.get_view("aggdb") is .Some(d) {
                 if d.tables.get_view("sales") is .Some(t) {
-                    assert fast_group_plan(sel, t, "sales", "sales") is .Some(_)
+                    assert fast_group_plan(sel, t, "sales", "sales", []) is .Some(_)
                     assert try_fast_group_select(eng, sess, sel, []) is .Some(_)
                 } else { assert false }
             } else { assert false }
         } else { assert false }
+
         assert execute_sql(mut eng, mut sess,
             "INSERT INTO sales (region, amount, tax) VALUES ('north', '0.100', '0.010'), ('north', '0.200', '0.020'), ('south', '3.750', '0.600')",
             []) is .Ok { affected_rows: 3u64, .. }
+        // Verify streaming ORDER BY (DESC, alias, tie-breaking, LIMIT) + expression SUM(amount + tax)
+        let ord_sql = "SELECT region, COUNT(*) AS cnt, SUM(amount + tax) AS gross FROM sales GROUP BY region ORDER BY gross DESC, region ASC LIMIT 2"
+        let ord_stmt = parse_sql(ord_sql) catch { e => { assert false; Stmt.Noop } }
+        if ord_stmt is .Select(osel) {
+            if eng.dbs.get_view("aggdb") is .Some(d) {
+                if d.tables.get_view("sales") is .Some(t) {
+                    assert fast_group_plan(osel, t, "sales", "sales", []) is .Some(_)
+                    if try_fast_group_select(eng, sess, osel, []) is .Some((_, fast_rows)) {
+                        assert fast_rows.len() == 2u64
+                        assert fast_rows[0].eval_row.vals[0] == .Text("south")
+                        assert fast_rows[1].eval_row.vals[0] == .Text("north")
+                    } else { assert false }
+                } else { assert false }
+            } else { assert false }
+        } else { assert false }
         let res = execute_sql(mut eng, mut sess,
             "SELECT region, COUNT(*) AS cnt, SUM(amount) AS amount_sum, SUM(tax) AS tax_sum FROM sales GROUP BY region",
             [])

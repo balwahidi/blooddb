@@ -320,12 +320,49 @@ async function main() {
       return { repMs, cpMs, repGroups: repRows.length };
     };
 
-    // (A) 16 separate-row writers: Baseline vs Report+Checkpoint
+    const runOverlapReportAndCheckpoint = async () => {
+      const rConn = await connect("cpdb");
+      const cConn = await connect("cpdb");
+      const t0 = performance.now();
+      let repStart = 0, repEnd = 0, cpStart = 0, cpEnd = 0;
+      const [[repRows]] = await Promise.all([
+        (async () => {
+          repStart = performance.now() - t0;
+          const res = await rConn.query("SELECT cat, COUNT(*) AS cnt, SUM(amt) AS total FROM ledger_5y GROUP BY cat ORDER BY cat");
+          repEnd = performance.now() - t0;
+          return res;
+        })(),
+        (async () => {
+          cpStart = performance.now() - t0;
+          await cConn.query("CHECKPOINT");
+          cpEnd = performance.now() - t0;
+        })(),
+      ]);
+      const repSumCents = repRows.reduce((acc, r) => acc + Math.round(Number(r.total) * 100), 0);
+      if (repSumCents !== expectedHistCents) {
+        throw new Error(`5-year overlap report sum mismatch: got ${repSumCents}, expected ${expectedHistCents}`);
+      }
+      await rConn.end();
+      await cConn.end();
+      const overlapMs = Math.max(0, Math.min(repEnd, cpEnd) - Math.max(repStart, cpStart));
+      return {
+        repMs: Number((repEnd - repStart).toFixed(1)),
+        cpMs: Number((cpEnd - cpStart).toFixed(1)),
+        overlapMs: Number(overlapMs.toFixed(1)),
+        repWin: `${repStart.toFixed(1)}..${repEnd.toFixed(1)}`,
+        cpWin: `${cpStart.toFixed(1)}..${cpEnd.toFixed(1)}`,
+        repGroups: repRows.length,
+      };
+    };
+
+    // (A) 16 separate-row writers: Baseline vs sequential Report+Checkpoint vs true Promise.all overlap
     const sepBase = await runWriters("cpdb", "separate", 16, 2000, null);
     const sepMixed = await runWriters("cpdb", "separate", 16, 2000, runReportAndCheckpoint);
+    const sepOverlap = await runWriters("cpdb", "separate", 16, 2000, runOverlapReportAndCheckpoint);
     const sepP99Delta = (((sepMixed.stats.p99 - sepBase.stats.p99) / Math.max(sepBase.stats.p99, 0.001)) * 100).toFixed(1);
     console.log(`[MIXED SEPARATE 16w] baseline: ${JSON.stringify(sepBase.stats)} errs=${sepBase.errors}`);
     console.log(`[MIXED SEPARATE 16w] +5y_report+checkpoint: ${JSON.stringify(sepMixed.stats)} errs=${sepMixed.errors} p99_delta=${sepP99Delta}% extra=${JSON.stringify(sepMixed.extraRes)}`);
+    console.log(`[MIXED SEPARATE 16w OVERLAP] +Promise.all(5y_report,checkpoint): ${JSON.stringify(sepOverlap.stats)} errs=${sepOverlap.errors} extra=${JSON.stringify(sepOverlap.extraRes)}`);
 
     // (B) 16 hot-row writers: Baseline vs Report+Checkpoint
     const hotBase = await runWriters("cpdb", "hot", 16, 1500, null);
@@ -337,7 +374,7 @@ async function main() {
     const [[acctSum]] = await admin.query("SELECT SUM(tx_cnt) AS c, SUM(bal) AS b FROM accts");
     const [preAccts] = await admin.query("SELECT id, tx_cnt, bal FROM accts ORDER BY id");
     const [[hotRow]] = await admin.query("SELECT tx_cnt AS c, bal AS b FROM hot_acct WHERE id = 1");
-    const expSepCommits = sepBase.commits + sepMixed.commits;
+    const expSepCommits = sepBase.commits + sepMixed.commits + sepOverlap.commits;
     const expHotCommits = hotBase.commits + hotMixed.commits;
     if (Number(acctSum.c) !== expSepCommits || Math.round(Number(acctSum.b) * 100) !== expSepCommits * 125) {
       throw new Error(`Separate-row money mismatch: db=(${acctSum.c}, ${acctSum.b}), exp=(${expSepCommits}, ${(expSepCommits * 1.25).toFixed(2)})`);

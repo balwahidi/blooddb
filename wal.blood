@@ -1657,6 +1657,196 @@ pub fn Engine.prepare_pinned_checkpoint(mut eng: Engine, now_ns: u64) -> Option<
 
 // Phase 2 helper (runs OUTSIDE Mutex<Engine>): encodes the frozen pinned
 // checkpoint into the exact CRC32 v3 snapshot image format.
+priv fn gf2_matrix_times(mat: [u32], vec_in: u32) -> u32 {
+    let vec: u32 = vec_in
+    let sum: u32 = 0u32
+    let i: u64 = 0u64
+    while vec != 0u32 {
+        if (vec & 1u32) != 0u32 {
+            sum = sum ^ mat[i]
+        }
+        vec = vec >> 1u32
+        i = i + 1u64
+    }
+    sum
+}
+
+priv fn gf2_matrix_square(mut square: Vec<u32>, mat: [u32]) {
+    let n: u64 = 0u64
+    while n < 32u64 {
+        square[n] = gf2_matrix_times(mat, mat[n])
+        n = n + 1u64
+    }
+}
+
+// Combine two IEEE CRC32 values: crc32(A || B) == crc32_combine(crc32(A), crc32(B), len(B)).
+priv fn crc32_combine(crc1_in: u32, crc2: u32, len2_in: u64) -> u32 {
+    let crc1: u32 = crc1_in
+    let len2: u64 = len2_in
+    if len2 == 0u64 { return crc1 }
+    let odd: Vec<u32> = []
+    let even: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < 32u64 {
+        odd.push(0u32)
+        even.push(0u32)
+        i = i + 1u64
+    }
+    odd[0] = 0xedb88320u32
+    let row: u32 = 1u32
+    let n: u64 = 1u64
+    while n < 32u64 {
+        odd[n] = row
+        row = row << 1u32
+        n = n + 1u64
+    }
+    gf2_matrix_square(mut even, odd.view_of())
+    gf2_matrix_square(mut odd, even.view_of())
+    while len2 != 0u64 {
+        gf2_matrix_square(mut even, odd.view_of())
+        if (len2 & 1u64) != 0u64 {
+            crc1 = gf2_matrix_times(even.view_of(), crc1)
+        }
+        len2 = len2 >> 1u64
+        if len2 == 0u64 { break }
+        gf2_matrix_square(mut odd, even.view_of())
+        if (len2 & 1u64) != 0u64 {
+            crc1 = gf2_matrix_times(odd.view_of(), crc1)
+        }
+        len2 = len2 >> 1u64
+    }
+    crc1 ^ crc2
+}
+
+priv fn flush_snap_chunk(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    mut running_crc: u32,
+    mut total_bytes: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if buf.len() == 0u64 { return }
+    let v = buf.view_of()
+    let c = std.hash.crc32(v)
+    if total_bytes == 0u64 {
+        running_crc = c
+    } else {
+        running_crc = crc32_combine(running_crc, c, v.len())
+    }
+    std.sys.Fs.write_all(fd, v)?
+    total_bytes = total_bytes + v.len()
+    buf.clear()
+}
+
+// Stream a pinned checkpoint directly to pc.tmp_path using a bounded 256 KiB buffer
+// + incremental CRC32, avoiding a full-database Vec<u8> heap spike during Phase 2.
+pub fn write_pinned_checkpoint_file(pc: PinnedCheckpoint) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove(pc.tmp_path)
+    let fd = std.sys.Fs.open(pc.tmp_path, std.sys.OpenHow.Append)?
+    let out = std.bytes.Bytes.with_capacity(262_144u64)
+    let running_crc: u32 = 0u32
+    let total_bytes: u64 = 0u64
+    let res: Result<u64, std.sys.IoError> = try {
+        out.push_u32_le(SNAP_MAGIC)
+        out.push_u16_le(SNAP_VERSION)
+        out.push_u16_le(0u16)
+        out.push_u64_le(pc.cpid)
+
+        out.push_u32_le(pc.ddls.len().to_u32())
+        let di: u64 = 0u64
+        while di < pc.ddls.len() {
+            encode_str(mut out, pc.ddls[di].db)
+            encode_str(mut out, pc.ddls[di].sql)
+            if out.len() >= 229_376u64 {
+                flush_snap_chunk(fd, mut out, mut running_crc, mut total_bytes)?
+            }
+            di = di + 1u64
+        }
+
+        out.push_u32_le(pc.metas.len().to_u32())
+        let pts = pc.snap.tables.view_linear()
+        let mi: u64 = 0u64
+        while mi < pc.metas.len() {
+            let m = pc.metas[mi]
+            encode_str(mut out, m.db)
+            encode_str(mut out, m.table)
+            out.push_u32_le(m.col_count)
+            out.push_u32_le(m.auto_col)
+            out.push_u64_le(m.auto_inc)
+            out.push_u32_le(m.free_slots.len().to_u32())
+            let fi: u64 = 0u64
+            while fi < m.free_slots.len() {
+                out.push_u64_le(m.free_slots[fi])
+                if out.len() >= 229_376u64 {
+                    flush_snap_chunk(fd, mut out, mut running_crc, mut total_bytes)?
+                }
+                fi = fi + 1u64
+            }
+            let rc: u64 = 0u64
+            let matched_idx: u64 = pts.len
+            if mi < pts.len && pts[mi].table_id == m.table_id {
+                matched_idx = mi
+            } else {
+                let pi: u64 = 0u64
+                while pi < pts.len {
+                    if pts[pi].table_id == m.table_id {
+                        matched_idx = pi
+                        break
+                    }
+                    pi = pi + 1u64
+                }
+            }
+            if matched_idx < pts.len {
+                rc = pts[matched_idx].row_count
+            }
+            out.push_u32_le(rc.to_u32())
+            if matched_idx < pts.len {
+                let pv = pts[matched_idx].pages.view_linear()
+                let seen: u64 = 0u64
+                let p_idx: u64 = 0u64
+                while p_idx < pv.len && seen < rc {
+                    std.sync.Shared.with(pv[p_idx]) { pg =>
+                        let si: u64 = 0u64
+                        while si < pg.slots.len() && seen < rc {
+                            if pg.slots[si].alive {
+                                out.push_byte(1u8)
+                                out.push_u32_le(pg.slots[si].vals.len().to_u32())
+                                for v in pg.slots[si].vals {
+                                    encode_value(mut out, v)
+                                }
+                            } else {
+                                out.push_byte(0u8)
+                            }
+                            seen = seen + 1u64
+                            si = si + 1u64
+                        }
+                    }
+                    if out.len() >= 229_376u64 {
+                        flush_snap_chunk(fd, mut out, mut running_crc, mut total_bytes)?
+                    }
+                    p_idx = p_idx + 1u64
+                }
+            }
+            mi = mi + 1u64
+        }
+
+        flush_snap_chunk(fd, mut out, mut running_crc, mut total_bytes)?
+        let trailer = std.bytes.Bytes.with_capacity(8u64)
+        trailer.push_u64_le(running_crc.to_u64())
+        std.sys.Fs.write_all(fd, trailer.view_of())?
+        total_bytes = total_bytes + 8u64
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        total_bytes
+    }
+    let _ = try std.sys.Fs.close(fd)
+    match res {
+        .Ok(sz) => sz
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(pc.tmp_path)
+            fail e
+        }
+    }
+}
+
 pub fn encode_pinned_checkpoint(pc: PinnedCheckpoint) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(pc.capacity_hint)
     out.push_u32_le(SNAP_MAGIC)
@@ -1854,6 +2044,7 @@ pub fn Engine.finish_checkpoint_rotate(
     if !rotated { return 0u64 }
 
     note_snapshot_image(mut eng, image_len)
+    let _ = std.mem.trim_heap()
 
     // Adaptive WAL checkpoint threshold: scale with dataset size (2 MiB .. 16 MiB)
     // to cut snapshot write amplification on 1M+ row loads while keeping fast recovery.
