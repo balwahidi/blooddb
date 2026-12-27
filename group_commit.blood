@@ -196,3 +196,47 @@ test "group_commit batches concurrent appends durably" {
         assert data.len() == 8u64
     }
 }
+
+test "write-ahead group commit hides uncommitted-to-disk rows and aborts cleanly on fsync failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memwa", true)
+        let s1 = Session.new(1u64, "")
+        let s2 = Session.new(2u64, "")
+        assert execute_sql(mut eng, mut s1, "CREATE DATABASE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE DATABASE d2", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "USE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s2, "USE d1", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (1, 10)", []) is .Ok { .. }
+
+        // Begin tx on s1 and update row 1 -> 99
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "UPDATE t SET v = 99 WHERE id = 1", []) is .Ok { .. }
+
+        // Phase 1: prepare WAL frame (before fsync) -> s2 MUST STILL SEE 10, NOT 99!
+        let prep = prepare_commit_wal(mut eng, s1)
+        assert prep is .Ok(_)
+        let r_during = execute_sql(mut eng, mut s2, "SELECT v FROM t WHERE id = 1", [])
+        assert r_during is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(10)
+
+        // Simulate fsync failure (flush_ok = false) -> s1 gets 1021, base table STILL 10, locks released!
+        let fail_res = finalize_commit_apply(mut eng, mut s1, false)
+        assert fail_res is .Err { code: 1021u16, .. }
+        let r_after_fail = execute_sql(mut eng, mut s2, "SELECT v FROM t WHERE id = 1", [])
+        assert r_after_fail is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(10)
+        // Lock must be released so s2 can now update row 1 cleanly
+        assert execute_sql(mut eng, mut s2, "UPDATE t SET v = 20 WHERE id = 1", []) is .Ok { affected_rows: 1u64, .. }
+
+        // Verify cached parsed AST resolves dynamically across USE d1 / USE d2
+        assert execute_sql(mut eng, mut s1, "USE d2", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "INSERT INTO t VALUES (1, 777)", []) is .Ok { .. }
+        let cached_stmt = parse_sql("SELECT v FROM t WHERE id = 1") catch { _ => { assert false; Stmt.Noop } }
+        assert execute_sql(mut eng, mut s1, "USE d1", []) is .Ok { .. }
+        let rd1 = execute_stmt(mut eng, mut s1, cached_stmt, "SELECT v FROM t WHERE id = 1", [], false)
+        assert rd1 is .Rows { rows, .. } && rows[0][0] == .Int(20)
+        assert execute_sql(mut eng, mut s1, "USE d2", []) is .Ok { .. }
+        let rd2 = execute_stmt(mut eng, mut s1, cached_stmt, "SELECT v FROM t WHERE id = 1", [], false)
+        assert rd2 is .Rows { rows, .. } && rows[0][0] == .Int(777)
+    }
+}

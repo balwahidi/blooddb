@@ -1060,13 +1060,54 @@ priv fn exec_stmt_with_lock_retry(
 ) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
     let deadline_ns = std.sys.Clock.now() + sess.lock_wait_timeout_ms * 1_000_000u64
     let backoff_ms: i64 = 1
+
+    // True Write-Ahead Group Commit for explicit COMMIT:
+    // Phase 1: validate + lock unique keys + encode WAL (base tables NOT mutated yet)
+    // Phase 2: fsync WAL OUTSIDE Engine mutex (readers see clean durable state; writers batch)
+    // Phase 3: apply to base tables ONLY if fsync succeeded; otherwise abort with zero dirty state
+    if stmt is .Commit && sess.tx.active && sess.tx.ops.len() > 0u64 {
+        while true {
+            let prep = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+                prepare_commit_wal(mut eng, sess)
+            }
+            match prep {
+                .Ok(wal_frame) => {
+                    let flush_ok = if wal_frame.len() > 0u64 {
+                        gc_sink.submit_and_wait(move wal_frame)
+                    } else {
+                        true
+                    }
+                    return std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+                        finalize_commit_apply(mut eng, mut sess, flush_ok)
+                    }
+                }
+                .Err(err) => {
+                    if err is .Err { code: 0u16, .. } {
+                        // Same-tx temp-row update fallback: run standard commit path below
+                        break
+                    }
+                    if err is .Err { code: 1205u16, .. } && std.sys.Clock.now() < deadline_ns {
+                        std.sys.Clock.sleep(std.time.millis(backoff_ms))
+                        if backoff_ms < 4 { backoff_ms = backoff_ms * 2 }
+                        continue
+                    }
+                    let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+                        eng.locks.release_all(sess.tx.tx_id)
+                    }
+                    sess.tx.reset()
+                    return err
+                }
+            }
+        }
+    }
+
     while true {
         let (res, pending_wal) = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
             let r = execute_stmt(mut eng, mut sess, stmt, raw_sql, params, true)
             let pw = eng.take_pending_wal()
             (r, move pw)
         }
-        // Flush committed WAL frame(s) OUTSIDE the Engine mutex via group commit
+        // Flush any remaining WAL frame(s) (DDL / autocommit) OUTSIDE the Engine mutex
         if pending_wal.len() > 0u64 {
             let flush_ok = gc_sink.submit_and_wait(move pending_wal)
             if !flush_ok {

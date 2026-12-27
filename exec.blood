@@ -562,6 +562,77 @@ priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResu
     .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
 }
 
+// ─── True Write-Ahead Group-Commit helpers (WAL fsync BEFORE visibility) ─────
+// Phase 1: validate unique constraints & lock inserted unique keys without mutating
+// base tables, returning pre-encoded WAL frame bytes (or Err on conflict/lock wait).
+pub fn prepare_commit_wal(mut eng: Engine, sess: Session) -> Result<Vec<u8>, ExecResult> {
+    if !sess.tx.active || sess.tx.ops.len() == 0u64 {
+        return .Ok([])
+    }
+    let tx_id = sess.tx.tx_id
+    let ops = sess.tx.ops.view_of()
+    let i: u64 = 0u64
+    while i < ops.len {
+        let op = ops[i]
+        // If an op updates/deletes a temp row inserted in the same tx, fall back to
+        // synchronous commit_tx (rare case) by returning empty marker? Actually we
+        // can check unique keys here cleanly for all ops on base rows.
+        if op.kind == .Insert || op.kind == .Update {
+            if op.row_id >= TEMP_ROW_BASE && op.kind != .Insert {
+                return .Err(.Err { code: 0u16, sqlstate: "00000", msg: "FALLBACK_SYNC" })
+            }
+            if eng.dbs.get_view(op.db) is .Some(d) {
+                if d.tables.get_view(op.table) is .Some(t) {
+                    let excl: Option<u64> = if op.kind == .Update { .Some(op.row_id) } else { .None }
+                    let dup = try { t.check_unique(op.vals.view_of(), excl)? } catch { _ => .Some(0u64) }
+                    if dup is .Some(_) {
+                        return .Err(.Err { code: 1062u16, sqlstate: "23000", msg: "Duplicate entry on commit" })
+                    }
+                    // Acquire unique-key locks across the async fsync window so no two
+                    // concurrent commits can write conflicting unique keys to the WAL.
+                    let ui: u64 = 0u64
+                    while ui < t.indexes.len() {
+                        let idx_kind = t.indexes[ui].def.kind
+                        if idx_kind == .Primary || idx_kind == .Unique {
+                            let kv = extract_key_vals(op.vals.view_of(), t.indexes[ui].col_idxs.view_of())
+                            if idx_kind == .Primary || !kv.1 {
+                                let ukey = encode_index_key(kv.0.view_of())
+                                let lk = "UK:${op.db}.${op.table}:${ui}:${ukey}"
+                                match eng.locks.try_acquire(tx_id, lk) {
+                                    .Acquired => {}
+                                    .Blocked(_) => return .Err(.Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout on unique key" })
+                                    .Deadlock => return .Err(.Err { code: 1213u16, sqlstate: "40001", msg: "Deadlock found on unique key" })
+                                }
+                            }
+                        }
+                        ui = ui + 1u64
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if eng.wal_path.is_empty() {
+        return .Ok([])
+    }
+    .Ok(wal_encode_commit_frame(ops))
+}
+
+// Phase 3: called AFTER WAL fsync completes. If flush_ok is false, aborts cleanly
+// with ZERO in-memory mutations. If true, applies ops to base tables & releases locks.
+pub fn finalize_commit_apply(mut eng: Engine, mut sess: Session, flush_ok: bool) -> ExecResult needs { std.sys.Fs } {
+    if !sess.tx.active {
+        return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+    }
+    if !flush_ok {
+        eng.locks.release_all(sess.tx.tx_id)
+        sess.tx.reset()
+        return .Err { code: 1021u16, sqlstate: "HY000", msg: "WAL group-commit flush failed; transaction aborted cleanly" }
+    }
+    eng.wal_writes = eng.wal_writes + 1u64
+    commit_tx(mut eng, mut sess, false)
+}
+
 // ─── Effective row view (base table + uncommitted tx overlay) ─────────────────
 
 pub struct LiveRow {

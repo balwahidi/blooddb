@@ -169,6 +169,43 @@ pub fn wal_log_ddl(mut eng: Engine, db: str, sql: str) needs { std.sys.Fs } {
     eng.wal_writes = eng.wal_writes + 1u64
 }
 
+pub fn wal_encode_commit_frame(ops: [TxOp]) -> Vec<u8> {
+    if ops.len == 0u64 { return [] }
+    let buf = std.bytes.Bytes.with_capacity(ops.len * 64u64 + 8u64)
+    buf.push_u32_le(ops.len.to_u32())
+    let i: u64 = 0u64
+    while i < ops.len {
+        let op = ops[i]
+        let k: u8 = match op.kind {
+            .Insert => 1u8,
+            .Update => 2u8,
+            .Delete => 3u8,
+        }
+        buf.push_byte(k)
+        encode_str(mut buf, op.db)
+        encode_str(mut buf, op.table)
+        buf.push_u64_le(op.row_id)
+        buf.push_u32_le(op.vals.len().to_u32())
+        let vi: u64 = 0u64
+        while vi < op.vals.len() {
+            encode_value(mut buf, op.vals[vi])
+            vi = vi + 1u64
+        }
+        i = i + 1u64
+    }
+    let body = std.bytes.Bytes.with_capacity(buf.len() + 1u64)
+    body.push_byte(WAL_KIND_COMMIT)
+    body.push_bytes(buf.view_of())
+    let csum = fnv1a_64(body.view_of())
+
+    let frame = std.bytes.Bytes.with_capacity(16u64 + body.len())
+    frame.push_u32_le(WAL_MAGIC)
+    frame.push_u32_le(body.len().to_u32())
+    frame.push_u64_le(csum)
+    frame.push_bytes(body.view_of())
+    frame.view_of().to_vec()
+}
+
 pub fn wal_log_commit(mut eng: Engine, ops: [TxOp]) needs { std.sys.Fs } {
     if eng.wal_path.is_empty() || ops.len == 0u64 { return }
     let buf = std.bytes.Bytes.with_capacity(ops.len * 64u64 + 8u64)
