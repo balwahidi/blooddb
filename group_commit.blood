@@ -90,6 +90,16 @@ pub fn run_group_commit_flusher(
 ) needs { std.sys.Fs } {
     let batch_buf = std.bytes.Bytes.with_capacity(65536u64)
     let fd = std.sys.Fs.open(wal_path, std.sys.OpenHow.Append) catch { _ => return }
+    let _ = try {
+        let sz = std.sys.Fs.size(fd)?
+        if sz == 0u64 {
+            let hdr = wal_file_header()
+            std.sys.Fs.write_all(fd, hdr.view_of())?
+            if !no_fsync {
+                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            }
+        }
+    } catch { _ => () }
 
     while true {
         let first = rx.recv() catch { _ => break }
@@ -193,7 +203,8 @@ test "group_commit batches concurrent appends durably" {
         }
         drain_group_commit_channel(move ch)
         let data = std.sys.Fs.read(path)?
-        assert data.len() == 8u64
+        // 8-byte BDBH versioned WAL file header + 8 bytes of batched frames
+        assert data.len() == 16u64
     }
 }
 
@@ -220,7 +231,7 @@ test "write-ahead group commit hides uncommitted-to-disk rows and aborts cleanly
         assert r_during is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(10)
 
         // Simulate fsync failure (flush_ok = false) -> s1 gets 1021, base table STILL 10, locks released!
-        let fail_res = finalize_commit_apply(mut eng, mut s1, false)
+        let fail_res = finalize_commit_apply(mut eng, mut s1, false, 64u64)
         assert fail_res is .Err { code: 1021u16, .. }
         let r_after_fail = execute_sql(mut eng, mut s2, "SELECT v FROM t WHERE id = 1", [])
         assert r_after_fail is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(10)
@@ -238,5 +249,28 @@ test "write-ahead group commit hides uncommitted-to-disk rows and aborts cleanly
         assert execute_sql(mut eng, mut s1, "USE d2", []) is .Ok { .. }
         let rd2 = execute_stmt(mut eng, mut s1, cached_stmt, "SELECT v FROM t WHERE id = 1", [], false)
         assert rd2 is .Rows { rows, .. } && rows[0][0] == .Int(777)
+
+        // Verify checkpoint defers while in-flight group commit exists, then recovers cleanly after fsync failure
+        assert execute_sql(mut eng, mut s1, "USE d1", []) is .Ok { .. }
+        eng.checkpoint_every_frames = 1u64
+        eng.wal_frames_since_checkpoint = 1u64
+        assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut s1, "UPDATE t SET v = 555 WHERE id = 1", []) is .Ok { .. }
+        let prep2 = prepare_commit_wal(mut eng, s1)
+        assert prep2 is .Ok(_)
+        assert eng.in_flight_wal_commits == 1u64
+        // MUST NOT checkpoint while an in-flight WAL commit is mid-fsync!
+        assert !Engine.should_auto_checkpoint(eng)
+        // Abort that in-flight commit on simulated fsync failure
+        assert finalize_commit_apply(mut eng, mut s1, false, 64u64) is .Err { code: 1021u16, .. }
+        assert eng.in_flight_wal_commits == 0u64
+        // Now safe to checkpoint & recover
+        assert Engine.should_auto_checkpoint(eng)
+        assert Engine.checkpoint(mut eng) > 0u64
+        let eng2 = Engine.new("/memwa", true)
+        let _ = recover_from_wal(mut eng2)
+        let s3 = Session.new(3u64, "d1")
+        let rec = execute_sql(mut eng2, mut s3, "SELECT v FROM t WHERE id = 1", [])
+        assert rec is .Rows { rows, .. } && rows[0][0] == .Int(20)
     }
 }

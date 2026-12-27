@@ -615,12 +615,19 @@ pub fn prepare_commit_wal(mut eng: Engine, sess: Session) -> Result<Vec<u8>, Exe
     if eng.wal_path.is_empty() {
         return .Ok([])
     }
-    .Ok(wal_encode_commit_frame(ops))
+    let frame = wal_encode_commit_frame(ops)
+    if frame.len() > 0u64 {
+        eng.in_flight_wal_commits = eng.in_flight_wal_commits + 1u64
+    }
+    .Ok(frame)
 }
 
 // Phase 3: called AFTER WAL fsync completes. If flush_ok is false, aborts cleanly
 // with ZERO in-memory mutations. If true, applies ops to base tables & releases locks.
-pub fn finalize_commit_apply(mut eng: Engine, mut sess: Session, flush_ok: bool) -> ExecResult needs { std.sys.Fs } {
+pub fn finalize_commit_apply(mut eng: Engine, mut sess: Session, flush_ok: bool, flushed_bytes: u64) -> ExecResult needs { std.sys.Fs } {
+    if flushed_bytes > 0u64 && eng.in_flight_wal_commits > 0u64 {
+        eng.in_flight_wal_commits = eng.in_flight_wal_commits - 1u64
+    }
     if !sess.tx.active {
         return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
     }
@@ -629,7 +636,9 @@ pub fn finalize_commit_apply(mut eng: Engine, mut sess: Session, flush_ok: bool)
         sess.tx.reset()
         return .Err { code: 1021u16, sqlstate: "HY000", msg: "WAL group-commit flush failed; transaction aborted cleanly" }
     }
-    eng.wal_writes = eng.wal_writes + 1u64
+    if flushed_bytes > 0u64 {
+        wal_record_flushed_frame(mut eng, flushed_bytes)
+    }
     commit_tx(mut eng, mut sess, false)
 }
 

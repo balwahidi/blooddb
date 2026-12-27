@@ -307,6 +307,19 @@ pub fn Table.col_index(t: Table, name: str) -> Option<u64> {
     t.col_map.lookup(ascii_to_lower(name))
 }
 
+priv fn covered_by_int_pk(t: Table, idx: TableIndex, vals: [Value]) -> bool {
+    if idx.def.kind != .Primary || idx.col_idxs.len() != 1u64 { return false }
+    if t.pk_int_col is .Some(pk_ci) {
+        if idx.col_idxs[0] != pk_ci || pk_ci >= vals.len { return false }
+        // Normal integer keys live only in pk_int_idx. Non-integer/NULL input
+        // keeps the generic primary posting so legacy edge-case duplicate checks
+        // retain exactly the same behavior.
+        Value.as_i64(vals[pk_ci]).is_some()
+    } else {
+        false
+    }
+}
+
 priv fn extract_key_vals(vals: [Value], col_idxs: [u64]) -> (Vec<Value>, bool) {
     let out: Vec<Value> = Vec.with_capacity(col_idxs.len)
     let has_null = false
@@ -342,6 +355,10 @@ pub fn Table.check_unique(t: Table, vals: [Value], skip_row_id: Option<u64>) -> 
     let ii: u64 = 0u64
     while ii < t.indexes.len() {
         let idx_kind = t.indexes[ii].def.kind
+        if covered_by_int_pk(t, t.indexes[ii], vals) {
+            ii = ii + 1u64
+            continue
+        }
         if idx_kind == .Primary || idx_kind == .Unique {
             let kv = extract_key_vals(vals, t.indexes[ii].col_idxs.view_of())
             // In MySQL, NULL values in a UNIQUE index do not conflict with other NULLs
@@ -375,6 +392,10 @@ pub fn Table.index_row_add(mut t: Table, row_id: u64, vals: [Value]) {
     }
     let ii: u64 = 0u64
     while ii < t.indexes.len() {
+        if covered_by_int_pk(t, t.indexes[ii], vals) {
+            ii = ii + 1u64
+            continue
+        }
         let kv = extract_key_vals(vals, t.indexes[ii].col_idxs.view_of())
         let key = encode_index_key(kv.0.view_of())
         let list = t.indexes[ii].entries.remove(key) ?? []
@@ -399,6 +420,10 @@ pub fn Table.index_row_remove(mut t: Table, row_id: u64, vals: [Value]) {
     }
     let ii: u64 = 0u64
     while ii < t.indexes.len() {
+        if covered_by_int_pk(t, t.indexes[ii], vals) {
+            ii = ii + 1u64
+            continue
+        }
         let kv = extract_key_vals(vals, t.indexes[ii].col_idxs.view_of())
         let key = encode_index_key(kv.0.view_of())
         if t.indexes[ii].entries.remove(key) is .Some(list) {
@@ -461,6 +486,26 @@ pub fn Table.delete_row_direct(mut t: Table, row_id: u64) {
     t.rows[row_id] = RowSlot { alive: false, vals: [] }
     t.free_slots.push(row_id)
     if t.live_count > 0u64 { t.live_count = t.live_count - 1u64 }
+}
+
+// Removes trailing tombstones and stale freelist entries after bulk churn. Interior
+// tombstones stay on the freelist for O(1) reuse; this bounds the high-water tail
+// without changing the ids of any live row.
+pub fn Table.compact_slots(mut t: Table) {
+    let new_len = t.rows.len()
+    while new_len > 0u64 && !t.rows[new_len - 1u64].alive {
+        new_len = new_len - 1u64
+    }
+    if new_len == t.rows.len() { return }
+    t.rows.truncate(new_len)
+    let kept: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < t.free_slots.len() {
+        let slot = t.free_slots[i]
+        if slot < new_len { kept.push(slot) }
+        i = i + 1u64
+    }
+    t.free_slots = move kept
 }
 
 pub fn Table.truncate(mut t: Table) {
@@ -721,12 +766,25 @@ pub struct Engine {
     pub wal_writes: u64,
     pub defer_wal_flush: bool,
     pub pending_wal: std.bytes.Bytes,
+    pub in_flight_wal_commits: u64,
+    pub wal_bytes_since_checkpoint: u64,
+    pub wal_frames_since_checkpoint: u64,
+    pub wal_counters_initialized: bool,
+    pub checkpoint_wal_bytes: u64,
+    pub checkpoint_every_frames: u64,
+    pub next_checkpoint_id: u64,
+}
+
+pub fn Engine.snapshot_path(eng: Engine) -> str {
+    if eng.data_dir.is_empty() { "" } else { std.path.join(eng.data_dir, "snapshot.bdbs") }
 }
 
 pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
     let dbs: Map<str, Database> = Map.new()
     dbs.insert("default", Database { name: "default", tables: Map.new(), views: Map.new() })
-    let wal_path = if data_dir.is_empty() { "" } else { std.path.join(data_dir, "blooddb.wal") }
+    // wal.bdb is the current versioned WAL. Engine.load/startup migration keeps
+    // v0.1 blooddb.wal files readable instead of discarding them.
+    let wal_path = if data_dir.is_empty() { "" } else { std.path.join(data_dir, "wal.bdb") }
     Engine {
         dbs,
         locks: LockManager.new(),
@@ -737,6 +795,13 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         wal_writes: 0u64,
         defer_wal_flush: false,
         pending_wal: std.bytes.Bytes.with_capacity(4096u64),
+        in_flight_wal_commits: 0u64,
+        wal_bytes_since_checkpoint: 0u64,
+        wal_frames_since_checkpoint: 0u64,
+        wal_counters_initialized: false,
+        checkpoint_wal_bytes: 2u64 * 1024u64 * 1024u64,
+        checkpoint_every_frames: 2048u64,
+        next_checkpoint_id: 1u64,
     }
 }
 
@@ -760,6 +825,34 @@ pub fn Engine.ensure_db(mut eng: Engine, name: str) {
     if !eng.dbs.contains(low) {
         eng.dbs.insert(low.clone(), Database { name: low, tables: Map.new(), views: Map.new() })
     }
+}
+
+// Compacts trailing row-array tombstones in every table. Returns the number of
+// slots removed. Live row ids and free-list reuse order are preserved.
+pub fn Engine.compact_storage(mut eng: Engine) -> u64 {
+    let removed: u64 = 0u64
+    let db_names = eng.dbs.keys_view().to_vec()
+    let dbi: u64 = 0u64
+    while dbi < db_names.len() {
+        let db_name = db_names[dbi]
+        if eng.dbs.remove(db_name) is .Some(d) {
+            let table_names = d.tables.keys_view().to_vec()
+            let ti: u64 = 0u64
+            while ti < table_names.len() {
+                let table_name = table_names[ti]
+                if d.tables.remove(table_name) is .Some(t) {
+                    let before_rows = t.rows.len()
+                    t.compact_slots()
+                    removed = removed + (before_rows - t.rows.len())
+                    d.tables.insert(table_name.clone(), move t)
+                }
+                ti = ti + 1u64
+            }
+            eng.dbs.insert(db_name.clone(), move d)
+        }
+        dbi = dbi + 1u64
+    }
+    removed
 }
 
 test "storage table indexes fulltext and deadlock detection" {
