@@ -606,13 +606,27 @@ priv fn snapshot_encoded_size(eng: Engine, ddls: [SchemaDdl]) -> u64 {
                 if d.tables.get_view(table_names[ti]) is .Some(t) {
                     size = size + encoded_str_len(db_names[dbi]) + encoded_str_len(table_names[ti])
                     size = size + 16u64 + 4u64 + t.free_slots.len() * 8u64 + 4u64
-                    size = size + t.rows.len() // one alive byte per slot
-                    for row in t.rows {
-                        if row.alive {
-                            size = size + 4u64
-                            for v in row.vals {
-                                size = size + encoded_value_len(v)
+                    let rc = eng.page_store.row_count(t.page_table_id)
+                    size = size + rc // one alive byte per slot
+                    if t.page_table_id < eng.page_store.tables.len_linear() {
+                        let pv = eng.page_store.tables.view_linear()[t.page_table_id].pages.view_linear()
+                        let seen: u64 = 0u64
+                        let pi: u64 = 0u64
+                        while pi < pv.len && seen < rc {
+                            std.sync.Shared.with(pv[pi]) { pg =>
+                                let si: u64 = 0u64
+                                while si < pg.slots.len() && seen < rc {
+                                    if pg.slots[si].alive {
+                                        size = size + 4u64
+                                        for v in pg.slots[si].vals {
+                                            size = size + encoded_value_len(v)
+                                        }
+                                    }
+                                    seen = seen + 1u64
+                                    si = si + 1u64
+                                }
                             }
+                            pi = pi + 1u64
                         }
                     }
                 }
@@ -719,14 +733,29 @@ priv fn encode_snapshot(eng: Engine, cpid: u64, ddls: [SchemaDdl]) -> Vec<u8> {
                         out.push_u64_le(t.free_slots[fi])
                         fi = fi + 1u64
                     }
-                    out.push_u32_le(t.rows.len().to_u32())
-                    for row in t.rows {
-                        out.push_byte(if row.alive { 1u8 } else { 0u8 })
-                        if row.alive {
-                            out.push_u32_le(row.vals.len().to_u32())
-                            for v in row.vals {
-                                encode_value(mut out, v)
+                    let rc = eng.page_store.row_count(t.page_table_id)
+                    out.push_u32_le(rc.to_u32())
+                    if t.page_table_id < eng.page_store.tables.len_linear() {
+                        let pv = eng.page_store.tables.view_linear()[t.page_table_id].pages.view_linear()
+                        let seen: u64 = 0u64
+                        let pi: u64 = 0u64
+                        while pi < pv.len && seen < rc {
+                            std.sync.Shared.with(pv[pi]) { pg =>
+                                let si: u64 = 0u64
+                                while si < pg.slots.len() && seen < rc {
+                                    let alive = pg.slots[si].alive
+                                    out.push_byte(if alive { 1u8 } else { 0u8 })
+                                    if alive {
+                                        out.push_u32_le(pg.slots[si].vals.len().to_u32())
+                                        for v in pg.slots[si].vals {
+                                            encode_value(mut out, v)
+                                        }
+                                    }
+                                    seen = seen + 1u64
+                                    si = si + 1u64
+                                }
                             }
+                            pi = pi + 1u64
                         }
                     }
                 }
@@ -1173,7 +1202,7 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
         let tbl_k = ascii_to_lower(table_name)
         if eng.dbs.remove(db_k) is .Some(d) {
             if d.tables.remove(tbl_k) is .Some(t) {
-                t.truncate()
+                t.truncate(mut eng.page_store)
                 t.free_slots = move free_slots
                 t.auto_inc = auto_inc
                 let ai: u64 = 0u64
@@ -1187,9 +1216,9 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
                         }
                         t.live_count = t.live_count + 1u64
                     }
+                    let _ = eng.page_store.write_slot(t.page_table_id, ai, new_rows[ai], 0u64)
                     ai = ai + 1u64
                 }
-                t.rows = move new_rows
                 d.tables.insert(tbl_k, move t)
                 applied = applied + 1u64
             }
@@ -1608,9 +1637,9 @@ priv fn apply_ops_direct(mut eng: Engine, ops: [TxOp]) {
         if eng.dbs.remove(db_k) is .Some(d) {
             if d.tables.remove(tbl_k) is .Some(t) {
                 match op.kind {
-                    .Insert => { let _ = t.insert_row_direct(op.vals.clone()) }
-                    .Update => { let _ = t.update_row_direct(op.row_id, op.vals.clone()) }
-                    .Delete => { t.delete_row_direct(op.row_id) }
+                    .Insert => { let _ = t.insert_row_direct(mut eng.page_store, op.vals.clone()) }
+                    .Update => { let _ = t.update_row_direct(mut eng.page_store, op.row_id, op.vals.clone()) }
+                    .Delete => { t.delete_row_direct(mut eng.page_store, op.row_id) }
                     .AutoInc => {
                         let nxt = op.row_id.to_i64()
                         if nxt > t.auto_inc { t.auto_inc = nxt }
@@ -1647,6 +1676,7 @@ pub fn Engine.load_snapshot(mut eng: Engine) -> u64 needs { std.sys.Fs, std.sys.
 test "wal roundtrip and torn-frame resilience" {
     provide { std.sys.MemFs } {
         let eng = Engine.new("/memdb", true)
+        defer eng.release()
         wal_log_ddl(mut eng, "app_db", "CREATE TABLE t (id INT PRIMARY KEY)")
         wal_log_commit(mut eng, [
             TxOp { kind: .Insert, db: "app_db", table: "t", row_id: 0u64, vals: [.Int(1), .Dec(Decimal.parse("12.50") ?? Decimal.zero(2u8))] }
@@ -1668,19 +1698,21 @@ test "wal roundtrip and torn-frame resilience" {
 test "wal checkpoint snapshot compaction and exact slot recovery" {
     provide { std.sys.MemFs } {
         let eng = Engine.new("/memcp", true)
+        defer eng.release()
         eng.ensure_db("benchdb")
         let cols: Vec<ColDef> = [
             ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
             ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(64)", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
         ]
         let tbl = Table.new("items", cols, [], [])
+        tbl.page_table_id = eng.page_store.alloc_table(choose_page_rows(tbl.cols.view_of()))
         let vals1: Vec<Value> = [.Int(1), .Text("one")]
         let vals2: Vec<Value> = [.Int(2), .Text("two")]
         let vals3: Vec<Value> = [.Int(3), .Text("three")]
-        let r1 = tbl.insert_row_direct(move vals1)
-        let r2 = tbl.insert_row_direct(move vals2)
-        let r3 = tbl.insert_row_direct(move vals3)
-        tbl.delete_row_direct(r2)
+        let r1 = tbl.insert_row_direct(mut eng.page_store, move vals1)
+        let r2 = tbl.insert_row_direct(mut eng.page_store, move vals2)
+        let r3 = tbl.insert_row_direct(mut eng.page_store, move vals3)
+        tbl.delete_row_direct(mut eng.page_store, r2)
         tbl.auto_inc = 9
         if eng.dbs.remove("benchdb") is .Some(d) {
             d.tables.insert("items", move tbl)
@@ -1705,16 +1737,18 @@ test "wal checkpoint snapshot compaction and exact slot recovery" {
 test "streaming snapshot recovery preserves slots and replays post-checkpoint wal" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let eng = Engine.new("/streamcp", true)
+        defer eng.release()
         eng.ensure_db("benchdb")
         let cols: Vec<ColDef> = [
             ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
             ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(64)", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
         ]
         let tbl = Table.new("items", cols, [], [])
-        let r1 = tbl.insert_row_direct([.Int(1), .Text("one")])
-        let r2 = tbl.insert_row_direct([.Int(2), .Text("two")])
-        let r3 = tbl.insert_row_direct([.Int(3), .Text("three")])
-        tbl.delete_row_direct(r2)
+        tbl.page_table_id = eng.page_store.alloc_table(choose_page_rows(tbl.cols.view_of()))
+        let r1 = tbl.insert_row_direct(mut eng.page_store, [.Int(1), .Text("one")])
+        let r2 = tbl.insert_row_direct(mut eng.page_store, [.Int(2), .Text("two")])
+        let r3 = tbl.insert_row_direct(mut eng.page_store, [.Int(3), .Text("three")])
+        tbl.delete_row_direct(mut eng.page_store, r2)
         tbl.auto_inc = 9
         if eng.dbs.remove("benchdb") is .Some(d) {
             d.tables.insert("items", move tbl)
@@ -1726,17 +1760,19 @@ test "streaming snapshot recovery preserves slots and replays post-checkpoint wa
         wal_log_commit(mut eng, [TxOp { kind: .Update, db: "benchdb", table: "items", row_id: r1, vals: [.Int(1), .Text("updated")] }])
 
         let recovered = Engine.new("/streamcp", true)
+        defer recovered.release()
         let units = recover_snapshot_and_wal(mut recovered)
         assert units >= 3u64
         assert recovered.next_checkpoint_id == 2u64
         if recovered.dbs.get_view("benchdb") is .Some(d) {
             if d.tables.get_view("items") is .Some(t) {
-                assert t.rows.len() == 3u64
+                assert recovered.page_store.row_count(t.page_table_id) == 3u64
                 assert t.free_slots.len() == 1u64
-                assert t.rows[r1].alive
-                assert !t.rows[r2].alive
-                assert t.rows[r3].alive
-                assert t.rows[r1].vals[1] == .Text("updated")
+                assert recovered.page_store.is_slot_alive(t.page_table_id, r1)
+                assert !recovered.page_store.is_slot_alive(t.page_table_id, r2)
+                assert recovered.page_store.is_slot_alive(t.page_table_id, r3)
+                let s1 = recovered.page_store.read_slot(t.page_table_id, r1)
+                assert s1 is .Some(rs1) && rs1.vals[1] == .Text("updated")
                 assert t.auto_inc == 9
             } else {
                 assert false
@@ -1750,6 +1786,7 @@ test "streaming snapshot recovery preserves slots and replays post-checkpoint wa
 test "decoupled checkpoint rotation preserves exact concurrent wal tail" {
     provide { std.sys.MemFs } {
         let eng = Engine.new("/tailcp", true)
+        defer eng.release()
         eng.ensure_db("benchdb")
         wal_log_ddl(mut eng, "benchdb", "CREATE TABLE items (id INT PRIMARY KEY, v INT)")
         wal_log_commit(mut eng, [TxOp { kind: .Insert, db: "benchdb", table: "items", row_id: 0u64, vals: [.Int(1), .Int(10)] }])
@@ -1773,6 +1810,7 @@ test "versioned v1 fnv and v2 crc32c snapshots remain readable" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let dir = "/v1snapdb"
         let eng = Engine.new(dir, true)
+        defer eng.release()
         let sess = Session.new(1u64, "")
         assert execute_sql(mut eng, mut sess, "CREATE DATABASE tdb", []) is .Ok { .. }
         assert execute_sql(mut eng, mut sess, "USE tdb", []) is .Ok { .. }
@@ -1796,6 +1834,7 @@ test "versioned v1 fnv and v2 crc32c snapshots remain readable" {
             std.sys.Fs.write_durable(snap_path, raw.view_of(), std.os.SyncMode.Ordered)?
 
             let recovered = Engine.new(dir, true)
+            defer recovered.release()
             let _ = recover_snapshot_and_wal(mut recovered)
             let rsess = Session.new(2u64, "tdb")
             let q = execute_sql(mut recovered, mut rsess, "SELECT v FROM t WHERE id = 1", [])
@@ -1808,6 +1847,7 @@ test "steady checkpoint capacity estimates preserve growing snapshot bytes" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let dir = "/growingcpdb"
         let eng = Engine.new(dir, true)
+        defer eng.release()
         let sess = Session.new(1u64, "")
         assert execute_sql(mut eng, mut sess, "CREATE DATABASE tdb", []) is .Ok { .. }
         assert execute_sql(mut eng, mut sess, "USE tdb", []) is .Ok { .. }
@@ -1831,6 +1871,7 @@ test "steady checkpoint capacity estimates preserve growing snapshot bytes" {
         assert Engine.checkpoint(mut eng) == 2u64
 
         let recovered = Engine.new(dir, true)
+        defer recovered.release()
         let _ = recover_snapshot_and_wal(mut recovered)
         let rsess = Session.new(2u64, "tdb")
         let q = execute_sql(mut recovered, mut rsess, "SELECT COUNT(*) FROM t", [])
@@ -1848,6 +1889,7 @@ test "legacy unversioned wal is migrated into versioned wal" {
         std.sys.Fs.write_durable("/legacydb/blooddb.wal", legacy_frame.view_of(), std.os.SyncMode.Ordered)?
 
         let eng = Engine.new("/legacydb", true)
+        defer eng.release()
         let recs = wal_read_all(eng.wal_path)
         assert recs.len() == 1u64
         assert recs[0] is .Ddl { .. }
@@ -1862,6 +1904,7 @@ test "torn WAL tail truncation allows subsequent durable commits to survive seco
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let dir = "/torntaildb"
         let eng1 = Engine.new(dir, true)
+        defer eng1.release()
         let s1 = Session.new(1u64, "")
         assert execute_sql(mut eng1, mut s1, "CREATE DATABASE tdb", []) is .Ok { .. }
         assert execute_sql(mut eng1, mut s1, "USE tdb", []) is .Ok { .. }
@@ -1880,6 +1923,7 @@ test "torn WAL tail truncation allows subsequent durable commits to survive seco
 
         // Restart #1: recover_snapshot_and_wal must recover row 1 AND truncate torn tail
         let eng2 = Engine.new(dir, true)
+        defer eng2.release()
         let _ = recover_snapshot_and_wal(mut eng2)
         let wal_after_r1 = std.sys.Fs.read(eng2.wal_path)?
         assert wal_after_r1.len() == wal_before.len()
@@ -1893,6 +1937,7 @@ test "torn WAL tail truncation allows subsequent durable commits to survive seco
 
         // Restart #2: BOTH pre-tear row 1 AND post-tear row 2 must survive
         let eng3 = Engine.new(dir, true)
+        defer eng3.release()
         let _ = recover_snapshot_and_wal(mut eng3)
         let s3 = Session.new(3u64, "tdb")
         let q2 = execute_sql(mut eng3, mut s3, "SELECT COUNT(*), SUM(v) FROM t", [])
@@ -1904,6 +1949,7 @@ test "mixed-size snapshot capacity stays bounded after large row then small inse
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let dir = "/mixedcapdb"
         let eng = Engine.new(dir, true)
+        defer eng.release()
         let s1 = Session.new(1u64, "")
         assert execute_sql(mut eng, mut s1, "CREATE DATABASE mdb", []) is .Ok { .. }
         assert execute_sql(mut eng, mut s1, "USE mdb", []) is .Ok { .. }
@@ -1932,6 +1978,7 @@ test "mixed-size snapshot capacity stays bounded after large row then small inse
         assert Engine.checkpoint(mut eng) > 0u64
 
         let eng2 = Engine.new(dir, true)
+        defer eng2.release()
         let _ = recover_snapshot_and_wal(mut eng2)
         let s2 = Session.new(2u64, "mdb")
         let cnt = execute_sql(mut eng2, mut s2, "SELECT COUNT(*) FROM blobs", [])
@@ -1945,6 +1992,7 @@ test "snapshot-only startup seeds WAL marker so subsequent writes survive restar
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let dir = "/snaponlydb"
         let eng1 = Engine.new(dir, true)
+        defer eng1.release()
         let s1 = Session.new(1u64, "")
         assert execute_sql(mut eng1, mut s1, "CREATE DATABASE sdb", []) is .Ok { .. }
         assert execute_sql(mut eng1, mut s1, "USE sdb", []) is .Ok { .. }
@@ -1955,11 +2003,13 @@ test "snapshot-only startup seeds WAL marker so subsequent writes survive restar
         std.sys.Fs.remove(eng1.wal_path)?
 
         let eng2 = Engine.new(dir, true)
+        defer eng2.release()
         let _ = recover_snapshot_and_wal(mut eng2)
         let s2 = Session.new(2u64, "sdb")
         assert execute_sql(mut eng2, mut s2, "INSERT INTO t VALUES (2, 20)", []) is .Ok { .. }
 
         let eng3 = Engine.new(dir, true)
+        defer eng3.release()
         let _ = recover_snapshot_and_wal(mut eng3)
         let s3 = Session.new(3u64, "sdb")
         let q = execute_sql(mut eng3, mut s3, "SELECT COUNT(*), SUM(v) FROM t", [])
@@ -1971,6 +2021,7 @@ test "unsupported-version WAL is never overwritten during snapshot recovery" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let dir = "/badwalverdb"
         let eng1 = Engine.new(dir, true)
+        defer eng1.release()
         let s1 = Session.new(1u64, "")
         assert execute_sql(mut eng1, mut s1, "CREATE DATABASE vdb", []) is .Ok { .. }
         assert execute_sql(mut eng1, mut s1, "USE vdb", []) is .Ok { .. }
@@ -1987,6 +2038,7 @@ test "unsupported-version WAL is never overwritten during snapshot recovery" {
         std.sys.Fs.write_durable(eng1.wal_path, future_wal.view_of(), std.os.SyncMode.Ordered)?
 
         let eng2 = Engine.new(dir, true)
+        defer eng2.release()
         let _ = recover_snapshot_and_wal(mut eng2)
         assert eng2.wal_repair_failed == true
         let after = std.sys.Fs.read(eng1.wal_path)?
@@ -1999,6 +2051,7 @@ test "header-only or torn checkpoint marker WAL reseeds marker so new commits su
         // Case A: header-only WAL (valid 8-byte BDBW header, 0 frames) after snapshot
         let dir_a = "/hdronlydb"
         let a1 = Engine.new(dir_a, true)
+        defer a1.release()
         let sa1 = Session.new(1u64, "")
         assert execute_sql(mut a1, mut sa1, "CREATE DATABASE db_a", []) is .Ok { .. }
         assert execute_sql(mut a1, mut sa1, "USE db_a", []) is .Ok { .. }
@@ -2011,12 +2064,14 @@ test "header-only or torn checkpoint marker WAL reseeds marker so new commits su
 
         // Restart #1 -> new commit -> Restart #2
         let a2 = Engine.new(dir_a, true)
+        defer a2.release()
         let _ = recover_snapshot_and_wal(mut a2)
         assert a2.wal_repair_failed == false
         let sa2 = Session.new(2u64, "db_a")
         assert execute_sql(mut a2, mut sa2, "INSERT INTO t VALUES (2, 20)", []) is .Ok { .. }
 
         let a3 = Engine.new(dir_a, true)
+        defer a3.release()
         let _ = recover_snapshot_and_wal(mut a3)
         let sa3 = Session.new(3u64, "db_a")
         let qa = execute_sql(mut a3, mut sa3, "SELECT COUNT(*), SUM(v) FROM t", [])
@@ -2025,6 +2080,7 @@ test "header-only or torn checkpoint marker WAL reseeds marker so new commits su
         // Case B: valid header + torn checkpoint marker frame after snapshot
         let dir_b = "/tornmarkdb"
         let b1 = Engine.new(dir_b, true)
+        defer b1.release()
         let sb1 = Session.new(11u64, "")
         assert execute_sql(mut b1, mut sb1, "CREATE DATABASE db_b", []) is .Ok { .. }
         assert execute_sql(mut b1, mut sb1, "USE db_b", []) is .Ok { .. }
@@ -2042,12 +2098,14 @@ test "header-only or torn checkpoint marker WAL reseeds marker so new commits su
 
         // Restart #1 -> new commit -> Restart #2
         let b2 = Engine.new(dir_b, true)
+        defer b2.release()
         let _ = recover_snapshot_and_wal(mut b2)
         assert b2.wal_repair_failed == false
         let sb2 = Session.new(12u64, "db_b")
         assert execute_sql(mut b2, mut sb2, "INSERT INTO t VALUES (2, 200)", []) is .Ok { .. }
 
         let b3 = Engine.new(dir_b, true)
+        defer b3.release()
         let _ = recover_snapshot_and_wal(mut b3)
         let sb3 = Session.new(13u64, "db_b")
         let qb = execute_sql(mut b3, mut sb3, "SELECT COUNT(*), SUM(v) FROM t", [])

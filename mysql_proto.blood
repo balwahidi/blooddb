@@ -1178,7 +1178,7 @@ priv fn commit_active_tx_write_ahead(
     let backoff_ms: i64 = 1
     while true {
         let (prep_err, flen, my_seq, wal_reply): (Option<ExecResult>, u64, u64, Option<std.sync.Channel<bool>>) = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
-            match prepare_commit_wal(mut eng, sess) {
+            match prepare_commit_wal(mut eng, mut sess) {
                 .Ok(wal_frame) => {
                     let len = wal_frame.len()
                     let seq = eng.next_wal_apply_seq + 1u64
@@ -1299,7 +1299,7 @@ priv fn exec_stmt_with_lock_retry(
                     sess.tx.reset()
                     (r, 0u64, 0u64, .None, true)
                 } else {
-                    match prepare_commit_wal(mut eng, sess) {
+                    match prepare_commit_wal(mut eng, mut sess) {
                         .Ok(wal_frame) => {
                             let len = wal_frame.len()
                             let seq = eng.next_wal_apply_seq + 1u64
@@ -1361,7 +1361,7 @@ priv fn exec_stmt_with_lock_retry(
                 if eng.in_flight_wal_commits > 0u64 {
                     (ExecResult.Err { code: 1205u16, sqlstate: "HY000", msg: "Waiting for in-flight WAL commits before DDL" }, false, true)
                 } else {
-                    match prepare_ddl_wal(eng, sess, eff_stmt, raw_sql) {
+                    match prepare_ddl_wal(mut eng, sess, eff_stmt, raw_sql) {
                         .Err(err) => (err, false, false),
                         .Ok(.None) => (execute_stmt(mut eng, mut sess, stmt, raw_sql, params, false), false, false),
                         .Ok(.Some(pddl)) => {
@@ -1388,6 +1388,28 @@ priv fn exec_stmt_with_lock_retry(
                 run_decoupled_checkpoint(eng_shared, gc_sink)
             }
             return ddl_res
+        }
+    }
+
+    // 4b. Outside-global-mutex read routing for standalone non-locking SELECTs
+    // (reports, GROUP BY, JOINs, full scans): pin Shared<RowPage> roots under
+    // Mutex<Engine> in microseconds, release Mutex<Engine>, execute the full
+    // SELECT outside Mutex<Engine>, then unpin and reap retired COW pages.
+    if eff_stmt is .Select(sel) && !sess.tx.active && sel.lock_mode == .None {
+        let now_ns = std.sys.Clock.now()
+        let pin_res = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+            try_pin_select_snapshot(mut eng, sess, sel, params, now_ns)
+        }
+        match move pin_res {
+            .Err(perr) => return perr,
+            .Ok(.Some(snap)) => {
+                let r = exec_select_on_snapshot(mut snap, mut sess, sel, params)
+                let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+                    release_select_snapshot(mut eng, move snap)
+                }
+                return r
+            }
+            .Ok(.None) => {}
         }
     }
 
