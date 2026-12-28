@@ -259,11 +259,15 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
                 if Decimal.div(da, db, 4u8) is .Some(q) { .Dec(q) } else { .Null }
             }
             .Mod => {
-                if db.val == 0 { .Null } else {
+                if Decimal.is_overflow(da) { .Dec(da) }
+                else if Decimal.is_overflow(db) { .Dec(db) }
+                else if db.val == 0 { .Null } else {
                     let sc = if da.scale >= db.scale { da.scale } else { db.scale }
                     let aa = Decimal.rescale(da, sc)
                     let bb = Decimal.rescale(db, sc)
-                    .Dec(Decimal { val: aa.val % bb.val, scale: sc })
+                    if Decimal.is_overflow(aa) { .Dec(aa) }
+                    else if Decimal.is_overflow(bb) { .Dec(bb) }
+                    else { .Dec(Decimal { val: aa.val % bb.val, scale: sc }) }
                 }
             }
             _ => .Null,

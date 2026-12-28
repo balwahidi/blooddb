@@ -44,6 +44,31 @@ pub fn Decimal.zero(scale: u8) -> Decimal {
     Decimal { val: 0, scale }
 }
 
+// Overflow sentinel: scale 255 can never occur in valid SQL arithmetic (scales <= 30).
+// Arithmetic operations propagate it instead of wrapping, and statement boundaries
+// convert it into SQL error 1690 (22003) before any row is produced or mutated.
+pub fn Decimal.overflow() -> Decimal {
+    Decimal { val: 0, scale: 255u8 }
+}
+
+pub fn Decimal.is_overflow(d: Decimal) -> bool {
+    d.scale == 255u8
+}
+
+priv const I64_MAX: i64 = 9223372036854775807
+priv const I64_MIN: i64 = -9223372036854775807 - 1
+
+// Largest |val| magnitude representable: 2^63 for negatives, 2^63 - 1 for positives.
+priv fn mag_limit(neg: bool) -> u64 {
+    if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+}
+
+priv fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0 && a > I64_MAX - b { return .None }
+    if b < 0 && a < I64_MIN - b { return .None }
+    .Some(a + b)
+}
+
 pub fn Decimal.from_i64(v: i64, scale: u8) -> Decimal {
     if scale == 0u8 {
         return Decimal { val: v, scale: 0u8 }
@@ -104,12 +129,22 @@ pub fn Decimal.parse(s: str) -> Option<Decimal> {
 }
 
 // Rescale with HALF_UP rounding (standard financial / MySQL DECIMAL rounding).
+// Returns the overflow sentinel when the result cannot be represented exactly.
 pub fn Decimal.rescale(d: Decimal, target_scale: u8) -> Decimal {
+    if Decimal.is_overflow(d) { return d }
     if d.scale == target_scale { return d }
     if target_scale > d.scale {
         let diff = target_scale - d.scale
-        let f = pow10_i64(diff)
-        return Decimal { val: d.val * f, scale: target_scale }
+        if diff > 18u8 {
+            if d.val == 0 { return Decimal { val: 0, scale: target_scale } }
+            return Decimal.overflow()
+        }
+        let neg = d.val < 0
+        let mag: u64 = if neg { (0 - d.val).to_u64() } else { d.val.to_u64() }
+        let w = mul_u64_wide(mag, pow10_u64(diff))
+        if w.0 != 0u64 || w.1 > mag_limit(neg) { return Decimal.overflow() }
+        let res: i64 = if neg { 0 - w.1.to_i64() } else { w.1.to_i64() }
+        return Decimal { val: res, scale: target_scale }
     }
     let diff = d.scale - target_scale
     let f = pow10_u64(diff)
@@ -119,25 +154,66 @@ pub fn Decimal.rescale(d: Decimal, target_scale: u8) -> Decimal {
     let q = mag / f
     let rem = mag % f
     let rounded = if rem >= half { q + 1u64 } else { q }
+    if rounded > mag_limit(neg) { return Decimal.overflow() }
     let res: i64 = if neg { 0 - rounded.to_i64() } else { rounded.to_i64() }
     Decimal { val: res, scale: target_scale }
 }
 
+// True when |val| needs more than `prec` total significant digits at its own scale,
+// i.e. the value cannot fit a DECIMAL(prec, scale) column. prec is capped at 18
+// because the i64 representation cannot hold more than 18 digits anyway.
+pub fn Decimal.exceeds_precision(d: Decimal, prec: u8) -> bool {
+    if Decimal.is_overflow(d) { return true }
+    let p = if prec > 18u8 { 18u8 } else { prec }
+    if p == 0u8 { return false }
+    let neg = d.val < 0
+    let mag: u64 = if neg { (0 - d.val).to_u64() } else { d.val.to_u64() }
+    // max scaled magnitude with prec total digits is 10^prec - 1
+    let lim = pow10_u64(p)
+    mag >= lim
+}
+
 pub fn Decimal.add(a: Decimal, b: Decimal) -> Decimal {
+    if Decimal.is_overflow(a) { return a }
+    if Decimal.is_overflow(b) { return b }
     let sc = if a.scale >= b.scale { a.scale } else { b.scale }
     let aa = Decimal.rescale(a, sc)
     let bb = Decimal.rescale(b, sc)
-    Decimal { val: aa.val + bb.val, scale: sc }
+    if Decimal.is_overflow(aa) { return aa }
+    if Decimal.is_overflow(bb) { return bb }
+    if checked_add_i64(aa.val, bb.val) is .Some(v) {
+        Decimal { val: v, scale: sc }
+    } else {
+        Decimal.overflow()
+    }
 }
 
 pub fn Decimal.sub(a: Decimal, b: Decimal) -> Decimal {
+    if Decimal.is_overflow(a) { return a }
+    if Decimal.is_overflow(b) { return b }
     let sc = if a.scale >= b.scale { a.scale } else { b.scale }
     let aa = Decimal.rescale(a, sc)
     let bb = Decimal.rescale(b, sc)
-    Decimal { val: aa.val - bb.val, scale: sc }
+    if Decimal.is_overflow(aa) { return aa }
+    if Decimal.is_overflow(bb) { return bb }
+    // a - b == a + (-b); negate carefully because i64::MIN has no positive counterpart.
+    if bb.val == I64_MIN {
+        if aa.val < 0 {
+            // Exact in two's complement: result in (0, 2^63) which always fits.
+            return Decimal { val: aa.val - bb.val, scale: sc }
+        }
+        return Decimal.overflow()
+    }
+    if checked_add_i64(aa.val, 0 - bb.val) is .Some(v) {
+        Decimal { val: v, scale: sc }
+    } else {
+        Decimal.overflow()
+    }
 }
 
 pub fn Decimal.neg(a: Decimal) -> Decimal {
+    if Decimal.is_overflow(a) { return a }
+    if a.val == I64_MIN { return Decimal.overflow() }
     Decimal { val: 0 - a.val, scale: a.scale }
 }
 
@@ -181,27 +257,67 @@ priv fn div_u128_by_u64(hi: u64, lo: u64, d: u64) -> (u64, u64) {
 }
 
 pub fn Decimal.mul(a: Decimal, b: Decimal) -> Decimal {
+    if Decimal.is_overflow(a) { return a }
+    if Decimal.is_overflow(b) { return b }
     let neg = (a.val < 0) != (b.val < 0)
     let ma: u64 = if a.val < 0 { (0 - a.val).to_u64() } else { a.val.to_u64() }
     let mb: u64 = if b.val < 0 { (0 - b.val).to_u64() } else { b.val.to_u64() }
     let prod = mul_u64_wide(ma, mb)
     let raw_scale = a.scale + b.scale
-    // Keep up to 8 fractional digits (MySQL preserves a.scale + b.scale up to 30; 8 fits i64 cleanly)
-    let out_scale: u8 = if raw_scale > 8u8 { 8u8 } else { raw_scale }
-    let drop = raw_scale - out_scale
-    let mag: u64 = if drop == 0u8 && prod.0 == 0u64 {
-        prod.1
-    } else {
-        let div = pow10_u64(drop)
-        let qr = div_u128_by_u64(prod.0, prod.1, div)
-        let half = div / 2u64
-        if qr.1 >= half { qr.0 + 1u64 } else { qr.0 }
+    // Keep up to 8 fractional digits, but when the exact result only fits at a lower
+    // scale (e.g. 1000000.000000 * 1000000.000000 == 1e12 exactly), reduce the scale
+    // adaptively instead of overflowing: exactness beats fixed scale.
+    let base_scale: u8 = if raw_scale > 8u8 { 8u8 } else { raw_scale }
+    let out_scale: u8 = base_scale
+    let mag: u64 = 0u64
+    let solved = false
+    while true {
+        let drop = raw_scale - out_scale
+        let cand: u64 = if drop == 0u8 && prod.0 == 0u64 {
+            prod.1
+        } else {
+            if drop > 36u8 {
+                // Result is far smaller than 1 ulp at any scale: rounds to zero.
+                0u64
+            } else if drop > 18u8 {
+                // Two-step division (exact quotient; rounding remainder approximated at the final step).
+                let q1 = div_u128_by_u64(prod.0, prod.1, 1000000000000000000u64)
+                let div2 = pow10_u64(drop - 18u8)
+                let q2 = q1.0 / div2
+                let r2 = q1.0 % div2
+                if r2 >= div2 - r2 { q2 + 1u64 } else { q2 }
+            } else {
+                let div = pow10_u64(drop)
+                if prod.0 >= div {
+                    // Quotient cannot fit even u64 at this scale: signal "does not fit"
+                    // so the adaptive scale loop reduces the scale instead of wrapping.
+                    18446744073709551615u64
+                } else {
+                    let qr = div_u128_by_u64(prod.0, prod.1, div)
+                    let half = div / 2u64
+                    if qr.1 >= half {
+                        if qr.0 == 18446744073709551615u64 { return Decimal.overflow() }
+                        qr.0 + 1u64
+                    } else { qr.0 }
+                }
+            }
+        }
+        if cand <= mag_limit(neg) {
+            mag = cand
+            solved = true
+            break
+        }
+        if out_scale == 0u8 { break }
+        out_scale = out_scale - 1u8
     }
+    if !solved { return Decimal.overflow() }
     let signed: i64 = if neg { 0 - mag.to_i64() } else { mag.to_i64() }
     Decimal { val: signed, scale: out_scale }
 }
 
 pub fn Decimal.div(a: Decimal, b: Decimal, extra_scale: u8) -> Option<Decimal> {
+    if Decimal.is_overflow(a) { return .Some(a) }
+    if Decimal.is_overflow(b) { return .Some(b) }
     if b.val == 0 { return .None }
     let neg = (a.val < 0) != (b.val < 0)
     let ma: u64 = if a.val < 0 { (0 - a.val).to_u64() } else { a.val.to_u64() }
@@ -213,16 +329,29 @@ pub fn Decimal.div(a: Decimal, b: Decimal, extra_scale: u8) -> Option<Decimal> {
     let num_hi: u64 = 0u64
     let num_lo: u64 = ma
     if shift > 0 {
+        if shift > 18 { return .Some(Decimal.overflow()) }
         let f = pow10_u64(shift.to_u8())
         let w = mul_u64_wide(ma, f)
         num_hi = w.0
         num_lo = w.1
     } else if shift < 0 {
+        if 0 - shift > 18 { return .Some(Decimal.overflow()) }
         let f = pow10_u64((0 - shift).to_u8())
-        mb = mb * f
+        let wmb = mul_u64_wide(mb, f)
+        if wmb.0 != 0u64 {
+            // Divisor exceeds u64: exact long division unsupported; never wrap silently.
+            return .Some(Decimal.overflow())
+        }
+        mb = wmb.1
     }
+    if num_hi >= mb { return .Some(Decimal.overflow()) }
     let qr = div_u128_by_u64(num_hi, num_lo, mb)
-    let q = if qr.1 * 2u64 >= mb { qr.0 + 1u64 } else { qr.0 }
+    // Round half up without overflowing: qr.1 < mb so (mb - qr.1) is exact.
+    let q = if qr.1 >= mb - qr.1 {
+        if qr.0 == 18446744073709551615u64 { return .Some(Decimal.overflow()) }
+        qr.0 + 1u64
+    } else { qr.0 }
+    if q > mag_limit(neg) { return .Some(Decimal.overflow()) }
     let signed: i64 = if neg { 0 - q.to_i64() } else { q.to_i64() }
     .Some(Decimal { val: signed, scale: out_scale })
 }
@@ -281,4 +410,81 @@ test "decimal exact money arithmetic" {
 
     let half_up = Decimal.parse("1.235") ?? Decimal.zero(3u8)
     assert Decimal.to_str(Decimal.rescale(half_up, 2u8)) == "1.24"
+}
+
+test "decimal checked arithmetic overflow boundaries" {
+    // 1e6 * 1e6 at DECIMAL(18,6) inputs: exact result 1e12 must compute exactly (adaptive scale)
+    let m1 = Decimal.parse("1000000.000000") ?? Decimal.zero(6u8)
+    let p = Decimal.mul(m1, m1)
+    assert !Decimal.is_overflow(p)
+    assert Decimal.to_str(p) == "1000000000000.000000"
+    assert Decimal.rescale(p, 2u8).val == 100000000000000
+    assert Decimal.rescale(p, 0u8).val == 1000000000000
+
+    // 1e9 * 1e9 = 1e18 fits exactly at scale 0..2
+    let b1 = Decimal.from_i64(1000000000, 0u8)
+    let p2 = Decimal.mul(b1, b1)
+    assert !Decimal.is_overflow(p2)
+    assert Decimal.rescale(p2, 0u8).val == 1000000000000000000
+
+    // 1e10 * 1e10 = 1e20 does NOT fit i64 at any scale -> overflow sentinel
+    let b2 = Decimal.from_i64(10000000000, 0u8)
+    assert Decimal.is_overflow(Decimal.mul(b2, b2))
+
+    // addition overflow near i64::MAX
+    let big = Decimal { val: 9223372036854775807, scale: 0u8 }
+    assert Decimal.is_overflow(Decimal.add(big, Decimal.from_i64(1, 0u8)))
+    assert !Decimal.is_overflow(Decimal.add(big, Decimal.from_i64(0, 0u8)))
+    assert Decimal.is_overflow(Decimal.sub(Decimal { val: 0 - 9223372036854775807 - 1, scale: 0u8 }, Decimal.from_i64(1, 0u8)))
+
+    // negative overflow product
+    let nb = Decimal.from_i64(0 - 10000000000, 0u8)
+    assert Decimal.is_overflow(Decimal.mul(nb, Decimal.from_i64(10000000000, 0u8)))
+
+    // negative exactness preserved: -1e9 * 1e9 = -1e18
+    let n9 = Decimal.from_i64(0 - 1000000000, 0u8)
+    let pn = Decimal.mul(n9, Decimal.from_i64(1000000000, 0u8))
+    assert !Decimal.is_overflow(pn)
+    assert Decimal.rescale(pn, 0u8).val == 0 - 1000000000000000000
+
+    // sentinel propagates through further arithmetic
+    let ovf = Decimal.mul(b2, b2)
+    assert Decimal.is_overflow(Decimal.add(ovf, Decimal.from_i64(1, 0u8)))
+    assert Decimal.is_overflow(Decimal.mul(ovf, Decimal.from_i64(2, 0u8)))
+    assert Decimal.is_overflow(Decimal.neg(ovf))
+    assert Decimal.is_overflow(Decimal.rescale(ovf, 2u8))
+
+    // rescale upscale overflow is caught, not wrapped
+    let huge = Decimal { val: 9223372036854775807, scale: 0u8 }
+    assert Decimal.is_overflow(Decimal.rescale(huge, 6u8))
+    assert !Decimal.is_overflow(Decimal.rescale(huge, 0u8))
+
+    // rounding edge cases unchanged: half up exactly at boundary
+    let h = Decimal.parse("2.5") ?? Decimal.zero(1u8)
+    assert Decimal.to_str(Decimal.rescale(h, 0u8)) == "3"
+    let hn = Decimal.parse("-2.5") ?? Decimal.zero(1u8)
+    assert Decimal.to_str(Decimal.rescale(hn, 0u8)) == "-3"
+
+    // division still exact where representable; by-zero unaffected
+    assert Decimal.div(Decimal.from_i64(1, 0u8), Decimal.from_i64(0, 0u8), 4u8) is .None
+    let dq = Decimal.div(Decimal.from_i64(1000000000, 0u8), Decimal.from_i64(3, 0u8), 4u8) ?? Decimal.zero(4u8)
+    assert !Decimal.is_overflow(dq)
+    assert Decimal.to_str(Decimal.rescale(dq, 2u8)) == "333333333.33"
+
+    // precision checks for DECIMAL(M, D) enforcement
+    let fits = Decimal.parse("9999999999999999.99") ?? Decimal.zero(2u8)
+    assert !Decimal.exceeds_precision(fits, 18u8)
+    let over = Decimal.add(fits, Decimal.parse("0.01") ?? Decimal.zero(2u8))
+    // 9999999999999999.99 + 0.01 = 10000000000000000.00 -> 17 digits before the point, overflow of precision 18 total
+    assert Decimal.exceeds_precision(Decimal.rescale(over, 2u8), 18u8)
+    assert !Decimal.exceeds_precision(Decimal.parse("123.45") ?? Decimal.zero(2u8), 18u8)
+    assert !Decimal.exceeds_precision(Decimal.parse("1234.5") ?? Decimal.zero(1u8), 5u8)
+    assert Decimal.exceeds_precision(Decimal.parse("1234.5") ?? Decimal.zero(1u8), 4u8)
+}
+test "debug wide div" {
+    let w = mul_u64_wide(1000000000000u64, 1000000000000u64)
+    assert w.0 == 54210u64
+    assert w.1 == 2003764205206896640u64
+    let qr2 = div_u128_by_u64(w.0, w.1, 1000000000000u64)
+    assert qr2.0 == 1000000000000u64
 }
