@@ -275,15 +275,16 @@ priv fn take_pending_text(mut sess: Session, key: str) -> Option<str> {
 // statement-level boundary to surface as error 1690.
 priv fn where_truthy(mut sess: Session, v: Value) -> bool {
     if v is .Dec(d) && Decimal.is_overflow(d) {
-        sess.user_vars.insert("__where_ovf", .Int(1))
+        sess.where_overflow = true
         return false
     }
     Value.is_truthy(v)
 }
 
 priv fn take_where_overflow(mut sess: Session) -> bool {
-    if sess.user_vars.remove("__where_ovf") is .Some(_) { return true }
-    false
+    let r = sess.where_overflow
+    sess.where_overflow = false
+    r
 }
 
 priv fn trigger_event_sql_name(event: TriggerEvent) -> str {
@@ -2777,7 +2778,8 @@ pub fn eval_expr(
         .InSubquery { expr, query, negated } => {
             let v = eval_expr(eng, sess, expr, row, params)
             if Value.is_null(v) { return .Null }
-            let sub_rows = eval_subquery_rows(eng, sess, query, row, params)
+            let (sub_rows, sub_ovf) = eval_subquery_rows(eng, sess, query, row, params)
+            if sub_ovf { return .Dec(Decimal.overflow()) }
             let matched = false
             let i: u64 = 0u64
             while i < sub_rows.len() {
@@ -2790,12 +2792,14 @@ pub fn eval_expr(
             .Int(if negated { if matched { 0 } else { 1 } } else { if matched { 1 } else { 0 } })
         }
         .Exists { query, negated } => {
-            let sub_rows = eval_subquery_rows(eng, sess, query, row, params)
+            let (sub_rows, sub_ovf) = eval_subquery_rows(eng, sess, query, row, params)
+            if sub_ovf { return .Dec(Decimal.overflow()) }
             let has = sub_rows.len() > 0u64
             .Int(if negated { if has { 0 } else { 1 } } else { if has { 1 } else { 0 } })
         }
         .Subquery(sub) => {
-            let sub_rows = eval_subquery_rows(eng, sess, sub, row, params)
+            let (sub_rows, sub_ovf) = eval_subquery_rows(eng, sess, sub, row, params)
+            if sub_ovf { return .Dec(Decimal.overflow()) }
             if sub_rows.len() > 0u64 && sub_rows[0].len() > 0u64 {
                 sub_rows[0][0].clone()
             } else {
@@ -2881,10 +2885,22 @@ priv fn eval_subquery_rows(
     sub: SelectStmt,
     outer_row: EvalRow,
     params: [Value],
-) -> Vec<Vec<Value>> needs { std.sys.Clock } {
-    // Evaluate read-only subquery (supports correlated outer columns via outer_row)
-    let (_, rows) = run_select_readonly(eng, mut sess.clone(), sub, outer_row, params)
-    rows
+) -> (Vec<Vec<Value>>, bool) needs { std.sys.Clock } {
+    // Evaluate read-only subquery (supports correlated outer columns via outer_row).
+    // The subquery runs against a cloned session; its WHERE/HAVING overflow marker
+    // (and any sentinel reaching its output rows) must propagate to the caller as
+    // an error, never collapse into a boolean subquery result.
+    let sub_sess = sess.clone()
+    let (_, rows) = run_select_readonly(eng, mut sub_sess, sub, outer_row, params)
+    let ovf = sub_sess.where_overflow
+    if !ovf {
+        let ri: u64 = 0u64
+        while ri < rows.len() {
+            if row_has_decimal_overflow(rows[ri]) { ovf = true; break }
+            ri = ri + 1u64
+        }
+    }
+    (rows, ovf)
 }
 
 // coerce_value is defined in value.blood
@@ -2945,6 +2961,13 @@ priv fn exec_select(
     }
     let (cols, jrows) = run_select_joined(eng, mut sess, sel, EvalRow.empty(), params)
     sess.tx_current_read = prev_cr
+
+    // Overflow in the predicate must error BEFORE any row lock is acquired:
+    // a failed locking read that already held locks would block concurrent
+    // writers for the rest of the transaction.
+    if take_where_overflow(mut sess) {
+        return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+    }
 
     let kept_rows: Vec<Vec<Value>> = []
     if needs_lock {
@@ -6614,7 +6637,13 @@ priv fn exec_insert(
     let raw_rows: Vec<Vec<Value>> = []
     let explicit_val_last_id: u64 = 0u64
     if select_src is .Some(sel) {
+        // Source-predicate overflow is an error before a single row is written:
+        // clear any stale marker, evaluate, and check before the tx even begins.
+        let _ = take_where_overflow(mut sess)
         let (_, srows) = run_select_readonly(eng, mut sess, sel, EvalRow.empty(), params)
+        if take_where_overflow(mut sess) {
+            return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+        }
         raw_rows = srows
     } else {
         let ri: u64 = 0u64
