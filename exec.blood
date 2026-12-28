@@ -3605,7 +3605,7 @@ priv fn topk_mergesort(eng: Engine, mut idx: Vec<u64>, keys: [Vec<Value>], seqs:
 
 priv fn try_fast_topk_select(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     params: [Value],
 ) -> Option<(Vec<ResultCol>, Vec<JoinedRow>)> needs { std.sys.Clock } {
@@ -3722,7 +3722,7 @@ priv fn try_fast_topk_select(
                                 let row_ok = true
                                 if sel.where_expr is .Some(w) {
                                     if fast_eval_simple_expr(w, t, tbl_k, alias, vals, sess, params) is .Some(wv) {
-                                        row_ok = Value.is_truthy(wv)
+                                        row_ok = where_truthy(mut sess, wv)
                                     } else {
                                         bail = true
                                         row_ok = false
@@ -4419,7 +4419,7 @@ priv fn run_select_joined_scoped(
         if try_fast_group_select(eng, mut sess, sel, params) is .Some(fast_result) {
             return fast_result
         }
-        if try_fast_topk_select(eng, sess, sel, params) is .Some(fast_topk) {
+        if try_fast_topk_select(eng, mut sess, sel, params) is .Some(fast_topk) {
             return fast_topk
         }
     }
