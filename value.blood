@@ -265,11 +265,19 @@ pub fn encode_index_key(vals: [Value]) -> Vec<u8> {
                 out.push_u64_be(u)
             }
             .Dec(d) => {
-                // Normalize to scale 6 for canonical numeric equality
+                // Normalize to scale 6 for canonical numeric equality; if rescale
+                // overflows i64 (very large decimals), fall back to exact canonical text
+                // under a distinct tag so distinct keys never collide as 0.
                 let norm = Decimal.rescale(d, 6u8)
-                out.push_byte(2u8)
-                let u = norm.val.to_u64() ^ 0x8000_0000_0000_0000u64
-                out.push_u64_be(u)
+                if Decimal.is_overflow(norm) {
+                    out.push_byte(6u8)
+                    out.push_str(Value.to_text(.Dec(d)))
+                    out.push_byte(0u8)
+                } else {
+                    out.push_byte(2u8)
+                    let u = norm.val.to_u64() ^ 0x8000_0000_0000_0000u64
+                    out.push_u64_be(u)
+                }
             }
             .Float(f) => {
                 out.push_byte(3u8)
@@ -331,6 +339,7 @@ pub fn coerce_value(v: Value, ty: ColType) -> Value {
     if Value.is_null(v) { return .Null }
     match ty {
         .TinyInt | .SmallInt | .Int | .BigInt => {
+            if v is .Dec(d) && Decimal.is_overflow(d) { return v.clone() }
             if Value.as_i64(v) is .Some(n) { return .Int(n) }
             .Int(0)
         }
