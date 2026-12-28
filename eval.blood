@@ -217,6 +217,74 @@ priv fn json_arr_get(doc: str, target_idx: u64) -> Option<str> {
     .None
 }
 
+// ─── Checked integer arithmetic ───
+// i64 overflow in pure-integer SQL arithmetic must never wrap silently:
+// these helpers return .None on overflow and the caller emits the Decimal
+// overflow sentinel, which row-boundary scans surface as MySQL 1690/22003.
+
+priv const INT64_MIN: i64 = -9223372036854775807 - 1
+
+priv fn int_mag_u64(a: i64) -> u64 {
+    if a >= 0 { return a.to_u64() }
+    // |a| for a < 0 without negating INT64_MIN: 0 - (a + 1) + 1 is exact.
+    (0 - (a + 1)).to_u64() + 1u64
+}
+
+priv fn mul_wide_u64(a: u64, b: u64) -> (u64, u64) {
+    let a_lo = a & 0xFFFF_FFFFu64
+    let a_hi = a >> 32u64
+    let b_lo = b & 0xFFFF_FFFFu64
+    let b_hi = b >> 32u64
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    let mid = (p0 >> 32u64) + (p1 & 0xFFFF_FFFFu64) + (p2 & 0xFFFF_FFFFu64)
+    let lo = (p0 & 0xFFFF_FFFFu64) | ((mid & 0xFFFF_FFFFu64) << 32u64)
+    let hi = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64)
+    (hi, lo)
+}
+
+pub fn checked_add_int(a: i64, b: i64) -> Option<i64> {
+    if b > 0 && a > 9223372036854775807 - b { return .None }
+    if b < 0 && a < INT64_MIN - b { return .None }
+    .Some(a + b)
+}
+
+pub fn checked_sub_int(a: i64, b: i64) -> Option<i64> {
+    if b == INT64_MIN {
+        // a - INT64_MIN == a + 2^63: only representable for a <= 0 as a + INT64_MAX + 1
+        if a <= 0 { return .Some(a + 9223372036854775807 + 1) }
+        return .None
+    }
+    checked_add_int(a, 0 - b)
+}
+
+pub fn checked_mul_int(a: i64, b: i64) -> Option<i64> {
+    if a == 0 || b == 0 { return .Some(0) }
+    let neg = (a < 0) != (b < 0)
+    let w = mul_wide_u64(int_mag_u64(a), int_mag_u64(b))
+    if w.0 != 0u64 { return .None }
+    if neg {
+        if w.1 > 9223372036854775808u64 { return .None }
+        if w.1 == 9223372036854775808u64 { return .Some(INT64_MIN) }
+        .Some(0 - w.1.to_i64())
+    } else {
+        if w.1 > 9223372036854775807u64 { return .None }
+        .Some(w.1.to_i64())
+    }
+}
+
+pub fn checked_neg_int(a: i64) -> Option<i64> {
+    if a == INT64_MIN { return .None }
+    .Some(0 - a)
+}
+
+pub fn int_or_overflow(r: Option<i64>) -> Value {
+    if r is .Some(v) { return .Int(v) }
+    .Dec(Decimal.overflow())
+}
+
 // Arithmetic helper preserving exact Decimal whenever either side is Decimal!
 pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
     if Value.is_null(lv) || Value.is_null(rv) { return .Null }
@@ -277,10 +345,10 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
     let a = Value.as_i64(lv) ?? 0
     let b = Value.as_i64(rv) ?? 0
     match op {
-        .Add => .Int(a + b),
-        .Sub => .Int(a - b),
-        .Mul => .Int(a * b),
-        .Mod => if b == 0 { .Null } else { .Int(a % b) },
+        .Add => int_or_overflow(checked_add_int(a, b)),
+        .Sub => int_or_overflow(checked_sub_int(a, b)),
+        .Mul => int_or_overflow(checked_mul_int(a, b)),
+        .Mod => if b == 0 { .Null } else if b == -1 { .Int(0) } else { .Int(a % b) },
         .BitAnd => .Int(a & b),
         .BitOr => .Int(a | b),
         .BitXor => .Int(a ^ b),
