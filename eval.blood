@@ -858,8 +858,17 @@ pub fn eval_scalar_func(
             match args[0] {
                 // ABS(i64::MIN) cannot negate in i64 — negation traps; MySQL
                 // raises error 1690 (BIGINT value out of range) instead
-                .Int(n) => return int_or_overflow(checked_neg_int(n)),
-                .Dec(d) => return .Dec(Decimal { val: if d.val < 0 { 0 - d.val } else { d.val }, scale: d.scale }),
+                .Int(n) => return if n < 0 { int_or_overflow(checked_neg_int(n)) } else { .Int(n) },
+                .Dec(d) => {
+                    if Decimal.is_overflow(d) { return .Dec(d) }
+                    if d.val < 0 {
+                        // decimal coefficients stay within 18 digits so this
+                        // cannot overflow, but keep the checked form uniform
+                        let nv = checked_neg_int(d.val) ?? 0
+                        return .Dec(Decimal { val: nv, scale: d.scale })
+                    }
+                    return .Dec(d)
+                },
                 .Float(f) => return .Float(if f < 0.0 { 0.0 - f } else { f }),
                 _ => {}
             }
@@ -868,6 +877,9 @@ pub fn eval_scalar_func(
     }
     if name == "FLOOR" {
         if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if args[0] is .Dec(din) {
+                if Decimal.is_overflow(din) { return .Dec(din) }
+            }
             // huge or non-finite doubles have no fractional part and cannot
             // convert to i64 — floor/ceil is the identity for them
             if args[0] is .Float(f0) {
@@ -881,6 +893,9 @@ pub fn eval_scalar_func(
     }
     if name == "CEIL" || name == "CEILING" {
         if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if args[0] is .Dec(din) {
+                if Decimal.is_overflow(din) { return .Dec(din) }
+            }
             if args[0] is .Float(f0) {
                 if f0 != f0 || f0 >= 9.223372036854776e18 || f0 <= 0.0 - 9.223372036854776e18 { return .Float(f0) }
             }
