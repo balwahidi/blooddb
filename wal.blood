@@ -796,7 +796,7 @@ priv fn encode_snapshot(eng: Engine, cpid: u64, ddls: [SchemaDdl]) -> Vec<u8> {
 
 priv fn decode_snapshot_bytes(raw: Vec<u8>) -> Option<SnapshotData> {
     let buf = raw.view_of()
-    if buf.len < 33u64 { return .None }
+    if buf.len < 32u64 { return .None }
     if read_u32_le(buf, 0u64) != SNAP_MAGIC { return .None }
     let version = read_u16_le(buf, 4u64)
     if version != SNAP_VERSION_V1 && version != SNAP_VERSION_V2 && version != SNAP_VERSION { return .None }
@@ -1337,7 +1337,7 @@ priv fn validate_snapshot_file_stream(path: str) -> Option<u64> needs { std.sys.
     let stat_res = try std.sys.Fs.stat(path)
     if stat_res is .Err(_) { return .None }
     let file_len = if stat_res is .Ok(st) { st.len } else { 0u64 }
-    if file_len < 33u64 { return .None }
+    if file_len < 32u64 { return .None }
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => { return .None } }
     let result = validate_snapshot_file_stream_fd(fd, file_len)
     snap_close_fd(move fd)
@@ -1522,7 +1522,7 @@ priv fn restore_snapshot_file_stream_injected(mut eng: Engine, path: str, fault_
     let stat_res = try std.sys.Fs.stat(path)
     if stat_res is .Err(_) { eng.wal_repair_failed = true; return (false, 0u64, 0u64, 0u64) }
     let file_len = if stat_res is .Ok(st) { st.len } else { 0u64 }
-    if file_len < 33u64 { eng.wal_repair_failed = true; return (false, 0u64, 0u64, 0u64) }
+    if file_len < 32u64 { eng.wal_repair_failed = true; return (false, 0u64, 0u64, 0u64) }
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => {
         eng.wal_repair_failed = true
         return (false, 0u64, 0u64, 0u64)
@@ -1609,7 +1609,7 @@ priv fn skip_value_bytes(buf: [u8], end: u64, mut pos: u64) -> bool {
 // Validates the complete snapshot envelope and all length-prefixed payloads.
 // Returns the checkpoint id only when the cursor lands exactly on the checksum.
 priv fn validate_snapshot_bytes(buf: [u8]) -> Option<u64> {
-    if buf.len < 33u64 { return .None }
+    if buf.len < 32u64 { return .None }
     if read_u32_le(buf, 0u64) != SNAP_MAGIC { return .None }
     let version = read_u16_le(buf, 4u64)
     if version != SNAP_VERSION_V1 && version != SNAP_VERSION_V2 && version != SNAP_VERSION { return .None }
@@ -1851,7 +1851,9 @@ priv fn copy_file_chunked_durable(src_path: str, dst_path: str) -> bool needs { 
 // the WAL prefix it needs are copied as one consistent generation. The copied
 // snapshot is re-validated byte-for-byte before success is reported; any failure
 // removes the partial backup so a corrupt copy is never mistaken for a good one.
-pub fn Engine.backup_to(mut eng: Engine, dest_dir: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+// Validate a BACKUP destination path before any file is touched: no `..`
+// traversal components, non-empty, and distinct from the live data dir.
+pub fn backup_dest_path_valid(eng: Engine, dest_dir: str) -> Result<u64, str> {
     if eng.data_dir.is_empty() {
         return .Err("BACKUP requires a data directory (in-memory engines have no durable files)")
     }
@@ -1861,18 +1863,54 @@ pub fn Engine.backup_to(mut eng: Engine, dest_dir: str) -> Result<u64, str> need
     if dest_dir == eng.data_dir {
         return .Err("BACKUP destination must differ from the live data directory")
     }
-    let cpid = Engine.checkpoint(mut eng)
-    if cpid == 0u64 {
-        return .Err("checkpoint failed; backup not started")
+    // Reject path-traversal components: exact `..` segments only, so names
+    // like `..data` or `x..` remain valid.
+    let parts = dest_dir.split("/")
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        if parts[pi] == ".." {
+            return .Err("BACKUP destination must not contain '..' path components")
+        }
+        pi = pi + 1u64
     }
-    let mk = try std.sys.Fs.make_dir_all(dest_dir)
-    if mk is .Err(_) {
-        return .Err("cannot create backup destination directory")
+    .Ok(0u64)
+}
+
+// Copy the current on-disk snapshot + WAL into a fresh destination directory
+// and verify the copy byte-for-byte. The destination must not already contain
+// backup or live-database files: this both protects a previous backup from
+// being clobbered by a failed refresh and prevents overwriting another
+// BloodDB instance's data directory. Failure cleanup only ever removes files
+// written by the current attempt, which the freshness preflight guarantees.
+pub fn Engine.backup_copy_files(mut eng: Engine, dest_dir: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    if backup_dest_path_valid(eng, dest_dir) is .Err(m) {
+        return .Err(m)
     }
     let snap_dst = "${dest_dir}/snapshot.bdbs"
     let wal_dst = "${dest_dir}/wal.bdb"
     let man_dst = "${dest_dir}/backup_manifest.txt"
     let snap_src = Engine.snapshot_path(eng)
+    // Freshness preflight BEFORE creating/copying anything.
+    if std.sys.Fs.exists(snap_dst) catch { _ => true } {
+        return .Err("backup destination already contains a snapshot file; refusing to overwrite")
+    }
+    if std.sys.Fs.exists(wal_dst) catch { _ => true } {
+        return .Err("backup destination already contains a WAL file; refusing to overwrite")
+    }
+    if std.sys.Fs.exists(man_dst) catch { _ => true } {
+        return .Err("backup destination already contains a backup manifest; refusing to overwrite")
+    }
+    let mk = try std.sys.Fs.make_dir_all(dest_dir)
+    if mk is .Err(_) {
+        return .Err("cannot create backup destination directory")
+    }
+    // The copy must reproduce the live snapshot's own checkpoint id exactly:
+    // validate the live image once up front and pin its id for comparison.
+    let live_v = validate_snapshot_file_stream(snap_src)
+    if live_v is .None {
+        return .Err("live snapshot failed validation; backup not started")
+    }
+    let cpid = if live_v is .Some(c) { c } else { 0u64 }
     if !copy_file_chunked_durable(snap_src, snap_dst) {
         let _ = try std.sys.Fs.remove(snap_dst)
         let _ = try std.sys.Fs.remove(wal_dst)
@@ -1913,6 +1951,21 @@ pub fn Engine.backup_to(mut eng: Engine, dest_dir: str) -> Result<u64, str> need
     }
     let _ = wal_sync_parent_dir_checked(man_dst)
     .Ok(cpid)
+}
+
+// In-process backup entry point (unit tests / direct execution): checkpoints
+// first so the copied image is current, then copies. The wire protocol path
+// instead runs the decoupled checkpoint pipeline with the flusher WAL-reopen
+// handshake and then calls backup_copy_files directly.
+pub fn Engine.backup_to(mut eng: Engine, dest_dir: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    if backup_dest_path_valid(eng, dest_dir) is .Err(m) {
+        return .Err(m)
+    }
+    let cpid = Engine.checkpoint(mut eng)
+    if cpid == 0u64 {
+        return .Err("checkpoint failed; backup not started")
+    }
+    Engine.backup_copy_files(mut eng, dest_dir)
 }
 
 pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.sys.Clock } {
