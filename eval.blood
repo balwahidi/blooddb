@@ -285,6 +285,31 @@ pub fn int_or_overflow(r: Option<i64>) -> Value {
     .Dec(Decimal.overflow())
 }
 
+// exact i64 value of a DIV operand: ints directly, floats only when they are
+// integral and inside i64 range (round-trip check), anything else declines
+priv fn div_exact_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .Float(f) => {
+            if f > -9.223372036854776e18 && f < 9.223372036854776e18 {
+                let fi = f.to_i64()
+                if fi.to_f64() == f { return .Some(fi) }
+            }
+            .None
+        },
+        // decimals with a zero fractional part are exact integers too — e.g.
+        // the literal 1e0 parses as decimal in some dialects
+        .Dec(d) => {
+            if Decimal.is_overflow(d) { return .None }
+            if d.scale == 0u8 { return .Some(d.val) }
+            let f = pow10_u64(d.scale).to_i64()
+            if d.val % f == 0 { return .Some(d.val / f) }
+            .None
+        },
+        _ => .None,
+    }
+}
+
 // Arithmetic helper preserving exact Decimal whenever either side is Decimal!
 pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
     if Value.is_null(lv) || Value.is_null(rv) { return .Null }
@@ -321,6 +346,30 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
             }
         }
         if (lv is .Float(_)) || (rv is .Float(_)) {
+            // exact-integer fast path: converting a large i64 dividend to f64
+            // rounds it away (9007199254740993 -> 9007199254740992), so when
+            // both operands are exact integers in i64 range divide in i64
+            if div_exact_i64(lv) is .Some(ea) {
+                if div_exact_i64(rv) is .Some(eb) {
+                    if eb == 0 { return .Null }
+                    if eb == -1 && ea == -9223372036854775807 - 1 { return .Dec(Decimal.overflow()) }
+                    return .Int(ea / eb)
+                }
+            }
+            // decimal path: convert only the fractional operand via as_decimal
+            // (text round-trip preserves the f64 significant digits) and divide
+            // exactly, falling through to f64 only past decimal range
+            if Value.as_decimal(lv) is .Some(fda) {
+                if Value.as_decimal(rv) is .Some(fdb) {
+                    if fdb.val == 0 { return .Null }
+                    if Decimal.div(fda, fdb, 8u8) is .Some(fqd) {
+                        if !Decimal.is_overflow(fqd) {
+                            let ff2 = pow10_u64(fqd.scale).to_i64()
+                            return .Int(fqd.val / ff2)
+                        }
+                    }
+                }
+            }
             let fa = Value.as_f64(lv) ?? 0.0
             let fb = Value.as_f64(rv) ?? 0.0
             if fb == 0.0 { return .Null }
@@ -740,6 +789,10 @@ pub fn eval_scalar_func(
             // floats truncate in f64 directly: routing through as_decimal drops
             // every fractional digit past scale 9, zeroing TRUNCATE(1e-10, 10)
             if args[0] is .Float(fv) {
+                // range guards BEFORE negating digits: TRUNCATE(x, i64::MIN)
+                // must not wrap or loop — f64 precision dies long before 309 digits
+                if digits < 0 - 308 { return .Float(0.0) }
+                if digits > 308 { return .Float(fv) }
                 if digits >= 0 {
                     if digits > 15 { return .Float(fv) }
                     let p: f64 = 1.0
@@ -772,6 +825,7 @@ pub fn eval_scalar_func(
                     return .Dec(Decimal { val: dec.val / f, scale: du })
                 }
                 // negative digits: zero out digits left of the decimal point
+                if digits < 0 - 18 { return .Dec(Decimal { val: 0, scale: dec.scale }) }
                 let drop_mag = 0 - digits
                 if drop_mag > 18 { return .Dec(Decimal { val: 0, scale: dec.scale }) }
                 let total = dec.scale.to_i64() + drop_mag
