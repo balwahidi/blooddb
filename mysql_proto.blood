@@ -1701,7 +1701,15 @@ priv fn queue_exec_result(
             next_seq(seq)
         }
         .Rows { cols, rows } => {
-            if binary {
+            if cols.len() == 0u64 {
+                // A zero-column result set would encode as a single 0x00 column-count
+                // packet, which clients parse as an OK packet, desyncing the connection.
+                // Wildcard headers are schema-derived so this should be unreachable;
+                // fail closed with an explicit error instead of corrupting the wire.
+                let err = build_err_packet(1021u16, "HY000", "Internal error: zero-column result set")
+                queue_packet(mut cb, seq, err.view_of())
+                next_seq(seq)
+            } else if binary {
                 queue_binary_resultset(mut cb, seq, db, cols.view_of(), rows.view_of(), in_tx)
             } else {
                 queue_text_resultset(mut cb, seq, db, cols.view_of(), rows.view_of(), in_tx, more_results)

@@ -1,0 +1,100 @@
+// Live mysql2 regression test: zero-row wildcard SELECTs must return exact column
+// metadata as a proper ResultSet (never a 0-column result that desyncs the wire),
+// and the same connection must keep working afterwards.
+// Requires `mysql2` (pass NODE_PATH if installed outside this directory).
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const mysql = require('mysql2/promise');
+
+const BIN = process.env.BLOODDB_BIN || '/home/ubuntu/repos/blooddb/blooddb';
+const PORT = Number(process.env.BLOODDB_PORT || 3361);
+const DATA_DIR = process.env.BLOODDB_DATA || '/tmp/blooddb-wildmeta-test';
+const TEST_USER = process.env.BLOODDB_USER || 'root';
+const TEST_PASSWORD = process.env.BLOODDB_PASSWORD || 'blooddb-e2e-secret';
+
+function startServer() {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(BIN, ['--port', String(PORT), '--data', DATA_DIR, '--db', 'wildmeta'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, BLOODDB_USER: TEST_USER, BLOODDB_PASSWORD: TEST_PASSWORD },
+    });
+    let stderr = '';
+    const timer = setTimeout(() => reject(new Error('startup timeout: ' + stderr)), 5000);
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+      if (stderr.includes('listening on')) {
+        clearTimeout(timer);
+        resolve({ proc, stderr });
+      }
+    });
+    proc.on('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`exited early (${code}): ${stderr}`));
+    });
+  });
+}
+
+async function expectEmptyResultSet(conn, sql, expectedCols, label) {
+  const [rows, fields] = await conn.query(sql);
+  assert.ok(Array.isArray(rows), `${label}: expected a ResultSet array, got ${JSON.stringify(rows)}`);
+  assert.equal(rows.length, 0, `${label}: expected 0 rows`);
+  const names = fields.map((f) => f.name);
+  assert.deepEqual(names, expectedCols, `${label}: column metadata mismatch`);
+  // The connection must stay in sync: a follow-up scalar query on the SAME connection works.
+  const [scalar] = await conn.query('SELECT 42');
+  assert.equal(scalar.length, 1, `${label}: follow-up SELECT 42 row count`);
+  assert.equal(Number(Object.values(scalar[0])[0]), 42, `${label}: follow-up SELECT 42 value`);
+  console.log(`[PASS] ${label}: cols=[${names.join(',')}] rows=0, SELECT 42 ok on same connection`);
+}
+
+async function run() {
+  fs.rmSync(DATA_DIR, { recursive: true, force: true });
+  const srv = await startServer();
+  console.log('[setup] server started');
+
+  const conn = await mysql.createConnection({
+    host: '127.0.0.1',
+    port: PORT,
+    user: TEST_USER,
+    password: TEST_PASSWORD,
+    database: 'wildmeta',
+  });
+
+  try {
+    await conn.query('CREATE TABLE t1 (x INT, y VARCHAR(32))');
+    await conn.query("INSERT INTO t1 VALUES (1, 'a'), (2, 'b')");
+    await conn.query('CREATE TABLE empty_tbl (a INT, b VARCHAR(16))');
+    await conn.query('CREATE TABLE t2 (x INT, z VARCHAR(8))');
+    await conn.query("INSERT INTO t2 VALUES (1, 'p')");
+    console.log('[setup] fixtures ready');
+
+    await expectEmptyResultSet(conn, 'SELECT * FROM t1 WHERE x > 100', ['x', 'y'], 'filtered empty base table');
+    await expectEmptyResultSet(conn, 'SELECT * FROM empty_tbl', ['a', 'b'], 'empty table');
+    await expectEmptyResultSet(conn, 'SELECT t1.* FROM t1 WHERE x > 100', ['x', 'y'], 'qualified wildcard t1.*');
+    await expectEmptyResultSet(conn, 'SELECT a.* FROM t1 a WHERE a.x > 100', ['x', 'y'], 'qualified wildcard alias a.*');
+    await expectEmptyResultSet(conn, 'SELECT * FROM t1 JOIN t2 ON t1.x = t2.x WHERE 1=0', ['x', 'y', 'x', 'z'], 'inner join empty');
+    await expectEmptyResultSet(conn, 'SELECT t1.*, t2.* FROM t1 LEFT JOIN t2 ON t1.x = t2.x WHERE 1=0', ['x', 'y', 'x', 'z'], 'left join multi-wildcard empty');
+    await expectEmptyResultSet(conn, 'SELECT * FROM t1 JOIN t2 ON t1.x = t2.x AND t1.x > 100', ['x', 'y', 'x', 'z'], 'join ON matches nothing');
+
+    // Non-empty wildcard results are unaffected.
+    const [rows7] = await conn.query('SELECT * FROM t1 WHERE x = 1');
+    assert.equal(rows7.length, 1);
+    assert.equal(rows7[0].x, 1);
+    assert.equal(rows7[0].y, 'a');
+    console.log('[PASS] non-empty wildcard rows unchanged');
+
+    console.log('ALL EMPTY-WILDCARD METADATA TESTS PASSED');
+  } finally {
+    await conn.end().catch(() => {});
+    srv.proc.kill('SIGKILL');
+  }
+}
+
+run().catch((err) => {
+  console.error('FAIL:', err.message);
+  process.exit(1);
+});
