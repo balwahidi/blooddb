@@ -724,6 +724,13 @@ priv fn signal_lock_release(mut lm: LockManager) {
     std.sync.Shared.release(move old)
 }
 
+// Wake one lock-release generation for non-row gates that reuse the bounded
+// 1205 retry loop (currently checkpoint-boundary draining). This is rare and
+// deliberately global because those waiters are not row-key waiters.
+pub fn LockManager.signal_wake(mut lm: LockManager) {
+    signal_lock_release(mut lm)
+}
+
 // Remove a transaction from whichever persistent FIFO queue it occupies.
 // Returns true when the removed transaction was the head whose removal can
 // expose a new head waiter.

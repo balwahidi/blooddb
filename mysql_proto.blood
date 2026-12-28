@@ -1561,7 +1561,7 @@ priv fn exec_stmt_with_lock_retry(
             let cpid = run_decoupled_checkpoint(eng_shared, gc_sink, true)
             if cpid > 0u64 {
                 let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
-                    eng.checkpoint_draining = false
+                    clear_checkpoint_drain_and_wake(mut eng)
                 }
                 return .Ok { affected_rows: 0u64, last_insert_id: cpid, info: "checkpoint=${cpid}" }
             }
@@ -1573,7 +1573,7 @@ priv fn exec_stmt_with_lock_retry(
             }
         }
         let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
-            eng.checkpoint_draining = false
+            clear_checkpoint_drain_and_wake(mut eng)
         }
         return .Err { code: 1205u16, sqlstate: "HY000", msg: "Checkpoint deferred while commits are in flight or retention is busy" }
     }
@@ -1660,6 +1660,13 @@ priv fn exec_stmt_with_lock_retry(
     .Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout exceeded" }
 }
 
+priv fn clear_checkpoint_drain_and_wake(mut eng: Engine) {
+    if eng.checkpoint_draining {
+        eng.checkpoint_draining = false
+        eng.locks.signal_wake()
+    }
+}
+
 priv fn run_decoupled_checkpoint(
     eng_shared: std.sync.Shared<std.sync.Mutex<Engine>>,
     gc_sink: GroupCommitSink,
@@ -1677,7 +1684,7 @@ priv fn run_decoupled_checkpoint(
         } else if eng.in_flight_wal_commits > 0u64 {
             Option.None
         } else if !gc_sink.reopen_and_wait() {
-            eng.checkpoint_draining = false
+            clear_checkpoint_drain_and_wake(mut eng)
             Option.None
         } else {
             let pc_opt = Engine.prepare_pinned_checkpoint(mut eng, now_ns)
@@ -1687,19 +1694,19 @@ priv fn run_decoupled_checkpoint(
                     if !gc_sink.reopen_and_wait() {
                         Engine.unpin_checkpoint(mut eng, move pc)
                         eng.checkpoint_in_progress = false
-                        eng.checkpoint_draining = false
+                        clear_checkpoint_drain_and_wake(mut eng)
                         Option.None
                     } else {
                         // Phase 1 pinned & marker written: release admission drain immediately
                         // so writers resume at full speed during Phase 2 encode + fsync!
-                        eng.checkpoint_draining = false
+                        clear_checkpoint_drain_and_wake(mut eng)
                         Option.Some(move pc)
                     }
                 }
                 .None => {
                     // Non-drain refusal (e.g. retention/pin pressure or marker failure):
                     // clear drain gate immediately so writers are never blocked.
-                    eng.checkpoint_draining = false
+                    clear_checkpoint_drain_and_wake(mut eng)
                     Option.None
                 }
             }
