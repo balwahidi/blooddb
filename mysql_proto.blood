@@ -1406,7 +1406,6 @@ priv fn exec_stmt_with_lock_retry(
         while true {
             let prev_last_id = sess.last_insert_id
             let (stmt_res, flen, my_seq, wal_reply, committed_noop, wake_tok): (ExecResult, u64, u64, Option<std.sync.Channel<bool>>, bool, LockWakeToken) = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
-                let wake_tok = eng.locks.wake_token()
                 let tid = if retry_tid == 0u64 { eng.alloc_tx_id() } else { retry_tid }
                 if retry_tid == 0u64 { retry_tid = tid }
                 sess.tx.begin(tid)
@@ -1421,10 +1420,15 @@ priv fn exec_stmt_with_lock_retry(
                         eng.locks.register_last_waiter(tid)
                     }
                     sess.tx.reset()
+                    // Capture after releasing this retry's own row locks, while still
+                    // under the engine mutex, so release_all cannot wake its own token
+                    // and no other release can be missed before the mutex is dropped.
+                    let wake_tok = eng.locks.wake_token()
                     (r, 0u64, 0u64, .None, true, move wake_tok)
                 } else {
                     match prepare_commit_wal(mut eng, mut sess) {
                         .Ok(wal_frame) => {
+                            let wake_tok = eng.locks.wake_token()
                             let len = wal_frame.len()
                             let seq = eng.next_wal_apply_seq + 1u64
                             eng.next_wal_apply_seq = seq
@@ -1440,6 +1444,7 @@ priv fn exec_stmt_with_lock_retry(
                                 eng.locks.register_last_waiter(tid)
                             }
                             sess.tx.reset()
+                            let wake_tok = eng.locks.wake_token()
                             (perr, 0u64, 0u64, .None, true, move wake_tok)
                         }
                     }

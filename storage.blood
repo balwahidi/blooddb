@@ -771,7 +771,15 @@ pub fn LockManager.unregister_waiter_and_wake(mut lm: LockManager, tx_id: u64) {
 // survives the retry sleep, so the next wake preserves FIFO ordering instead of
 // becoming a mutex race. Re-registering the same transaction is a no-op.
 pub fn LockManager.register_waiter(mut lm: LockManager, tx_id: u64, key: str) {
-    if lm.tx_wait_key.contains(tx_id) { return }
+    if lm.tx_wait_key.lookup(tx_id) is .Some(old_key) {
+        if old_key == key { return }
+        // A retry that now blocks on a different row must release its reservation
+        // on the previous row. If it was that queue's head, wake the waiter it was
+        // unnecessarily hiding even though no row lock changed ownership.
+        if unregister_waiter_inner(mut lm, tx_id) {
+            signal_lock_release(mut lm)
+        }
+    }
     let q = lm.key_waiters.remove(key) ?? []
     if !q.contains(tx_id) { q.push(tx_id) }
     lm.key_waiters.insert(key.clone(), move q)
@@ -814,13 +822,25 @@ priv fn lock_would_deadlock(lm: LockManager, tx_id: u64, blocker: u64) -> bool {
     false
 }
 
+// Clear waiter metadata only when the transaction is acquiring the exact key
+// whose FIFO reservation it holds. Re-acquiring earlier rows in a multi-row
+// retry must not surrender its place on the still-blocked row.
+priv fn clear_waiter_reservation_for_key(mut lm: LockManager, tx_id: u64, key: str) {
+    if lm.tx_wait_key.lookup(tx_id) is .Some(wait_key) {
+        if wait_key == key {
+            lm.unregister_waiter(tx_id)
+        }
+    } else {
+        let _ = lm.wait_for.remove(tx_id)
+        let _ = lm.last_wait_key.remove(tx_id)
+        let _ = lm.last_wait_holder.remove(tx_id)
+    }
+}
+
 pub fn LockManager.try_acquire(mut lm: LockManager, tx_id: u64, key: str) -> LockAcquireResult {
     if lm.row_locks.lookup(key) is .Some(holder) {
         if holder == tx_id {
-            let _ = lm.wait_for.remove(tx_id)
-            let _ = lm.last_wait_key.remove(tx_id)
-            let _ = lm.last_wait_holder.remove(tx_id)
-            lm.unregister_waiter(tx_id)
+            clear_waiter_reservation_for_key(mut lm, tx_id, key)
             return .Acquired
         }
         if lock_would_deadlock(lm, tx_id, holder) {
@@ -841,10 +861,7 @@ pub fn LockManager.try_acquire(mut lm: LockManager, tx_id: u64, key: str) -> Loc
             return .Blocked(q[0])
         }
     }
-    let _ = lm.wait_for.remove(tx_id)
-    let _ = lm.last_wait_key.remove(tx_id)
-    let _ = lm.last_wait_holder.remove(tx_id)
-    lm.unregister_waiter(tx_id)
+    clear_waiter_reservation_for_key(mut lm, tx_id, key)
     lm.row_locks.insert(key.clone(), tx_id)
     let held = lm.tx_held.remove(tx_id) ?? []
     held.push(key.clone())
@@ -1387,6 +1404,40 @@ test "storage table indexes fulltext and deadlock detection" {
     assert lm.try_acquire(2u64, "db.t:2") == .Acquired
     assert lm.try_acquire(1u64, "db.t:2") == .Blocked(2u64)
     assert lm.try_acquire(2u64, "db.t:1") == .Deadlock
+    lm.release_all(1u64)
+    lm.release_all(2u64)
+    lm.release()
+}
+
+test "row lock FIFO reservations follow the currently blocked key" {
+    let lm = LockManager.new()
+    assert lm.try_acquire(1u64, "db.t:a") == .Acquired
+    assert lm.try_acquire(1u64, "db.t:b") == .Acquired
+    assert lm.try_acquire(2u64, "db.t:z") == .Acquired
+
+    assert lm.try_acquire(2u64, "db.t:a") == .Blocked(1u64)
+    lm.register_waiter(2u64, "db.t:a")
+    lm.register_waiter(3u64, "db.t:a")
+    assert lm.wait_turn(2u64) == 1u64
+    assert lm.wait_turn(3u64) == 2u64
+
+    // Re-acquiring rows already held by the same transaction, or acquiring other
+    // free rows while retrying a multi-row statement, must not surrender FIFO
+    // position on the row that is still blocked.
+    assert lm.try_acquire(2u64, "db.t:z") == .Acquired
+    assert lm.try_acquire(2u64, "db.t:y") == .Acquired
+    assert lm.wait_turn(2u64) == 1u64
+    assert lm.wait_turn(3u64) == 2u64
+
+    // Once the retry blocks on a different row, its reservation moves there and
+    // exposes the next waiter on the old row instead of continuing to hide it.
+    assert lm.try_acquire(2u64, "db.t:b") == .Blocked(1u64)
+    lm.register_waiter(2u64, "db.t:b")
+    assert lm.wait_turn(2u64) == 1u64
+    assert lm.wait_turn(3u64) == 1u64
+
+    lm.unregister_waiter(2u64)
+    lm.unregister_waiter(3u64)
     lm.release_all(1u64)
     lm.release_all(2u64)
     lm.release()
