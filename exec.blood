@@ -3784,6 +3784,515 @@ priv fn try_fast_topk_select(
     .None
 }
 
+// ─── Streaming equi-join aggregates ───
+// For aggregate-only SELECTs over a single inner equi-join of two base tables,
+// build a compact hash of the smaller side (key -> only the column values the
+// aggregates/group keys actually need) and stream probe-side rows straight into
+// aggregate accumulators. This avoids materializing one JoinedRow per output
+// pair, which dominated wall time for large equi-joins. Any unsupported shape
+// falls back to the generic pipeline unchanged.
+
+priv fn fast_update_agg_direct(st: FastAggState, kind: FastAggKind, v: Value) -> FastAggState {
+    let out = st.clone()
+    match kind {
+        .CountStar => { out.count = out.count + 1u64 }
+        .CountCol => { if !Value.is_null(v) { out.count = out.count + 1u64 } }
+        .Sum => {
+            if !Value.is_null(v) {
+                let prev_opt = out.sum_val.clone()
+                out.sum_val = if prev_opt is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v.clone()) }
+            }
+        }
+        .Avg => {
+            if !Value.is_null(v) {
+                if Value.as_decimal(v) is .Some(d) {
+                    out.sum_dec = Decimal.add(out.sum_dec, d)
+                    out.count = out.count + 1u64
+                }
+            }
+        }
+        .Min | .Max => {
+            if !Value.is_null(v) {
+                let is_max = kind == .Max
+                let prev_opt = out.best.clone()
+                out.best = if prev_opt is .Some(prev) {
+                    let c = Value.cmp(v, prev)
+                    if (is_max && c == Ordering.Greater) || (!is_max && c == Ordering.Less) { .Some(v.clone()) } else { .Some(prev) }
+                } else { .Some(v.clone()) }
+            }
+        }
+    }
+    out
+}
+
+// Resolve a column reference against the two join sides.
+// Returns (side, col_index): side 1 = left (FROM), side 2 = right (JOIN).
+priv fn join_agg_col_side(
+    e: Expr,
+    lt: Table,
+    ltbl: str,
+    lalias: str,
+    rt: Table,
+    rtbl: str,
+    ralias: str,
+) -> Option<(u64, u64)> {
+    if e is .Col { table, name } {
+        let tl = ascii_to_lower(table)
+        let nl = ascii_to_lower(name)
+        if tl.is_empty() {
+            let in_l = lt.col_index(nl)
+            let in_r = rt.col_index(nl)
+            if in_l is .Some(li) && in_r is .None { return .Some((1u64, li)) }
+            if in_r is .Some(ri) && in_l is .None { return .Some((2u64, ri)) }
+            return .None
+        }
+        if tl == ltbl || tl == lalias {
+            if lt.col_index(nl) is .Some(li) { return .Some((1u64, li)) }
+            return .None
+        }
+        if tl == rtbl || tl == ralias {
+            if rt.col_index(nl) is .Some(ri) { return .Some((2u64, ri)) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn try_fast_equi_join_agg(
+    eng: Engine,
+    sess: Session,
+    sel: SelectStmt,
+    params: [Value],
+) -> Option<(Vec<ResultCol>, Vec<JoinedRow>)> needs { std.sys.Clock } {
+    if sel.ctes.len() > 0u64 || sel.distinct || sel.having is .Some(_) { return .None }
+    if sel.union_next is .Some(_) || sel.lock_mode != .None { return .None }
+    if sel.joins.len() != 1u64 || sel.order_by.len() > 0u64 { return .None }
+    if sel.limit is .Some(_) || sel.offset is .Some(_) || sel.where_expr is .Some(_) { return .None }
+    if !(sel.from is .Some(_)) { return .None }
+    let jc = sel.joins[0]
+    if jc.kind != .Inner || jc.using_cols.len() > 0u64 { return .None }
+    if !(jc.on_expr is .Some(_)) { return .None }
+    let on_expr = if jc.on_expr is .Some(o) { o } else { return .None }
+    if !(jc.right is .Base { .. }) { return .None }
+    let from_tf = if sel.from is .Some(tf) { tf } else { return .None }
+    if !(from_tf is .Base { .. }) { return .None }
+    let (ldb, lname, lalias_raw) = match from_tf {
+        .Base { db, name, alias } => (db.clone(), name.clone(), alias.clone()),
+        _ => return .None,
+    }
+    let (rdb, rname, ralias_raw) = match jc.right {
+        .Base { db, name, alias } => (db.clone(), name.clone(), alias.clone()),
+        _ => return .None,
+    }
+    let ldb_k = resolve_db(ldb, sess)
+    let rdb_k = resolve_db(rdb, sess)
+    if ldb_k != rdb_k || ldb_k == "information_schema" { return .None }
+    let ltbl = ascii_to_lower(lname)
+    let rtbl = ascii_to_lower(rname)
+    if ltbl == rtbl { return .None }
+    let lalias = if lalias_raw.is_empty() { ltbl.clone() } else { ascii_to_lower(lalias_raw) }
+    let ralias = if ralias_raw.is_empty() { rtbl.clone() } else { ascii_to_lower(ralias_raw) }
+    if sess.tx.active && !sess.tx_current_read && sess.tx.isolation_level == "REPEATABLE READ" { return .None }
+    if tx_touches_table(sess.tx, ldb_k, ltbl) || tx_touches_table(sess.tx, ldb_k, rtbl) { return .None }
+
+    if !(eng.dbs.get_view(ldb_k) is .Some(_)) { return .None }
+    let dd = if eng.dbs.get_view(ldb_k) is .Some(d0) { d0 } else { return .None }
+    if !(dd.tables.get_view(ltbl) is .Some(_)) || !(dd.tables.get_view(rtbl) is .Some(_)) { return .None }
+    let lt = if dd.tables.get_view(ltbl) is .Some(t0) { t0 } else { return .None }
+    let rt = if dd.tables.get_view(rtbl) is .Some(t1) { t1 } else { return .None }
+
+    // equi-join pairs: every conjunct must be a bare column equality across sides
+    let conjuncts: Vec<Expr> = []
+    collect_and_conjuncts(on_expr, mut conjuncts)
+    if conjuncts.len() == 0u64 { return .None }
+    let lkey_idxs: Vec<u64> = []
+    let rkey_idxs: Vec<u64> = []
+    let ci0: u64 = 0u64
+    while ci0 < conjuncts.len() {
+        let ce = conjuncts[ci0]
+        if !(ce is .Binary { op: .Eq, .. }) { return .None }
+        if ce is .Binary { left, right, .. } {
+            let ls = join_agg_col_side(left, lt, ltbl, lalias, rt, rtbl, ralias)
+            let rs = join_agg_col_side(right, lt, ltbl, lalias, rt, rtbl, ralias)
+            if ls is .Some((1u64, li)) && rs is .Some((2u64, ri)) {
+                lkey_idxs.push(li)
+                rkey_idxs.push(ri)
+            } else if ls is .Some((2u64, ri2)) && rs is .Some((1u64, li2)) {
+                lkey_idxs.push(li2)
+                rkey_idxs.push(ri2)
+            } else { return .None }
+        } else { return .None }
+        ci0 = ci0 + 1u64
+    }
+
+    // group keys: plain columns of either side
+    let group_cols: Vec<(u64, u64)> = []
+    let gi0: u64 = 0u64
+    while gi0 < sel.group_by.len() {
+        if join_agg_col_side(sel.group_by[gi0], lt, ltbl, lalias, rt, rtbl, ralias) is .Some((gs, gc)) {
+            group_cols.push((gs, gc))
+        } else { return .None }
+        gi0 = gi0 + 1u64
+    }
+
+    // projection items: aggregates, plain group columns, or constants
+    let jaggs: Vec<(FastAggKind, u64, u64)> = []
+    // item kinds: 0 = agg, 1 = group col, 2 = const
+    let item_kind: Vec<u64> = []
+    let item_agg_ix: Vec<u64> = []
+    let item_gcol_ix: Vec<u64> = []
+    let item_const: Vec<Value> = []
+    let ii0: u64 = 0u64
+    let agg_count: u64 = 0u64
+    while ii0 < sel.items.len() {
+        let e = sel.items[ii0].expr
+        if e is .Func { name, args, distinct, over } {
+            if distinct || over is .Some(_) { return .None }
+            let kind_opt: Option<FastAggKind> = if name == "COUNT" {
+                if args.len() == 0u64 || (args.len() > 0u64 && args[0] is .Star { .. }) { .Some(.CountStar) } else { .Some(.CountCol) }
+            } else if name == "SUM" { .Some(.Sum) }
+            else if name == "AVG" { .Some(.Avg) }
+            else if name == "MIN" { .Some(.Min) }
+            else if name == "MAX" { .Some(.Max) }
+            else { .None }
+            if !(kind_opt is .Some(_)) { return .None }
+            let kind = if kind_opt is .Some(k) { k } else { return .None }
+            let side: u64 = 0u64
+            let col: u64 = 0u64
+            if kind != .CountStar {
+                if args.len() != 1u64 { return .None }
+                if join_agg_col_side(args[0], lt, ltbl, lalias, rt, rtbl, ralias) is .Some((as_, ac)) {
+                    side = as_
+                    col = ac
+                } else { return .None }
+            }
+            jaggs.push((kind, side, col))
+            item_kind.push(0u64)
+            item_agg_ix.push(jaggs.len() - 1u64)
+            item_gcol_ix.push(0u64)
+            item_const.push(.Null)
+            agg_count = agg_count + 1u64
+        } else if e is .Col { .. } {
+            if group_cols.len() == 0u64 { return .None }
+            if join_agg_col_side(e, lt, ltbl, lalias, rt, rtbl, ralias) is .Some((cs, cc)) {
+                let found: i64 = -1
+                let gc0: u64 = 0u64
+                while gc0 < group_cols.len() {
+                    if group_cols[gc0] == (cs, cc) { found = gc0.to_i64(); break }
+                    gc0 = gc0 + 1u64
+                }
+                if found < 0 { return .None }
+                item_kind.push(1u64)
+                item_agg_ix.push(0u64)
+                item_gcol_ix.push(found.to_u64())
+                item_const.push(.Null)
+            } else { return .None }
+        } else if e is .Lit(v) {
+            item_kind.push(2u64)
+            item_agg_ix.push(0u64)
+            item_gcol_ix.push(0u64)
+            item_const.push(v.clone())
+        } else { return .None }
+        ii0 = ii0 + 1u64
+    }
+    if agg_count == 0u64 { return .None }
+
+    // choose build side = smaller row count; side 1 = left, 2 = right
+    let lrc = eng.page_store.row_count(lt.page_table_id)
+    let rrc = eng.page_store.row_count(rt.page_table_id)
+    let build_side: u64 = if lrc <= rrc { 1u64 } else { 2u64 }
+    let bt = if build_side == 1u64 { lt } else { rt }
+    let pt = if build_side == 1u64 { rt } else { lt }
+    let brc = if build_side == 1u64 { lrc } else { rrc }
+    let prc = if build_side == 1u64 { rrc } else { lrc }
+    if bt.page_table_id >= eng.page_store.tables.len_linear() || pt.page_table_id >= eng.page_store.tables.len_linear() { return .None }
+
+    // key column indices in build/probe terms
+    let bkey_idxs: Vec<u64> = []
+    let pkey_idxs: Vec<u64> = []
+    let ki0: u64 = 0u64
+    while ki0 < lkey_idxs.len() {
+        if build_side == 1u64 {
+            bkey_idxs.push(lkey_idxs[ki0])
+            pkey_idxs.push(rkey_idxs[ki0])
+        } else {
+            bkey_idxs.push(rkey_idxs[ki0])
+            pkey_idxs.push(lkey_idxs[ki0])
+        }
+        ki0 = ki0 + 1u64
+    }
+
+    // build-side value template: every build column needed by aggs or group keys
+    let tmpl_cols: Vec<u64> = []
+    let ti0: u64 = 0u64
+    while ti0 < jaggs.len() {
+        let (_, jside, jcol) = jaggs[ti0]
+        let needs = (build_side == 1u64 && jside == 1u64) || (build_side == 2u64 && jside == 2u64)
+        if needs {
+            let dup = false
+            let dj: u64 = 0u64
+            while dj < tmpl_cols.len() {
+                if tmpl_cols[dj] == jcol { dup = true; break }
+                dj = dj + 1u64
+            }
+            if !dup { tmpl_cols.push(jcol) }
+        }
+        ti0 = ti0 + 1u64
+    }
+    let tg0: u64 = 0u64
+    while tg0 < group_cols.len() {
+        let (gs, gc) = group_cols[tg0]
+        let needs = (build_side == 1u64 && gs == 1u64) || (build_side == 2u64 && gs == 2u64)
+        if needs {
+            let dup = false
+            let dj: u64 = 0u64
+            while dj < tmpl_cols.len() {
+                if tmpl_cols[dj] == gc { dup = true; break }
+                dj = dj + 1u64
+            }
+            if !dup { tmpl_cols.push(gc) }
+        }
+        tg0 = tg0 + 1u64
+    }
+
+    // build phase: compact hash key -> list of needed-value tuples
+    let hmap: Map<Vec<u8>, Vec<Vec<Value>>> = Map.new()
+    let bail = false
+    let kind_mask: u64 = 0u64
+    if brc > 0u64 {
+        let bpv = eng.page_store.tables.view_linear()[bt.page_table_id].pages.view_linear()
+        let bseen: u64 = 0u64
+        let bpi: u64 = 0u64
+        while bpi < bpv.len && bseen < brc && !bail {
+            std.sync.Shared.with(bpv[bpi]) { pg =>
+                let si: u64 = 0u64
+                while si < pg.slots.len() && bseen < brc && !bail {
+                    if pg.slots[si].alive {
+                        let vals = pg.slots[si].vals.view_of()
+                        let (key, kkind, has_null) = build_join_key(vals, bkey_idxs.view_of())
+                        if kkind < 0 { bail = true }
+                        if kkind > 0 { kind_mask = kind_mask | kkind.to_u64() }
+                        if !has_null && !bail {
+                            let entry: Vec<Value> = []
+                            let ej: u64 = 0u64
+                            while ej < tmpl_cols.len() {
+                                let cc = tmpl_cols[ej]
+                                entry.push(if cc < vals.len { vals[cc].clone() } else { .Null })
+                                ej = ej + 1u64
+                            }
+                            let nl: Vec<Vec<Value>> = hmap.remove(key.clone()) ?? []
+                            nl.push(move entry)
+                            hmap.insert(move key, move nl)
+                        }
+                    }
+                    bseen = bseen + 1u64
+                    if (bseen & 4095u64) == 0u64 && eng.is_snapshot_aborted() { bail = true }
+                    si = si + 1u64
+                }
+            }
+            bpi = bpi + 1u64
+        }
+    }
+    if bail { return .None }
+    if kind_mask == 3u64 { return .None }
+
+    // probe phase: stream probe rows into aggregate accumulators
+    let accs: Vec<FastGroupAcc> = []
+    let key_to_g: Map<Vec<u8>, u64> = Map.new()
+    if group_cols.len() == 0u64 {
+        let states: Vec<FastAggState> = []
+        let z: u64 = 0u64
+        while z < jaggs.len() { states.push(fast_agg_state_new()); z = z + 1u64 }
+        accs.push(FastGroupAcc { key_vals: [], states })
+    }
+    if prc > 0u64 {
+        let ppv = eng.page_store.tables.view_linear()[pt.page_table_id].pages.view_linear()
+        let pseen: u64 = 0u64
+        let ppi: u64 = 0u64
+        while ppi < ppv.len && pseen < prc && !bail {
+            std.sync.Shared.with(ppv[ppi]) { pg =>
+                let si: u64 = 0u64
+                while si < pg.slots.len() && pseen < prc && !bail {
+                    if pg.slots[si].alive {
+                        let vals = pg.slots[si].vals.view_of()
+                        let (key, kkind, has_null) = build_join_key(vals, pkey_idxs.view_of())
+                        if kkind < 0 { bail = true }
+                        if kkind > 0 { kind_mask = kind_mask | kkind.to_u64() }
+                        if kind_mask == 3u64 { bail = true }
+                        if !has_null && !bail {
+                            if hmap.get_view(key) is .Some(entries) {
+                                let ent_len = entries.len()
+                                let en: u64 = 0u64
+                                while en < ent_len {
+                                    let entry = entries[en].clone()
+                                    // resolve group key values for this matched pair
+                                    let gidx: u64 = 0u64
+                                    if group_cols.len() > 0u64 {
+                                        let kvals: Vec<Value> = []
+                                        let gg: u64 = 0u64
+                                        while gg < group_cols.len() {
+                                            let (gs, gc) = group_cols[gg]
+                                            let on_build = (build_side == 1u64 && gs == 1u64) || (build_side == 2u64 && gs == 2u64)
+                                            if on_build {
+                                                let tpos: u64 = 0u64
+                                                let tp_found: i64 = -1
+                                                while tpos < tmpl_cols.len() {
+                                                    if tmpl_cols[tpos] == gc { tp_found = tpos.to_i64(); break }
+                                                    tpos = tpos + 1u64
+                                                }
+                                                if tp_found >= 0 && tp_found.to_u64() < entry.len() {
+                                                    kvals.push(entry[tp_found.to_u64()].clone())
+                                                } else { kvals.push(.Null) }
+                                            } else {
+                                                kvals.push(if gc < vals.len { vals[gc].clone() } else { .Null })
+                                            }
+                                            gg = gg + 1u64
+                                        }
+                                        let found_g: Option<u64> = .None
+                                        if accs.len() <= 16u64 {
+                                            let scan_g: u64 = 0u64
+                                            while scan_g < accs.len() {
+                                                if fast_group_key_match(accs[scan_g].key_vals, kvals.view_of()) {
+                                                    found_g = .Some(scan_g)
+                                                    break
+                                                }
+                                                scan_g = scan_g + 1u64
+                                            }
+                                        } else {
+                                            let folded: Vec<Value> = []
+                                            let fi: u64 = 0u64
+                                            while fi < kvals.len() {
+                                                folded.push(match kvals[fi] {
+                                                    .Text(s) => .Text(ascii_to_lower(s)),
+                                                    other => other.clone(),
+                                                })
+                                                fi = fi + 1u64
+                                            }
+                                            let gkey = encode_all_vals_key(folded)
+                                            if key_to_g.lookup(gkey) is .Some(existing) {
+                                                found_g = .Some(existing)
+                                            }
+                                        }
+                                        if found_g is .Some(fg) {
+                                            gidx = fg
+                                        } else {
+                                            let nidx = accs.len()
+                                            let states: Vec<FastAggState> = []
+                                            let z: u64 = 0u64
+                                            while z < jaggs.len() { states.push(fast_agg_state_new()); z = z + 1u64 }
+                                            accs.push(FastGroupAcc { key_vals: kvals.clone(), states })
+                                            // always register: once cardinality passes the linear-scan
+                                            // threshold, lookups rely on the map for every group
+                                            let folded: Vec<Value> = []
+                                            let fi: u64 = 0u64
+                                            while fi < kvals.len() {
+                                                folded.push(match kvals[fi] {
+                                                    .Text(s) => .Text(ascii_to_lower(s)),
+                                                    other => other.clone(),
+                                                })
+                                                fi = fi + 1u64
+                                            }
+                                            let gkey = encode_all_vals_key(folded)
+                                            key_to_g.insert(move gkey, nidx)
+                                            gidx = nidx
+                                        }
+                                    }
+                                    // accumulate each aggregate for this matched pair
+                                    let ai0: u64 = 0u64
+                                    while ai0 < jaggs.len() {
+                                        let (akind, aside, acol) = jaggs[ai0]
+                                        let av: Value = if akind == .CountStar {
+                                            .Null
+                                        } else {
+                                            let on_build = (build_side == 1u64 && aside == 1u64) || (build_side == 2u64 && aside == 2u64)
+                                            if on_build {
+                                                let tpos: u64 = 0u64
+                                                let tp_found: i64 = -1
+                                                while tpos < tmpl_cols.len() {
+                                                    if tmpl_cols[tpos] == acol { tp_found = tpos.to_i64(); break }
+                                                    tpos = tpos + 1u64
+                                                }
+                                                if tp_found >= 0 && tp_found.to_u64() < entry.len() {
+                                                    entry[tp_found.to_u64()].clone()
+                                                } else { .Null }
+                                            } else {
+                                                if acol < vals.len { vals[acol].clone() } else { .Null }
+                                            }
+                                        }
+                                        let st = accs[gidx].states[ai0].clone()
+                                        accs[gidx].states[ai0] = fast_update_agg_direct(st, akind, av)
+                                        ai0 = ai0 + 1u64
+                                    }
+                                    en = en + 1u64
+                                }
+                            }
+                        }
+                    }
+                    pseen = pseen + 1u64
+                    if (pseen & 4095u64) == 0u64 && eng.is_snapshot_aborted() { bail = true }
+                    si = si + 1u64
+                }
+            }
+            ppi = ppi + 1u64
+        }
+    }
+    if bail { return .None }
+    if kind_mask == 3u64 { return .None }
+
+    // emit rows
+    let cols = build_select_headers(sel.items, EvalRow.empty())
+    let out: Vec<JoinedRow> = []
+    let gi2: u64 = 0u64
+    while gi2 < accs.len() {
+        let vals_out: Vec<Value> = []
+        let names: Vec<str> = []
+        let quals: Vec<str> = []
+        let pj: u64 = 0u64
+        while pj < sel.items.len() {
+            if item_kind[pj] == 0u64 {
+                let (akind, _, acol) = jaggs[item_agg_ix[pj]]
+                let fspec = FastAggSpec { kind: akind, col_idx: .Some(acol), arg_expr: .None, item_ix: pj }
+                vals_out.push(fast_agg_result(fspec, accs[gi2].states[item_agg_ix[pj]].clone()))
+            } else if item_kind[pj] == 1u64 {
+                let gp = item_gcol_ix[pj]
+                vals_out.push(if gp < accs[gi2].key_vals.len() { accs[gi2].key_vals[gp].clone() } else { .Null })
+            } else {
+                vals_out.push(item_const[pj].clone())
+            }
+            let cname = select_item_name(sel.items[pj], pj)
+            names.push(ascii_to_lower(cname))
+            quals.push("")
+            pj = pj + 1u64
+        }
+        let er = EvalRow { col_names: move names, qual_names: move quals, vals: move vals_out }
+        out.push(JoinedRow { eval_row: er, targets: [] })
+        gi2 = gi2 + 1u64
+    }
+    // ungrouped aggregate over an empty join still yields exactly one row
+    if out.len() == 0u64 && group_cols.len() == 0u64 {
+        let vals_out: Vec<Value> = []
+        let names: Vec<str> = []
+        let quals: Vec<str> = []
+        let pj: u64 = 0u64
+        while pj < sel.items.len() {
+            if item_kind[pj] == 0u64 {
+                let (akind, _, acol) = jaggs[item_agg_ix[pj]]
+                let fspec = FastAggSpec { kind: akind, col_idx: .Some(acol), arg_expr: .None, item_ix: pj }
+                vals_out.push(fast_agg_result(fspec, accs[0].states[item_agg_ix[pj]].clone()))
+            } else {
+                vals_out.push(item_const[pj].clone())
+            }
+            let cname = select_item_name(sel.items[pj], pj)
+            names.push(ascii_to_lower(cname))
+            quals.push("")
+            pj = pj + 1u64
+        }
+        let er = EvalRow { col_names: move names, qual_names: move quals, vals: move vals_out }
+        out.push(JoinedRow { eval_row: er, targets: [] })
+    }
+    .Some((cols, out))
+}
+
 priv fn try_fast_group_select(
     eng: Engine,
     sess: Session,
@@ -4376,6 +4885,9 @@ priv fn run_select_joined_scoped(
         }
         if try_fast_topk_select(eng, sess, sel, params) is .Some(fast_topk) {
             return fast_topk
+        }
+        if try_fast_equi_join_agg(eng, sess, sel, params) is .Some(fast_join_agg) {
+            return fast_join_agg
         }
     }
 
