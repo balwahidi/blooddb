@@ -3582,21 +3582,12 @@ priv fn try_fast_topk_select(
 
     if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
-            // ORDER BY items: plain columns of this table only
-            let ord_idxs: Vec<u64> = []
-            let oi: u64 = 0u64
-            while oi < sel.order_by.len() {
-                let oe = sel.order_by[oi].expr
-                if oe is .Col { table: otab, name: oname } {
-                    if !otab.is_empty() && ascii_to_lower(otab) != alias { return .None }
-                    if t.col_index(ascii_to_lower(oname)) is .Some(oc) {
-                        ord_idxs.push(oc)
-                    } else { return .None }
-                } else { return .None }
-                oi = oi + 1u64
-            }
-            // projection items: plain columns of this table only
+            // projection items: plain columns of this table only.
+            // Build the output-name -> source-column map first so ORDER BY
+            // resolution mirrors the generic path (projected name wins over
+            // a same-named table column, e.g. SELECT priority AS id ... ORDER BY id).
             let proj_idxs: Vec<u64> = []
+            let out_names: Vec<str> = []
             let ii: u64 = 0u64
             while ii < sel.items.len() {
                 let ie = sel.items[ii].expr
@@ -3604,9 +3595,46 @@ priv fn try_fast_topk_select(
                     if !itab.is_empty() && ascii_to_lower(itab) != alias { return .None }
                     if t.col_index(ascii_to_lower(iname)) is .Some(ic) {
                         proj_idxs.push(ic)
+                        out_names.push(ascii_to_lower(select_item_name(sel.items[ii], ii)))
                     } else { return .None }
                 } else { return .None }
                 ii = ii + 1u64
+            }
+            // ORDER BY items: plain columns resolvable against projection
+            // output names first, then table columns
+            let ord_idxs: Vec<u64> = []
+            let oi: u64 = 0u64
+            while oi < sel.order_by.len() {
+                let oe = sel.order_by[oi].expr
+                if oe is .Col { table: otab, name: oname } {
+                    if !otab.is_empty() && ascii_to_lower(otab) != alias { return .None }
+                    let oname_l = ascii_to_lower(oname)
+                    let resolved: u64 = 0u64
+                    let found = false
+                    let pi2: u64 = 0u64
+                    while pi2 < out_names.len() {
+                        if out_names[pi2] == oname_l {
+                            resolved = proj_idxs[pi2]
+                            found = true
+                            break
+                        }
+                        pi2 = pi2 + 1u64
+                    }
+                    if !found {
+                        if t.col_index(oname_l) is .Some(oc) {
+                            resolved = oc
+                            found = true
+                        }
+                    }
+                    if !found { return .None }
+                    ord_idxs.push(resolved)
+                } else { return .None }
+                oi = oi + 1u64
+            }
+            // A highly selective indexed lookup must keep the cheap index
+            // probe instead of degenerating into a full-table scan here.
+            if sel.where_expr is .Some(_) {
+                if try_indexed_scan(eng, sess, db_k, tbl_k, sel.where_expr, params) is .Some(_) { return .None }
             }
 
             let rc_fast = eng.page_store.row_count(t.page_table_id)
@@ -3615,6 +3643,9 @@ priv fn try_fast_topk_select(
             let hkeys: Vec<Vec<Value>> = []
             let hseqs: Vec<u64> = []
             let hvals: Vec<Vec<Value>> = []
+            let kmasks: Vec<u64> = []
+            let zm: u64 = 0u64
+            while zm < ord_idxs.len() { kmasks.push(0u64); zm = zm + 1u64 }
             let bail = false
             let seq: u64 = 0u64
             if t.page_table_id < eng.page_store.tables.len_linear() {
@@ -3643,6 +3674,11 @@ priv fn try_fast_topk_select(
                                         let ci = ord_idxs[ki]
                                         kv.push(if ci < vals.len { vals[ci].clone() } else { .Null })
                                         ki = ki + 1u64
+                                    }
+                                    let mi: u64 = 0u64
+                                    while mi < kv.len() {
+                                        kmasks[mi] = kmasks[mi] | sort_key_class_mask(kv[mi])
+                                        mi = mi + 1u64
                                     }
                                     if hkeys.len() < cap {
                                         hkeys.push(move kv)
@@ -3683,6 +3719,13 @@ priv fn try_fast_topk_select(
                 }
             }
             if bail { return .None }
+            // mixed numeric/text key classes make the comparator non-transitive;
+            // fall back to the generic layered sort instead of diverging
+            let km: u64 = 0u64
+            while km < kmasks.len() {
+                if kmasks[km] >= 3u64 { return .None }
+                km = km + 1u64
+            }
 
             // sort the <=cap survivors with mergesort over their indices
             let m = hkeys.len()
@@ -4580,7 +4623,7 @@ priv fn run_select_joined_scoped(
                 } else { 0 }
                 if lv >= 0 {
                     let cap = lv.to_u64() + (if ov > 0 { ov.to_u64() } else { 0u64 })
-                    if cap >= 1u64 && cap <= 4096u64 && cap < proj_rows.len() {
+                    if cap >= 1u64 && cap <= 4096u64 && cap < proj_rows.len() && sort_keys_homogeneous(sort_keys.view_of(), sel.order_by.len()) {
                         let keep = topk_select(eng, sort_keys.view_of(), sel.order_by, cap)
                         let trimmed_rows: Vec<JoinedRow> = []
                         let trimmed_keys: Vec<Vec<Value>> = []
@@ -4792,6 +4835,45 @@ priv fn compare_sort_keys(a: [Value], b: [Value], order_by: [OrderItem]) -> Orde
         i = i + 1u64
     }
     Ordering.Equal
+}
+
+// Type-class homogeneity guard for bounded top-K parity: Value.cmp switches
+// between numeric and lexical comparison for mixed text/numeric keys, which
+// is not a transitive ordering. Heap selection and mergesort require
+// transitivity, so mixed-class key columns must fall back to the full sort
+// path of the calling layer (bit 1 = numeric, bit 2 = text, bit 3 = other).
+priv fn sort_key_class_mask(v: Value) -> u64 {
+    match v {
+        .Null => 0u64,
+        .Int(_) => 1u64,
+        .Dec(_) => 1u64,
+        .Float(_) => 1u64,
+        .Text(_) => 2u64,
+        _ => 4u64,
+    }
+}
+
+priv fn sort_keys_homogeneous(keys: [Vec<Value>], ncols: u64) -> bool {
+    let masks: Vec<u64> = []
+    let z: u64 = 0u64
+    while z < ncols { masks.push(0u64); z = z + 1u64 }
+    let i: u64 = 0u64
+    while i < keys.len {
+        let j: u64 = 0u64
+        while j < ncols && j < keys[i].len() {
+            let m = sort_key_class_mask(keys[i][j])
+            if m == 4u64 { return false }
+            masks[j] = masks[j] | m
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let k: u64 = 0u64
+    while k < ncols {
+        if masks[k] == 3u64 { return false }
+        k = k + 1u64
+    }
+    true
 }
 
 priv fn collect_bin_cols_from_select(sel: SelectStmt, mut out: Vec<str>) {

@@ -367,11 +367,52 @@ pub fn Decimal.div(a: Decimal, b: Decimal, extra_scale: u8) -> Option<Decimal> {
 }
 
 pub fn Decimal.cmp(a: Decimal, b: Decimal) -> Ordering {
+    // The overflow sentinel compares equal to itself and above every finite
+    // value so ordering stays total and deterministic if it ever reaches cmp.
+    let aovf = Decimal.is_overflow(a)
+    let bovf = Decimal.is_overflow(b)
+    if aovf || bovf {
+        if aovf && bovf { return Ordering.Equal }
+        return if aovf { Ordering.Greater } else { Ordering.Less }
+    }
     let sc = if a.scale >= b.scale { a.scale } else { b.scale }
     let aa = Decimal.rescale(a, sc)
     let bb = Decimal.rescale(b, sc)
-    if aa.val < bb.val { return Ordering.Less }
-    if aa.val > bb.val { return Ordering.Greater }
+    if !Decimal.is_overflow(aa) && !Decimal.is_overflow(bb) {
+        if aa.val < bb.val { return Ordering.Less }
+        if aa.val > bb.val { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    // Rescaling to a common scale overflowed: compare by integer part first,
+    // then fractional parts cross-multiplied by the small scale factors
+    // (both products fit u64 since scales stay below 10).
+    let sa: i64 = if a.val < 0 { -1 } else if a.val > 0 { 1 } else { 0 }
+    let sb: i64 = if b.val < 0 { -1 } else if b.val > 0 { 1 } else { 0 }
+    if sa != sb {
+        return if sa < sb { Ordering.Less } else { Ordering.Greater }
+    }
+    if sa == 0 { return Ordering.Equal }
+    let pa = pow10_u64(a.scale)
+    let pb = pow10_u64(b.scale)
+    let mag_a: u64 = if a.val < 0 { (0 - (a.val + 1)).to_u64() + 1u64 } else { a.val.to_u64() }
+    let mag_b: u64 = if b.val < 0 { (0 - (b.val + 1)).to_u64() + 1u64 } else { b.val.to_u64() }
+    let ip_a = mag_a / pa
+    let ip_b = mag_b / pb
+    if ip_a != ip_b {
+        let ord = if ip_a < ip_b { Ordering.Less } else { Ordering.Greater }
+        return if sa < 0 { flip_ordering(ord) } else { ord }
+    }
+    let fp_a = (mag_a % pa) * pb
+    let fp_b = (mag_b % pb) * pa
+    if fp_a == fp_b { return Ordering.Equal }
+    let ord2 = if fp_a < fp_b { Ordering.Less } else { Ordering.Greater }
+    if sa < 0 { return flip_ordering(ord2) }
+    ord2
+}
+
+priv fn flip_ordering(o: Ordering) -> Ordering {
+    if o == Ordering.Less { return Ordering.Greater }
+    if o == Ordering.Greater { return Ordering.Less }
     Ordering.Equal
 }
 
