@@ -322,8 +322,14 @@ priv fn ensure_rx_bytes(fd: std.os.Fd, mut cb: ConnBuf, need: u64) -> bool needs
     true
 }
 
-priv fn ensure_rx_bytes_deadline(fd: std.os.Fd, mut cb: ConnBuf, need: u64, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
-    let sleep_ms: u64 = 1u64
+priv fn ensure_rx_bytes_deadline(fd: std.os.Fd, mut cb: ConnBuf, need: u64, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    // Wait with poll(2), never Net.readable: FIONREAD reports 0 both for
+    // no-data-yet and for a half-closed peer, so a client dropping its TCP
+    // connection without COM_QUIT was invisible until wait_timeout and its
+    // transaction locks/RR pins stayed held. poll reports POLLIN/POLLHUP/
+    // POLLERR at EOF; a 0-byte recv is the peer's clean end — return
+    // immediately so disconnect cleanup releases locks right away.
+    let raw_fd = std.os.Fd.borrow(fd).raw_fd()
     while cb.rx.len() - cb.rx_pos < need {
         if cb.rx_pos > 0u64 {
             let rem = cb.rx.view_of()[cb.rx_pos..cb.rx.len()].to_vec()
@@ -331,20 +337,41 @@ priv fn ensure_rx_bytes_deadline(fd: std.os.Fd, mut cb: ConnBuf, need: u64, dead
             cb.rx.push_bytes(rem.view_of())
             cb.rx_pos = 0u64
         }
-        let avail = std.sys.Net.readable(fd) catch { _ => 1u64 }
-        if avail == 0u64 {
-            if std.sys.Clock.now() >= deadline_ns { return false }
-            std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
-            if sleep_ms < 10u64 { sleep_ms = sleep_ms * 2u64 }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return false }
+        let remaining_ms = (deadline_ns - now) / 1_000_000u64
+        let wait_i32 = if remaining_ms >= 50u64 { 50 } else { (remaining_ms + 1u64).to_i32() }
+        let batch = std.os.poll_batch(raw_fd, std.os.POLLIN)
+        let nev = try {
+            std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), wait_i32)?
+        } catch { _ => -1 }
+        if nev == 0i32 { continue }
+        if nev < 0i32 {
+            // poll itself failed (EINTR or fd problem): probe the fd with one recv;
+            // a clean error there means the connection is dead
+            let probe = try { std.sys.Net.recv_upto(fd, mut cb.rx, 16384u64)?; true } catch { _ => false }
+            if !probe { return false }
             continue
         }
-        let n = std.sys.Net.recv_upto(fd, mut cb.rx, 16384u64) catch { _ => return false }
-        if n == 0u64 { return false }
+        let rev = batch.items[0].revents
+        if rev == 0i16 { continue }
+        let got = try {
+            let n = std.sys.Net.recv_upto(fd, mut cb.rx, 16384u64)?
+            if n == 0u64 { return false }
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => false,
+                .Other(code) => if code == std.os.EINTR { false } else { return false },
+                _ => return false,
+            },
+        }
+        if !got { continue }
     }
     true
 }
 
-pub fn read_mysql_packet_timeout(fd: std.os.Fd, mut cb: ConnBuf, timeout_ms: u64) -> Option<(u8, Vec<u8>)> needs { std.sys.Net, std.sys.Clock } {
+pub fn read_mysql_packet_timeout(fd: std.os.Fd, mut cb: ConnBuf, timeout_ms: u64) -> Option<(u8, Vec<u8>)> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     if !ensure_rx_bytes_deadline(fd, mut cb, 4u64, deadline_ns) { return .None }
     let hdr = cb.rx.view_of()
@@ -926,7 +953,7 @@ pub fn handle_mysql_client(
     auth_cfg: AuthConfig,
     sess_wait_timeout_ms: u64,
     max_packet: u64,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     defer std.sys.Net.close_quiet(move fd)
     let cb = ConnBuf.new()
     cb.max_packet = max_packet
@@ -955,6 +982,7 @@ pub fn handle_mysql_client(
     cb.deprecate_eof = (auth.caps & CAP_DEPRECATE_EOF) != 0u32
 
     let sess = Session.new(conn_id, ascii_to_lower(auth.db))
+    sess.max_allowed_packet = max_packet
     let (def_ac, def_iso) = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
         (eng.default_autocommit, eng.default_isolation_level.clone())
     }
