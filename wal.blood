@@ -1158,7 +1158,7 @@ priv fn snap_read_u32_stream(fd: std.os.Fd, mut r: SnapFileReader, update_crc: b
 }
 
 priv fn snap_read_u64_stream(fd: std.os.Fd, mut r: SnapFileReader, update_crc: bool) -> Option<u64> needs { std.sys.Fs } {
-    if r.pos + 8u64 <= r.buf.len() {
+    if !update_crc && r.pos + 8u64 <= r.buf.len() {
         let v = 0u64
         let i: u64 = 0u64
         while i < 8u64 {
@@ -1284,6 +1284,7 @@ priv fn validate_snapshot_stream_body(fd: std.os.Fd, mut r: SnapFileReader) -> O
 }
 
 priv fn validate_snapshot_file_stream_fd(fd: std.os.Fd, file_len: u64) -> Option<u64> needs { std.sys.Fs } {
+    if file_len < 24u64 { return .None }
     let data_end = file_len - 8u64
     let probe = snap_reader_new(data_end, 0u16)
     let magic = snap_read_u32_stream(fd, mut probe, false) ?? { return .None }
