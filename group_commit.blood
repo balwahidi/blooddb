@@ -106,15 +106,16 @@ pub fn run_group_commit_flusher(
     let batch_buf = std.bytes.Bytes.with_capacity(65536u64)
     let fd = std.sys.Fs.open(wal_path, std.sys.OpenHow.Append) catch { _ => return }
     let wal_faulted = false
+    // Opening with Append may have created wal.bdb. Defer the parent-directory
+    // fsync until the first commit batch so a failure is attributed fail-closed
+    // to that commit; every later batch retries while wal_dir_synced is false.
+    let wal_dir_synced = no_fsync
+    let hdr_pending = false
     let valid_len: u64 = try {
         let sz = std.sys.Fs.size(fd)?
         if sz == 0u64 {
-            let hdr = wal_file_header()
-            std.sys.Fs.write_all(fd, hdr.view_of())?
-            if !no_fsync {
-                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-            }
-            hdr.len()
+            hdr_pending = true
+            0u64
         } else {
             sz
         }
@@ -128,6 +129,7 @@ pub fn run_group_commit_flusher(
     while true {
         let first = rx.recv() catch { _ => break }
         let waiters: Vec<std.sync.Sink<bool>> = []
+        let reopen_waiters: Vec<std.sync.Sink<bool>> = []
         let need_reopen = false
         batch_buf.clear()
 
@@ -138,7 +140,7 @@ pub fn run_group_commit_flusher(
             }
             .Reopen { done } => {
                 need_reopen = true
-                waiters.push(move done)
+                reopen_waiters.push(move done)
             }
         }
 
@@ -155,7 +157,7 @@ pub fn run_group_commit_flusher(
                         }
                         .Reopen { done } => {
                             need_reopen = true
-                            waiters.push(move done)
+                            reopen_waiters.push(move done)
                         }
                     }
                 }
@@ -168,11 +170,52 @@ pub fn run_group_commit_flusher(
                 let _ = w.try_send(false)
                 std.sync.Sink.release(move w)
             }
+            for w in move reopen_waiters {
+                let _ = w.try_send(false)
+                std.sync.Sink.release(move w)
+            }
             continue
         }
 
+        if !wal_dir_synced {
+            wal_dir_synced = wal_sync_parent_dir_checked(wal_path)
+        }
+
         let batch_ok = true
-        if batch_buf.len() > 0u64 {
+        if !wal_dir_synced {
+            // Fail closed without writing or acknowledging commit bytes. The next
+            // batch retries the parent-directory fsync because wal_dir_synced remains false.
+            batch_ok = false
+        }
+
+        if batch_ok && hdr_pending && batch_buf.len() > 0u64 {
+            let hdr = wal_file_header()
+            let hdr_ok = try {
+                std.sys.Fs.write_all(fd, hdr.view_of())?
+                if !no_fsync {
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                }
+                valid_len = hdr.len()
+                hdr_pending = false
+                true
+            } catch { _ => false }
+            if !hdr_ok {
+                batch_ok = false
+                let repaired = try {
+                    std.sys.Fs.truncate(fd, 0u64)?
+                    if !no_fsync {
+                        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                    }
+                    let after_sz = std.sys.Fs.size(fd)?
+                    after_sz == 0u64
+                } catch { _ => false }
+                if !repaired {
+                    wal_faulted = true
+                }
+            }
+        }
+
+        if batch_ok && batch_buf.len() > 0u64 {
             let pre_len = valid_len
             batch_ok = try {
                 std.sys.Fs.write_all(fd, batch_buf.view_of())?
@@ -203,12 +246,24 @@ pub fn run_group_commit_flusher(
             }
         }
 
-        if need_reopen && batch_ok && !wal_faulted {
+        // Reply to append waiters immediately after their WAL batch fsync settles so
+        // a subsequent Reopen failure in the same drain never rejects durable commits.
+        for w in move waiters {
+            let _ = w.try_send(batch_ok)
+            std.sync.Sink.release(move w)
+        }
+
+        let reopen_ok = batch_ok && !wal_faulted
+        if need_reopen && reopen_ok {
             let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
             fd = std.sys.Fs.open(wal_path, std.sys.OpenHow.Append) catch { _ => {
-                for w in move waiters {
+                for w in move reopen_waiters {
                     let _ = w.try_send(false)
                     std.sync.Sink.release(move w)
+                }
+                while true {
+                    let cmd = rx.recv() catch { _ => return }
+                    consume_cmd_fail(move cmd)
                 }
                 return
             } }
@@ -218,12 +273,21 @@ pub fn run_group_commit_flusher(
             } catch { _ => false }
             if !sz_ok {
                 wal_faulted = true
-                batch_ok = false
+                reopen_ok = false
+            } else {
+                hdr_pending = valid_len == 0u64
+                wal_dir_synced = no_fsync
+                if !no_fsync {
+                    wal_dir_synced = wal_sync_parent_dir_checked(wal_path)
+                    if !wal_dir_synced {
+                        reopen_ok = false
+                    }
+                }
             }
         }
 
-        for w in move waiters {
-            let _ = w.try_send(batch_ok)
+        for w in move reopen_waiters {
+            let _ = w.try_send(reopen_ok)
             std.sync.Sink.release(move w)
         }
     }
@@ -266,6 +330,41 @@ test "group_commit batches concurrent appends durably" {
         let data = std.sys.Fs.read(path)?
         // 8-byte BDBH versioned WAL file header + 8 bytes of batched frames
         assert data.len() == 16u64
+    }
+}
+
+test "group_commit reopen reinitializes recreated empty WAL before ack" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let path = "/memgc_recreate/wal.bdb"
+        let _ = try { std.sys.Fs.make_dir_all("/memgc_recreate")? } catch { _ => () }
+        let ch: std.sync.Channel<WalFlusherCmd> = std.sync.Channel.new(64u64)
+        let sink = GroupCommitSink { sink: ch.sink() }
+        scope {
+            let flusher = fork {
+                run_group_commit_flusher(path, false, ch)
+            }
+            assert sink.submit_and_wait([1u8, 2u8, 3u8, 4u8])
+
+            // Simulate checkpoint rotation/recreate replacing wal.bdb while the
+            // flusher still holds the old fd. Reopen must detect the empty file,
+            // re-validate parent-directory durability, and rewrite the versioned
+            // header before acknowledging the next append.
+            let rotated_empty = try {
+                std.sys.Fs.write_durable(path, [], std.os.SyncMode.Ordered)?
+                true
+            } catch { _ => false }
+            assert rotated_empty
+            assert sink.reopen_and_wait()
+            assert sink.submit_and_wait([5u8, 6u8, 7u8, 8u8])
+
+            GroupCommitSink.release(move sink)
+            std.tasks.Task.join_ok(move flusher)
+        }
+        drain_group_commit_channel(move ch)
+        let data = std.sys.Fs.read(path)?
+        assert data.len() == 12u64
+        assert data[0] == 0x42u8 && data[1] == 0x44u8 && data[2] == 0x42u8 && data[3] == 0x48u8
+        assert data[8] == 5u8 && data[9] == 6u8 && data[10] == 7u8 && data[11] == 8u8
     }
 }
 
