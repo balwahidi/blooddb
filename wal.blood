@@ -1876,11 +1876,20 @@ pub fn Engine.backup_copy_files(mut eng: Engine, dest_dir: str) -> Result<u64, s
         let _ = try std.sys.Fs.remove(man_dst)
         return .Err("snapshot copy failed; partial backup removed")
     }
-    if !copy_file_chunked_durable(eng.wal_path, wal_dst) {
+    // The backup WAL is a fresh header-only empty WAL, never a copy of the
+    // live file: the checkpointed snapshot already captures 100% of committed
+    // state at the checkpoint id, and copying the live mutable wal.bdb would
+    // race the group-commit flusher — a frame enqueued but not yet fsynced at
+    // copy time could later fail its flush and be truncated on the live WAL,
+    // leaving a rejected commit inside the backup. The empty image is exact:
+    // restore replays nothing, and the snapshot alone reproduces cpid state.
+    let empty_wal = wal_file_header()
+    let ww = try std.sys.Fs.write_durable(wal_dst, empty_wal.view_of(), std.os.SyncMode.Ordered)
+    if ww is .Err(_) {
         let _ = try std.sys.Fs.remove(snap_dst)
         let _ = try std.sys.Fs.remove(wal_dst)
         let _ = try std.sys.Fs.remove(man_dst)
-        return .Err("WAL copy failed; partial backup removed")
+        return .Err("WAL image write failed; partial backup removed")
     }
     // Verify the copied snapshot byte-for-byte before reporting success: a
     // corrupt backup must never be trusted or touch live data later.
