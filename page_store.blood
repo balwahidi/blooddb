@@ -87,7 +87,7 @@ pub fn choose_page_rows(cols: [ColDef]) -> u64 {
 // snapshot bytes) and page-level COW semantics unchanged.
 pub struct RowPage {
     pub ncols: u64,
-    pub lens: Vec<u16>,
+    pub lens: Vec<u32>,
     pub alive: Vec<u8>,
     pub flat: Vec<Value>,
     pub gens: Vec<u64>,
@@ -146,6 +146,9 @@ priv fn restride_page(mut pg: RowPage, need: u64) {
         i = i + 1u64
     }
     pg.flat = move nf
+    // Every existing slot just grew by (need - old ncols) stride cells; charge
+    // the retention budget for the new padding.
+    pg.approx_bytes = pg.approx_bytes + ns * (need - pg.ncols) * 32u64
     pg.ncols = need
 }
 
@@ -162,7 +165,7 @@ pub fn RowPage.push_flat_slot(mut pg: RowPage, slot: RowSlot) {
         }
         ci = ci + 1u64
     }
-    pg.lens.push(vl.to_u16())
+    pg.lens.push(vl.to_u32())
     pg.alive.push(if slot.alive { 1u8 } else { 0u8 })
 }
 
@@ -180,7 +183,7 @@ pub fn RowPage.write_flat_slot(mut pg: RowPage, off: u64, slot: RowSlot) {
         }
         ci = ci + 1u64
     }
-    pg.lens[off] = vl.to_u16()
+    pg.lens[off] = vl.to_u32()
     pg.alive[off] = if slot.alive { 1u8 } else { 0u8 }
 }
 
@@ -213,14 +216,23 @@ pub fn RowPage.slot_vals_clone(pg: RowPage, i: u64) -> Vec<Value> {
     vals
 }
 
+// Memory accounting charges the full allocated stride (ncols * 32 bytes per
+// slot): every slot occupies ncols Value cells in the flat buffer whether it
+// is alive, short, or dead, so deleted/short slots still count their padding
+// toward the snapshot retention budget. Live values add their variable-length
+// text/blob payloads on top.
 pub fn RowPage.flat_slot_approx_bytes(pg: RowPage, i: u64) -> u64 {
-    let total: u64 = 16u64
+    let total: u64 = 16u64 + pg.ncols * 32u64
     if i >= pg.lens.len() || pg.alive[i] != 1u8 { return total }
     let vl = pg.lens[i].to_u64()
     let base = i * pg.ncols
     let ci: u64 = 0u64
     while ci < vl {
-        total = total + value_approx_bytes(pg.flat[base + ci])
+        match pg.flat[base + ci] {
+            .Text(s) => { total = total + s.len() }
+            .Blob(b) => { total = total + b.len() }
+            _ => {}
+        }
         ci = ci + 1u64
     }
     total
@@ -985,7 +997,6 @@ pub fn PageStore.write_slot(
     let pr = tp.page_rows
     let p_idx = row_id / pr
     let off = row_id % pr
-    let new_slot_bytes = row_slot_approx_bytes(slot)
 
     // Ensure pages exist up to p_idx
     while tp.pages.len_linear() <= p_idx {
@@ -1005,7 +1016,7 @@ pub fn PageStore.write_slot(
                 while pg.lens.len() < off {
                     pg.push_flat_slot(RowSlot { alive: false, vals: [] })
                     pg.gens.push(0u64)
-                    pg.approx_bytes = pg.approx_bytes + 16u64
+                    pg.approx_bytes = pg.approx_bytes + 16u64 + pg.ncols * 32u64
                 }
                 while pg.gens.len() < pg.lens.len() { pg.gens.push(0u64) }
                 if off < pg.lens.len() {
@@ -1021,7 +1032,8 @@ pub fn PageStore.write_slot(
                     } else {
                         pg.gens[off] = 0u64
                     }
-                    pg.approx_bytes = pg.approx_bytes + new_slot_bytes
+                    let nb_pg = pg.flat_slot_approx_bytes(off)
+                    pg.approx_bytes = pg.approx_bytes + nb_pg
                 } else {
                     pg.push_flat_slot(slot)
                     if slot.alive {
@@ -1030,7 +1042,8 @@ pub fn PageStore.write_slot(
                     } else {
                         pg.gens.push(0u64)
                     }
-                    pg.approx_bytes = pg.approx_bytes + new_slot_bytes
+                    let nb_pg = pg.flat_slot_approx_bytes(off)
+                    pg.approx_bytes = pg.approx_bytes + nb_pg
                 }
                 let old_dummy = replace_linear_page(mut tp.pages, p_idx, std.sync.Shared.new(move pg))
                 std.sync.Shared.release(move old_dummy)
@@ -1057,7 +1070,7 @@ pub fn PageStore.write_slot(
         while cloned.lens.len() < off {
             cloned.push_flat_slot(RowSlot { alive: false, vals: [] })
             cloned.gens.push(0u64)
-            cloned.approx_bytes = cloned.approx_bytes + 16u64
+            cloned.approx_bytes = cloned.approx_bytes + 16u64 + cloned.ncols * 32u64
         }
         while cloned.gens.len() < cloned.lens.len() { cloned.gens.push(0u64) }
         if off < cloned.lens.len() {
@@ -1073,7 +1086,8 @@ pub fn PageStore.write_slot(
             } else {
                 cloned.gens[off] = 0u64
             }
-            cloned.approx_bytes = cloned.approx_bytes + new_slot_bytes
+            let nb_cloned = cloned.flat_slot_approx_bytes(off)
+                    cloned.approx_bytes = cloned.approx_bytes + nb_cloned
         } else {
             cloned.push_flat_slot(slot)
             if slot.alive {
@@ -1082,7 +1096,8 @@ pub fn PageStore.write_slot(
             } else {
                 cloned.gens.push(0u64)
             }
-            cloned.approx_bytes = cloned.approx_bytes + new_slot_bytes
+            let nb_cloned = cloned.flat_slot_approx_bytes(off)
+                    cloned.approx_bytes = cloned.approx_bytes + nb_cloned
         }
         let old_shared = replace_linear_page(mut tp.pages, p_idx, std.sync.Shared.new(move cloned))
         store.cow_copies = store.cow_copies + 1u64
@@ -1103,10 +1118,8 @@ pub fn PageStore.write_slot(
 pub fn PageStore.append_restored_page(mut store: PageStore, table_id: u64, move slots: Vec<RowSlot>) {
     let tp = replace_linear_table(mut store.tables, table_id, dummy_table_pages())
     let gens: Vec<u64> = Vec.with_capacity(tp.page_rows)
-    let approx_bytes: u64 = 0u64
     let i: u64 = 0u64
     while i < slots.len() {
-        approx_bytes = approx_bytes + row_slot_approx_bytes(slots[i])
         if slots[i].alive {
             gens.push(store.next_row_gen)
             store.next_row_gen = store.next_row_gen + 1u64
@@ -1122,7 +1135,13 @@ pub fn PageStore.append_restored_page(mut store: PageStore, table_id: u64, move 
         ai = ai + 1u64
     }
     flat_pg.gens = move gens
-    flat_pg.approx_bytes = approx_bytes
+    let acc: u64 = 0u64
+    let rb: u64 = 0u64
+    while rb < flat_pg.lens.len() {
+        acc = acc + flat_pg.flat_slot_approx_bytes(rb)
+        rb = rb + 1u64
+    }
+    flat_pg.approx_bytes = acc
     tp.row_count = tp.row_count + slots.len()
     tp.pages.push_linear(std.sync.Shared.new(move flat_pg))
     let dummy = replace_linear_table(mut store.tables, table_id, move tp)
@@ -1150,7 +1169,6 @@ pub fn PageStore.write_slot_committed(
     let pr = tp.page_rows
     let p_idx = row_id / pr
     let off = row_id % pr
-    let new_slot_bytes = row_slot_approx_bytes(slot)
 
     while tp.pages.len_linear() <= p_idx {
         let cap = if pr > 0u64 { pr } else { DEFAULT_NARROW_PAGE_ROWS }
@@ -1168,7 +1186,7 @@ pub fn PageStore.write_slot_committed(
                 while pg.lens.len() < off {
                     pg.push_flat_slot(RowSlot { alive: false, vals: [] })
                     pg.gens.push(0u64)
-                    pg.approx_bytes = pg.approx_bytes + 16u64
+                    pg.approx_bytes = pg.approx_bytes + 16u64 + pg.ncols * 32u64
                 }
                 while pg.gens.len() < pg.lens.len() { pg.gens.push(0u64) }
                 if off < pg.lens.len() {
@@ -1184,7 +1202,8 @@ pub fn PageStore.write_slot_committed(
                     } else {
                         pg.gens[off] = 0u64
                     }
-                    pg.approx_bytes = pg.approx_bytes + new_slot_bytes
+                    let nb_pg = pg.flat_slot_approx_bytes(off)
+                    pg.approx_bytes = pg.approx_bytes + nb_pg
                 } else {
                     pg.push_flat_slot(slot)
                     if slot.alive {
@@ -1193,7 +1212,8 @@ pub fn PageStore.write_slot_committed(
                     } else {
                         pg.gens.push(0u64)
                     }
-                    pg.approx_bytes = pg.approx_bytes + new_slot_bytes
+                    let nb_pg = pg.flat_slot_approx_bytes(off)
+                    pg.approx_bytes = pg.approx_bytes + nb_pg
                 }
                 let old_dummy = replace_linear_page(mut tp.pages, p_idx, std.sync.Shared.new(move pg))
                 std.sync.Shared.release(move old_dummy)
@@ -1219,7 +1239,7 @@ pub fn PageStore.write_slot_committed(
         while cloned.lens.len() < off {
             cloned.push_flat_slot(RowSlot { alive: false, vals: [] })
             cloned.gens.push(0u64)
-            cloned.approx_bytes = cloned.approx_bytes + 16u64
+            cloned.approx_bytes = cloned.approx_bytes + 16u64 + cloned.ncols * 32u64
         }
         while cloned.gens.len() < cloned.lens.len() { cloned.gens.push(0u64) }
         if off < cloned.lens.len() {
@@ -1235,7 +1255,8 @@ pub fn PageStore.write_slot_committed(
             } else {
                 cloned.gens[off] = 0u64
             }
-            cloned.approx_bytes = cloned.approx_bytes + new_slot_bytes
+            let nb_cloned = cloned.flat_slot_approx_bytes(off)
+                    cloned.approx_bytes = cloned.approx_bytes + nb_cloned
         } else {
             cloned.push_flat_slot(slot)
             if slot.alive {
@@ -1244,7 +1265,8 @@ pub fn PageStore.write_slot_committed(
             } else {
                 cloned.gens.push(0u64)
             }
-            cloned.approx_bytes = cloned.approx_bytes + new_slot_bytes
+            let nb_cloned = cloned.flat_slot_approx_bytes(off)
+                    cloned.approx_bytes = cloned.approx_bytes + nb_cloned
         }
         let old_shared = replace_linear_page(mut tp.pages, p_idx, std.sync.Shared.new(move cloned))
         store.cow_copies = store.cow_copies + 1u64
