@@ -4017,7 +4017,15 @@ priv fn run_select_joined_scoped(
     inherited_ctes: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<JoinedRow>) needs { std.sys.Clock } {
-    if inherited_ctes.len() == 0u64 && outer_row.col_names.len() == 0u64 {
+    let cte_shadows_from = false
+    if inherited_ctes.len() > 0u64 {
+        if sel.from is .Some(.Base { name, .. }) {
+            if inherited_ctes.contains(ascii_to_lower(name)) {
+                cte_shadows_from = true
+            }
+        }
+    }
+    if !cte_shadows_from && outer_row.col_names.len() == 0u64 {
         if try_fast_group_select(eng, sess, sel, params) is .Some(fast_result) {
             return fast_result
         }
