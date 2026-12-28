@@ -5577,6 +5577,7 @@ priv fn run_select_joined_scoped(
 
     let proj_cols: Vec<ResultCol> = []
     let proj_rows: Vec<JoinedRow> = []
+    let src_rows: Vec<EvalRow> = []
 
     if has_agg {
         // Collect any column aliases produced with an explicit *_bin COLLATE in a derived subquery
@@ -5663,6 +5664,11 @@ priv fn run_select_joined_scoped(
                 }
                 let er = EvalRow { col_names: out_names, qual_names: out_quals, vals: out_vals }
                 proj_rows.push(JoinedRow { eval_row: er, targets: [] })
+                if grp.len() > 0u64 {
+                    src_rows.push(grp[0].eval_row.clone())
+                } else {
+                    src_rows.push(EvalRow.empty())
+                }
             }
             gi = gi + 1u64
         }
@@ -5719,6 +5725,7 @@ priv fn run_select_joined_scoped(
             // Merge source columns at end for ORDER BY evaluation on non-projected columns
             let full_row = EvalRow { col_names: out_names, qual_names: out_quals, vals: out_vals }
             proj_rows.push(JoinedRow { eval_row: full_row, targets: filtered[ri].targets.clone() })
+            src_rows.push(filtered[ri].eval_row.clone())
             ri = ri + 1u64
         }
     }
@@ -5727,15 +5734,18 @@ priv fn run_select_joined_scoped(
     if sel.distinct {
         let seen: Set<Vec<u8>> = Set.new()
         let dedup: Vec<JoinedRow> = []
+        let dedup_src: Vec<EvalRow> = []
         let i: u64 = 0u64
         while i < proj_rows.len() {
             let k = encode_all_vals_key(proj_rows[i].eval_row.vals)
             if seen.insert(move k) {
                 dedup.push(proj_rows[i].clone())
+                dedup_src.push(src_rows[i].clone())
             }
             i = i + 1u64
         }
         proj_rows = dedup
+        src_rows = dedup_src
     }
 
     // 6. ORDER BY (insertion sort / merge sort for deterministic ordering)
@@ -5756,9 +5766,9 @@ priv fn run_select_joined_scoped(
                         Value.Int(pos)
                     }
                 } else {
-                    let use_src_first = !has_agg && i < filtered.len() && !(oe is .Col { .. })
+                    let use_src_first = !has_agg && i < src_rows.len() && !(oe is .Col { .. })
                     if use_src_first {
-                        let v_src = eval_expr(eng, sess, oe, filtered[i].eval_row, params)
+                        let v_src = eval_expr(eng, sess, oe, src_rows[i], params)
                         if Value.is_null(v_src) {
                             eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
                         } else {
@@ -5770,8 +5780,8 @@ priv fn run_select_joined_scoped(
                         // against the source row first so an output alias shadowing
                         // the same bare name cannot capture the tie-break.
                         let qual_col = oe is .Col { table, .. } && !match oe { .Col { table, .. } => table.is_empty(), _ => true }
-                        if qual_col && i < filtered.len() {
-                            let v_src = eval_expr(eng, sess, oe, filtered[i].eval_row, params)
+                        if qual_col && i < src_rows.len() {
+                            let v_src = eval_expr(eng, sess, oe, src_rows[i], params)
                             if Value.is_null(v_src) {
                                 eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
                             } else {
@@ -5779,8 +5789,8 @@ priv fn run_select_joined_scoped(
                             }
                         } else {
                             let v1 = eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
-                            if Value.is_null(v1) && !has_agg && i < filtered.len() {
-                                eval_expr(eng, sess, oe, filtered[i].eval_row, params)
+                            if Value.is_null(v1) && !has_agg && i < src_rows.len() {
+                                eval_expr(eng, sess, oe, src_rows[i], params)
                             } else {
                                 v1
                             }
