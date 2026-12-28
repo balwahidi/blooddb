@@ -1288,28 +1288,6 @@ priv fn canonicalize_tx_ops_with_autoinc(eng: Engine, ops: [TxOp]) -> Vec<TxOp> 
     out
 }
 
-priv fn str_vec_contains(haystack: [str], needle: str) -> bool {
-    let i: u64 = 0u64
-    while i < haystack.len {
-        if haystack[i] == needle { return true }
-        i = i + 1u64
-    }
-    false
-}
-
-priv fn str_vec_remove_first(mut v: Vec<str>, needle: str) {
-    let i: u64 = 0u64
-    while i < v.len() {
-        if v[i] == needle {
-            let last_idx = v.len() - 1u64
-            v[i] = v[last_idx].clone()
-            let _ = try { let _ = v.pop()? } catch { _ => () }
-            return
-        }
-        i = i + 1u64
-    }
-}
-
 // Exact same key identity as the statement-execution unique-key lock (UK:db.table:idx:bytes),
 // so commit-time preflight mutually excludes with concurrent inserters/updaters.
 priv fn row_uk_lock_keys(t: Table, db: str, table: str, vals: [Value]) -> Vec<str> {
@@ -1332,7 +1310,7 @@ priv fn row_uk_lock_keys(t: Table, db: str, table: str, vals: [Value]) -> Vec<st
 // Does this row image conflict with the simulated commit state? Mirrors Table.check_unique
 // (integer-PK fast path, covered-index skip, NULL-in-unique exemption) but aware of the
 // keys earlier ops of this same transaction added or freed.
-priv fn sim_key_conflicts(t: Table, db: str, table: str, vals: [Value], sim_added: [str], sim_freed: [str]) -> bool {
+priv fn sim_key_conflicts(t: Table, db: str, table: str, vals: [Value], sim_added: Set<str>, sim_freed: Set<str>) -> bool {
     let ui: u64 = 0u64
     while ui < t.indexes.len() {
         let idx_kind = t.indexes[ui].def.kind
@@ -1341,7 +1319,7 @@ priv fn sim_key_conflicts(t: Table, db: str, table: str, vals: [Value], sim_adde
             if idx_kind == .Primary || !kv.1 {
                 let ukey = encode_index_key(kv.0.view_of())
                 let keystr = "UK:${db}.${table}:${ui}:${ukey}"
-                if str_vec_contains(sim_added, keystr) { return true }
+                if sim_added.contains(keystr) { return true }
                 // Base presence: integer primary keys live in pk_int_idx only.
                 let covered = false
                 if idx_kind == .Primary && t.indexes[ui].col_idxs.len() == 1u64 {
@@ -1365,7 +1343,7 @@ priv fn sim_key_conflicts(t: Table, db: str, table: str, vals: [Value], sim_adde
                         if rids.len() > 0u64 { base_has = true }
                     }
                 }
-                if base_has && !str_vec_contains(sim_freed, keystr) { return true }
+                if base_has && !sim_freed.contains(keystr) { return true }
             }
         }
         ui = ui + 1u64
@@ -1379,11 +1357,11 @@ priv fn sim_key_conflicts(t: Table, db: str, table: str, vals: [Value], sim_adde
 // writers serialize behind this commit across the async fsync window. Returns Some(err)
 // on conflict/lock failure with ZERO mutations; on success returns None with locks held.
 priv fn preflight_validate_and_lock(mut eng: Engine, sess: Session) -> Option<ExecResult> {
-    let sim_added: Vec<str> = []
-    let sim_freed: Vec<str> = []
+    let sim_added: Set<str> = Set.new()
+    let sim_freed: Set<str> = Set.new()
+    let lock_keys_seen: Set<str> = Set.new()
     let lock_keys: Vec<str> = []
-    let eff_keys: Vec<str> = []
-    let eff_vals: Vec<Vec<Value>> = []
+    let eff_rows: Map<str, Vec<Value>> = Map.new()
 
     let oi: u64 = 0u64
     while oi < sess.tx.ops.len() {
@@ -1394,14 +1372,9 @@ priv fn preflight_validate_and_lock(mut eng: Engine, sess: Session) -> Option<Ex
         if op.kind == .Update || op.kind == .Delete {
             let old_vals: Vec<Value> = []
             let found = false
-            let ei: u64 = 0u64
-            while ei < eff_keys.len() {
-                if eff_keys[ei] == ident {
-                    old_vals = eff_vals[ei].clone()
-                    found = true
-                    break
-                }
-                ei = ei + 1u64
+            if eff_rows.get_view(ident) is .Some(ev) {
+                old_vals = ev.to_owned()
+                found = true
             }
             if !found && op.row_id < TEMP_ROW_BASE {
                 if eng.dbs.get_view(op.db) is .Some(d) {
@@ -1422,12 +1395,10 @@ priv fn preflight_validate_and_lock(mut eng: Engine, sess: Session) -> Option<Ex
                         let ki: u64 = 0u64
                         while ki < old_keys.len() {
                             let kstr = old_keys[ki].clone()
-                            if str_vec_contains(sim_added, kstr) {
-                                str_vec_remove_first(mut sim_added, kstr)
-                            } else if !str_vec_contains(sim_freed, kstr) {
-                                sim_freed.push(kstr.clone())
+                            if !sim_added.remove(kstr) {
+                                let _ = sim_freed.insert(kstr.clone())
                             }
-                            if !str_vec_contains(lock_keys, kstr) {
+                            if lock_keys_seen.insert(kstr.clone()) {
                                 lock_keys.push(kstr)
                             }
                             ki = ki + 1u64
@@ -1441,17 +1412,15 @@ priv fn preflight_validate_and_lock(mut eng: Engine, sess: Session) -> Option<Ex
         if op.kind == .Insert || op.kind == .Update {
             if eng.dbs.get_view(op.db) is .Some(d) {
                 if d.tables.get_view(op.table) is .Some(t) {
-                    if sim_key_conflicts(t, op.db, op.table, op.vals.view_of(), sim_added.view_of(), sim_freed.view_of()) {
+                    if sim_key_conflicts(t, op.db, op.table, op.vals.view_of(), sim_added, sim_freed) {
                         return .Some(.Err { code: 1062u16, sqlstate: "23000", msg: "Duplicate entry on commit" })
                     }
                     let new_keys = row_uk_lock_keys(t, op.db, op.table, op.vals.view_of())
                     let ki: u64 = 0u64
                     while ki < new_keys.len() {
                         let kstr = new_keys[ki].clone()
-                        if !str_vec_contains(sim_added, kstr) {
-                            sim_added.push(kstr.clone())
-                        }
-                        if !str_vec_contains(lock_keys, kstr) {
+                        let _ = sim_added.insert(kstr.clone())
+                        if lock_keys_seen.insert(kstr.clone()) {
                             lock_keys.push(kstr)
                         }
                         ki = ki + 1u64
@@ -1461,37 +1430,10 @@ priv fn preflight_validate_and_lock(mut eng: Engine, sess: Session) -> Option<Ex
         }
 
         // 3. Track effective row image for later ops in this transaction.
-        if op.kind == .Insert {
-            eff_keys.push(ident)
-            eff_vals.push(op.vals.clone())
-        } else if op.kind == .Update {
-            let ei: u64 = 0u64
-            let upd = false
-            while ei < eff_keys.len() {
-                if eff_keys[ei] == ident {
-                    eff_vals[ei] = op.vals.clone()
-                    upd = true
-                    break
-                }
-                ei = ei + 1u64
-            }
-            if !upd {
-                eff_keys.push(ident)
-                eff_vals.push(op.vals.clone())
-            }
+        if op.kind == .Insert || op.kind == .Update {
+            eff_rows.insert(ident, op.vals.clone())
         } else {
-            let ei: u64 = 0u64
-            while ei < eff_keys.len() {
-                if eff_keys[ei] == ident {
-                    let last_idx = eff_keys.len() - 1u64
-                    eff_keys[ei] = eff_keys[last_idx].clone()
-                    eff_vals[ei] = eff_vals[last_idx].clone()
-                    let _ = try { let _ = eff_keys.pop()? } catch { _ => () }
-                    let _ = try { let _ = eff_vals.pop()? } catch { _ => () }
-                    break
-                }
-                ei = ei + 1u64
-            }
+            let _ = eff_rows.remove(ident)
         }
         oi = oi + 1u64
     }
@@ -7296,6 +7238,33 @@ priv fn exec_insert(
         sess.begin_tx(tid)
     }
 
+    // Precompute target column index mapping once for all rows in this INSERT
+    let col_map: Vec<Option<u64>> = []
+    if cols.len > 0u64 {
+        let ci0: u64 = 0u64
+        while ci0 < cols.len {
+            let ck = ascii_to_lower(cols[ci0])
+            let found_j: Option<u64> = .None
+            let j: u64 = 0u64
+            while j < tcols.len() {
+                if ascii_to_lower(tcols[j].name) == ck {
+                    found_j = .Some(j)
+                    break
+                }
+                j = j + 1u64
+            }
+            col_map.push(found_j)
+            ci0 = ci0 + 1u64
+        }
+    }
+
+    let tbl_page_id: u64 = if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(tbl_k) is .Some(t) { t.page_table_id } else { 0u64 }
+    } else { 0u64 }
+
+    // Build O(1) uncommitted overlay duplicate index once for the statement
+    let dup_idx = build_insert_dup_index(eng, sess, db_k, tbl_k)
+
     let ops_mark = sess.tx.ops.len()
     let affected: u64 = 0u64
     let last_id: u64 = explicit_val_last_id
@@ -7310,7 +7279,7 @@ priv fn exec_insert(
             if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
             return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
         }
-        let full_vals = build_full_insert_row(eng, sess, tcols, cols, raw_rows[ri], mut next_ai, params)
+        let full_vals = build_full_insert_row_mapped(eng, sess, tcols, col_map.view_of(), raw_rows[ri], mut next_ai, params)
         if validate_decimal_row_vals(full_vals, tcols) is .Some((dec_code, dec_msg)) {
             while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
             if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
@@ -7373,11 +7342,8 @@ priv fn exec_insert(
             return .Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout exceeded" }
         }
 
-        // Check UNIQUE / PK conflict (against both base table and uncommitted overlay)
-        let tbl_page_id: u64 = if eng.dbs.get_view(db_k) is .Some(d) {
-            if d.tables.get_view(tbl_k) is .Some(t) { t.page_table_id } else { 0u64 }
-        } else { 0u64 }
-        let dup_rid = find_duplicate_row(eng, sess, db_k, tbl_k, tcols, full_vals)
+        // Check UNIQUE / PK conflict (against both base table and uncommitted overlay in O(1))
+        let dup_rid = find_duplicate_row_indexed(eng, sess, db_k, tbl_k, full_vals, dup_idx)
         if dup_rid is .Some(existing_rid) {
             if ignore {
                 ri = ri + 1u64
@@ -7385,14 +7351,16 @@ priv fn exec_insert(
             }
             if replace {
                 let eg = if existing_rid < TEMP_ROW_BASE { eng.page_store.read_slot_gen(tbl_page_id, existing_rid) } else { 0u64 }
+                let new_op_idx = sess.tx.ops.len()
+                insert_dup_index_record(eng, db_k, tbl_k, mut dup_idx, existing_rid, full_vals.view_of(), new_op_idx)
                 sess.tx.ops.push(TxOp { kind: .Update, db: db_k.clone(), table: tbl_k.clone(), row_id: existing_rid, row_gen: eg, table_id: tbl_page_id, vals: full_vals })
                 affected = affected + 2u64
                 ri = ri + 1u64
                 continue
             }
             if on_dup.len > 0u64 {
-                // Evaluate ON DUPLICATE KEY UPDATE assignments
-                let cur_vals = get_visible_row_vals(eng, sess, db_k, tbl_k, existing_rid) ?? full_vals.clone()
+                // Evaluate ON DUPLICATE KEY UPDATE assignments using O(1) row lookup
+                let cur_vals = get_visible_row_vals_indexed(eng, sess, tbl_page_id, existing_rid, dup_idx) ?? full_vals.clone()
                 let updated_opt = apply_assignments_with_new(eng, sess, tcols, cur_vals, full_vals, on_dup, params)
                 if updated_opt is .None {
                     while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
@@ -7424,6 +7392,8 @@ priv fn exec_insert(
                     oi = oi + 1u64
                 }
                 let eg = if existing_rid < TEMP_ROW_BASE { eng.page_store.read_slot_gen(tbl_page_id, existing_rid) } else { 0u64 }
+                let new_op_idx = sess.tx.ops.len()
+                insert_dup_index_record(eng, db_k, tbl_k, mut dup_idx, existing_rid, updated.view_of(), new_op_idx)
                 sess.tx.ops.push(TxOp { kind: .Update, db: db_k.clone(), table: tbl_k.clone(), row_id: existing_rid, row_gen: eg, table_id: tbl_page_id, vals: updated })
                 affected = affected + 2u64
                 ri = ri + 1u64
@@ -7434,6 +7404,8 @@ priv fn exec_insert(
         }
 
         let temp_id = sess.tx.alloc_temp_id()
+        let new_op_idx = sess.tx.ops.len()
+        insert_dup_index_record(eng, db_k, tbl_k, mut dup_idx, temp_id, full_vals.view_of(), new_op_idx)
         sess.tx.ops.push(TxOp { kind: .Insert, db: db_k.clone(), table: tbl_k.clone(), row_id: temp_id, row_gen: 0u64, table_id: tbl_page_id, vals: full_vals })
         affected = affected + 1u64
         ri = ri + 1u64
@@ -7497,17 +7469,17 @@ priv fn row_has_decimal_overflow(vals: [Value]) -> bool {
     false
 }
 
-priv fn build_full_insert_row(
+priv fn build_full_insert_row_mapped(
     eng: Engine,
     sess: Session,
     tcols: [ColDef],
-    target_cols: [str],
+    col_map: [Option<u64>],
     in_vals: [Value],
     mut next_ai: i64,
     params: [Value],
 ) -> Vec<Value> needs { std.sys.Clock } {
-    let vals: Vec<Value> = []
-    let provided: Vec<bool> = []
+    let vals: Vec<Value> = Vec.with_capacity(tcols.len)
+    let provided: Vec<bool> = Vec.with_capacity(tcols.len)
     let ci: u64 = 0u64
     while ci < tcols.len {
         vals.push(.Null)
@@ -7515,7 +7487,7 @@ priv fn build_full_insert_row(
         ci = ci + 1u64
     }
 
-    if target_cols.len == 0u64 {
+    if col_map.len == 0u64 {
         let i: u64 = 0u64
         while i < in_vals.len && i < tcols.len {
             vals[i] = coerce_value(in_vals[i], tcols[i].ty)
@@ -7524,16 +7496,10 @@ priv fn build_full_insert_row(
         }
     } else {
         let i: u64 = 0u64
-        while i < target_cols.len && i < in_vals.len {
-            let ck = ascii_to_lower(target_cols[i])
-            let j: u64 = 0u64
-            while j < tcols.len {
-                if ascii_to_lower(tcols[j].name) == ck {
-                    vals[j] = coerce_value(in_vals[i], tcols[j].ty)
-                    provided[j] = true
-                    break
-                }
-                j = j + 1u64
+        while i < col_map.len && i < in_vals.len {
+            if col_map[i] is .Some(j) {
+                vals[j] = coerce_value(in_vals[i], tcols[j].ty)
+                provided[j] = true
             }
             i = i + 1u64
         }
@@ -7618,118 +7584,210 @@ priv fn rows_share_unique_key(t: Table, a: [Value], b: [Value]) -> bool {
     false
 }
 
+// In-statement O(1) index over uncommitted transaction overlay keys for the
+// target table of an INSERT statement, eliminating O(N^2) scans of sess.tx.ops.
+priv struct InsertDupIndex {
+    latest_op: Map<u64, u64>,
+    pk_int: Map<i64, u64>,
+    uk_map: Map<str, u64>,
+    row_pk: Map<u64, i64>,
+    row_uks: Map<u64, Vec<str>>,
+}
+
+priv fn insert_dup_index_put(mut idx: InsertDupIndex, t: Table, row_id: u64, vals: [Value], op_idx: u64) {
+    if idx.row_pk.remove(row_id) is .Some(old_pk) {
+        if idx.pk_int.lookup(old_pk) is .Some(cur_rid) {
+            if cur_rid == row_id {
+                let _ = idx.pk_int.remove(old_pk)
+            }
+        }
+    }
+    if idx.row_uks.remove(row_id) is .Some(old_uks) {
+        let oi: u64 = 0u64
+        while oi < old_uks.len() {
+            if idx.uk_map.lookup(old_uks[oi]) is .Some(cur_rid) {
+                if cur_rid == row_id {
+                    let _ = idx.uk_map.remove(old_uks[oi])
+                }
+            }
+            oi = oi + 1u64
+        }
+    }
+    idx.latest_op.insert(row_id, op_idx)
+    if t.pk_int_col is .Some(pk_ci) {
+        if pk_ci < vals.len {
+            if Value.as_i64(vals[pk_ci]) is .Some(pkv) {
+                idx.pk_int.insert(pkv, row_id)
+                idx.row_pk.insert(row_id, pkv)
+            }
+        }
+    }
+    let new_uks: Vec<str> = []
+    let ui: u64 = 0u64
+    while ui < t.indexes.len() {
+        let idx_kind = t.indexes[ui].def.kind
+        if idx_kind == .Unique || idx_kind == .Primary {
+            let covered_pk = false
+            if idx_kind == .Primary && t.indexes[ui].col_idxs.len() == 1u64 {
+                if t.pk_int_col is .Some(pk_ci) {
+                    if t.indexes[ui].col_idxs[0] == pk_ci && pk_ci < vals.len {
+                        if Value.as_i64(vals[pk_ci]).is_some() { covered_pk = true }
+                    }
+                }
+            }
+            if !covered_pk {
+                let kv = extract_key_vals(vals, t.indexes[ui].col_idxs.view_of())
+                if idx_kind == .Primary || !kv.1 {
+                    let uk = "${ui}:${encode_index_key(kv.0.view_of())}"
+                    idx.uk_map.insert(uk.clone(), row_id)
+                    new_uks.push(uk)
+                }
+            }
+        }
+        ui = ui + 1u64
+    }
+    if new_uks.len() > 0u64 {
+        idx.row_uks.insert(row_id, move new_uks)
+    }
+}
+
+priv fn insert_dup_index_record(eng: Engine, db_k: str, tbl_k: str, mut idx: InsertDupIndex, row_id: u64, vals: [Value], op_idx: u64) {
+    if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(tbl_k) is .Some(t) {
+            insert_dup_index_put(mut idx, t, row_id, vals, op_idx)
+        }
+    }
+}
+
+priv fn build_insert_dup_index(eng: Engine, sess: Session, db_k: str, tbl_k: str) -> InsertDupIndex {
+    let idx = InsertDupIndex {
+        latest_op: Map.new(),
+        pk_int: Map.new(),
+        uk_map: Map.new(),
+        row_pk: Map.new(),
+        row_uks: Map.new(),
+    }
+    if !sess.tx.active || sess.tx.ops.len() == 0u64 {
+        return idx
+    }
+    if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(tbl_k) is .Some(t) {
+            let li: u64 = 0u64
+            while li < sess.tx.ops.len() {
+                let op = sess.tx.ops[li]
+                if op.db == db_k && op.table == tbl_k {
+                    idx.latest_op.insert(op.row_id, li)
+                }
+                li = li + 1u64
+            }
+            let oi: u64 = 0u64
+            while oi < sess.tx.ops.len() {
+                let op = sess.tx.ops[oi]
+                let is_latest = if idx.latest_op.lookup(op.row_id) is .Some(last_i) { last_i == oi } else { false }
+                if is_latest && (op.kind == .Insert || op.kind == .Update) && op.db == db_k && op.table == tbl_k {
+                    insert_dup_index_put(mut idx, t, op.row_id, op.vals.view_of(), oi)
+                }
+                oi = oi + 1u64
+            }
+        }
+    }
+    idx
+}
+
 // A base-table key hit is not a real conflict when this transaction's overlay deletes
 // the row (freed key) or updates it to an image no longer sharing the key.
-priv fn base_hit_still_conflicts(sess: Session, db_k: str, tbl_k: str, t: Table, rid: u64, vals: [Value]) -> bool {
+priv fn base_hit_still_conflicts_indexed(sess: Session, t: Table, rid: u64, vals: [Value], dup_idx: InsertDupIndex) -> bool {
     if sess.tx.active {
-        let li = sess.tx.ops.len()
-        while li > 0u64 {
-            let idx = li - 1u64
+        if dup_idx.latest_op.lookup(rid) is .Some(idx) {
             let op = sess.tx.ops[idx]
-            if op.db == db_k && op.table == tbl_k && op.row_id == rid {
-                if op.kind == .Delete { return false }
-                if op.kind == .Update { return rows_share_unique_key(t, vals, op.vals.view_of()) }
-                return true
-            }
-            li = idx
+            if op.kind == .Delete { return false }
+            if op.kind == .Update { return rows_share_unique_key(t, vals, op.vals.view_of()) }
+            return true
         }
     }
     true
 }
 
-priv fn find_duplicate_row(
+priv fn find_duplicate_row_indexed(
     eng: Engine,
     sess: Session,
     db_k: str,
     tbl_k: str,
-    tcols: [ColDef],
     vals: [Value],
+    dup_idx: InsertDupIndex,
 ) -> Option<u64> {
     if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
-            // Fast check via PK int index
+            // Fast check via PK int index (base table + uncommitted overlay)
             if t.pk_int_col is .Some(pk_ci) {
-                if Value.as_i64(vals[pk_ci]) is .Some(pkv) {
-                    if t.pk_int_idx.lookup(pkv) is .Some(rid) {
-                        if base_hit_still_conflicts(sess, db_k, tbl_k, t, rid, vals) {
+                if pk_ci < vals.len {
+                    if Value.as_i64(vals[pk_ci]) is .Some(pkv) {
+                        if t.pk_int_idx.lookup(pkv) is .Some(rid) {
+                            if base_hit_still_conflicts_indexed(sess, t, rid, vals, dup_idx) {
+                                return .Some(rid)
+                            }
+                        }
+                        if dup_idx.pk_int.lookup(pkv) is .Some(rid) {
                             return .Some(rid)
                         }
                     }
                 }
             }
-            // Check unique indexes
+            // Check unique indexes (base table + uncommitted overlay)
             let ii: u64 = 0u64
             while ii < t.indexes.len() {
-                if t.indexes[ii].def.kind == .Unique || t.indexes[ii].def.kind == .Primary {
-                    let kv = extract_key_vals(vals, t.indexes[ii].col_idxs.view_of())
-                    if !kv.1 {
-                        let key = encode_index_key(kv.0.view_of())
-                        if t.indexes[ii].entries.get_view(key) is .Some(rids) {
-                            let ri2: u64 = 0u64
-                            while ri2 < rids.len() {
-                                if base_hit_still_conflicts(sess, db_k, tbl_k, t, rids[ri2], vals) {
-                                    return .Some(rids[ri2])
+                let idx_kind = t.indexes[ii].def.kind
+                if idx_kind == .Unique || idx_kind == .Primary {
+                    let covered_pk = false
+                    if idx_kind == .Primary && t.indexes[ii].col_idxs.len() == 1u64 {
+                        if t.pk_int_col is .Some(pk_ci) {
+                            if t.indexes[ii].col_idxs[0] == pk_ci && pk_ci < vals.len {
+                                if Value.as_i64(vals[pk_ci]).is_some() { covered_pk = true }
+                            }
+                        }
+                    }
+                    if !covered_pk {
+                        let kv = extract_key_vals(vals, t.indexes[ii].col_idxs.view_of())
+                        if idx_kind == .Primary || !kv.1 {
+                            let key = encode_index_key(kv.0.view_of())
+                            if t.indexes[ii].entries.get_view(key) is .Some(rids) {
+                                let ri2: u64 = 0u64
+                                while ri2 < rids.len() {
+                                    if base_hit_still_conflicts_indexed(sess, t, rids[ri2], vals, dup_idx) {
+                                        return .Some(rids[ri2])
+                                    }
+                                    ri2 = ri2 + 1u64
                                 }
-                                ri2 = ri2 + 1u64
+                            }
+                            let uk = "${ii}:${key}"
+                            if dup_idx.uk_map.lookup(uk) is .Some(rid) {
+                                return .Some(rid)
                             }
                         }
                     }
                 }
                 ii = ii + 1u64
             }
-            // Also check uncommitted tx inserts/updates for same table using LATEST op per row_id
-            // (so superseded updates and deleted rows cannot match obsolete keys).
-            if sess.tx.active {
-                let latest_idx: Map<u64, u64> = Map.new()
-                let li: u64 = 0u64
-                while li < sess.tx.ops.len() {
-                    let op = sess.tx.ops[li]
-                    if op.db == db_k && op.table == tbl_k {
-                        latest_idx.insert(op.row_id, li)
-                    }
-                    li = li + 1u64
-                }
-                let oi: u64 = 0u64
-                while oi < sess.tx.ops.len() {
-                    let op = sess.tx.ops[oi]
-                    let is_latest = if latest_idx.get_view(op.row_id) is .Some(last_i) { last_i == oi } else { false }
-                    if is_latest && (op.kind == .Insert || op.kind == .Update) && op.db == db_k && op.table == tbl_k {
-                        if t.pk_int_col is .Some(pk_ci) {
-                            if !Value.is_null(vals[pk_ci]) && Value.cmp(vals[pk_ci], op.vals[pk_ci]) == Ordering.Equal {
-                                return .Some(op.row_id)
-                            }
-                        }
-                        let ui: u64 = 0u64
-                        while ui < t.indexes.len() {
-                            let idx_kind = t.indexes[ui].def.kind
-                            if idx_kind == .Unique || idx_kind == .Primary {
-                                let kv_new = extract_key_vals(vals, t.indexes[ui].col_idxs.view_of())
-                                if idx_kind == .Primary || !kv_new.1 {
-                                    let kv_op = extract_key_vals(op.vals.view_of(), t.indexes[ui].col_idxs.view_of())
-                                    if idx_kind == .Primary || !kv_op.1 {
-                                        if encode_index_key(kv_new.0.view_of()) == encode_index_key(kv_op.0.view_of()) {
-                                            return .Some(op.row_id)
-                                        }
-                                    }
-                                }
-                            }
-                            ui = ui + 1u64
-                        }
-                    }
-                    oi = oi + 1u64
-                }
-            }
         }
     }
     .None
 }
 
-priv fn get_visible_row_vals(eng: Engine, sess: Session, db_k: str, tbl_k: str, target_rid: u64) -> Option<Vec<Value>> needs { std.sys.Clock } {
-    if scan_table_visible(eng, sess, db_k, tbl_k) is .Some((_, lrows)) {
-        let i: u64 = 0u64
-        while i < lrows.len() {
-            if lrows[i].row_id == target_rid { return .Some(lrows[i].vals.clone()) }
-            i = i + 1u64
+priv fn get_visible_row_vals_indexed(eng: Engine, sess: Session, tbl_page_id: u64, target_rid: u64, dup_idx: InsertDupIndex) -> Option<Vec<Value>> {
+    if sess.tx.active {
+        if dup_idx.latest_op.lookup(target_rid) is .Some(op_i) {
+            let op = sess.tx.ops[op_i]
+            if op.kind == .Insert || op.kind == .Update {
+                return .Some(op.vals.clone())
+            }
+            return .None
+        }
+    }
+    if target_rid < TEMP_ROW_BASE {
+        if eng.page_store.read_slot(tbl_page_id, target_rid) is .Some(rs) {
+            if rs.alive {
+                return .Some(rs.vals)
+            }
         }
     }
     .None
@@ -10150,5 +10208,64 @@ test "hash equi-join exactness and top-k bounded sort parity" {
         // self-join with distinct aliases remains exact
         let r7 = execute_sql(mut eng, mut sa, "SELECT x.id, y.id FROM ja x JOIN ja y ON x.id = y.id ORDER BY x.id", [])
         assert r7 is .Rows { rows, .. } && rows.len() == 4u64
+    }
+}
+
+test "bulk multi-row insert indexed duplicate overlay, ODKU key move, REPLACE, IGNORE, and delete-reinsert" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_bulkinsert", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE bi (id INT PRIMARY KEY, code VARCHAR(32) UNIQUE, amt DECIMAL(12,2))", []) is .Ok { .. }
+
+        // 1. Multi-row bulk INSERT (500 rows in one statement)
+        let sql = "INSERT INTO bi (id, code, amt) VALUES "
+        let i: i64 = 1
+        while i <= 500 {
+            if i > 1 { sql = "${sql}," }
+            sql = "${sql}(${i},'C${i}',1.50)"
+            i = i + 1
+        }
+        assert execute_sql(mut eng, mut sa, sql, []) is .Ok { affected_rows, .. } && affected_rows == 500u64
+        let c1 = execute_sql(mut eng, mut sa, "SELECT COUNT(*), SUM(amt) FROM bi", [])
+        assert c1 is .Rows { rows, .. } && rows[0][0] == .Int(500) && Value.to_text(rows[0][1]) == "750.00"
+
+        // 2. Intra-statement ON DUPLICATE KEY UPDATE freeing old UNIQUE key for a later row in the same statement
+        assert execute_sql(
+            mut eng,
+            mut sa,
+            "INSERT INTO bi (id, code, amt) VALUES (1001,'U_A',10.00),(1001,'U_B',20.00),(1002,'U_A',30.00) ON DUPLICATE KEY UPDATE code = VALUES(code), amt = VALUES(amt)",
+            [],
+        ) is .Ok { .. }
+        let r_odku = execute_sql(mut eng, mut sa, "SELECT id, code, amt FROM bi WHERE id IN (1001, 1002) ORDER BY id", [])
+        assert r_odku is .Rows { rows, .. } && rows.len() == 2u64
+        if r_odku is .Rows { rows, .. } {
+            assert rows[0][0] == .Int(1001) && rows[0][1] == .Text("U_B") && Value.to_text(rows[0][2]) == "20.00"
+            assert rows[1][0] == .Int(1002) && rows[1][1] == .Text("U_A") && Value.to_text(rows[1][2]) == "30.00"
+        }
+
+        // 3. Intra-statement duplicate on newly updated UNIQUE key must still reject without ODKU/IGNORE
+        let r_dup = execute_sql(mut eng, mut sa, "INSERT INTO bi (id, code, amt) VALUES (1003,'U_X',1.00),(1004,'U_X',2.00)", [])
+        assert r_dup is .Err { code, .. } && code == 1062u16
+
+        // 4. INSERT IGNORE skips both base-table and intra-statement duplicates
+        assert execute_sql(mut eng, mut sa, "INSERT IGNORE INTO bi (id, code, amt) VALUES (1,'C_DUP',1.00),(1005,'U_Z',5.00),(1006,'U_Z',6.00)", []) is .Ok { affected_rows, .. } && affected_rows == 1u64
+
+        // 5. REPLACE INTO updates existing row and frees its old unique key for a later row
+        assert execute_sql(mut eng, mut sa, "REPLACE INTO bi (id, code, amt) VALUES (1005,'U_Z2',7.00),(1007,'U_Z',8.00)", []) is .Ok { .. }
+        let r_rep = execute_sql(mut eng, mut sa, "SELECT id, code, amt FROM bi WHERE id IN (1005, 1007) ORDER BY id", [])
+        assert r_rep is .Rows { rows, .. } && rows.len() == 2u64
+        if r_rep is .Rows { rows, .. } {
+            assert rows[0][1] == .Text("U_Z2") && Value.to_text(rows[0][2]) == "7.00"
+            assert rows[1][1] == .Text("U_Z") && Value.to_text(rows[1][2]) == "8.00"
+        }
+
+        // 6. Explicit tx: DELETE base rows then multi-row INSERT reusing their PK and UNIQUE keys
+        assert execute_sql(mut eng, mut sa, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "DELETE FROM bi WHERE id IN (1, 2, 3)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO bi (id, code, amt) VALUES (1,'C1',10.00),(2,'C2',20.00),(3,'C3',30.00)", []) is .Ok { affected_rows, .. } && affected_rows == 3u64
+        assert execute_sql(mut eng, mut sa, "COMMIT", []) is .Ok { .. }
+        let r_re = execute_sql(mut eng, mut sa, "SELECT SUM(amt) FROM bi WHERE id IN (1, 2, 3)", [])
+        assert r_re is .Rows { rows, .. } && Value.to_text(rows[0][0]) == "60.00"
     }
 }
