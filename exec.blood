@@ -6670,7 +6670,66 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
 
 // ─── SHOW statements ──────────────────────────────────────────────────────────
 
-priv fn exec_show(eng: Engine, sess: Session, what: str, target: str) -> ExecResult {
+priv fn read_rss_bytes() -> u64 needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read("/proc/self/status")? } catch { _ => return 0u64 }
+    // scan for "VmRSS:" then read the kB figure
+    let i: u64 = 0u64
+    while i + 6u64 < data.len() {
+        if data[i] == 86u8 && data[i + 1u64] == 109u8 && data[i + 2u64] == 82u8 && data[i + 3u64] == 83u8 && data[i + 4u64] == 83u8 {
+            let j = i + 5u64
+            while j < data.len() && (data[j] == 58u8 || data[j] == 32u8 || data[j] == 9u8) { j = j + 1u64 }
+            let num: u64 = 0u64
+            while j < data.len() && data[j] >= 48u8 && data[j] <= 57u8 {
+                num = num * 10u64 + (data[j] - 48u8).to_u64()
+                j = j + 1u64
+            }
+            return num * 1024u64
+        }
+        i = i + 1u64
+    }
+    0u64
+}
+
+priv fn exec_show(eng: Engine, sess: Session, what: str, target: str) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
+    if what == "STATUS" {
+        let rows: Vec<Vec<Value>> = []
+        let rss = read_rss_bytes()
+        let uptime_s = if eng.started_ns > 0u64 { (std.sys.Clock.now() - eng.started_ns) / 1_000_000_000u64 } else { 0u64 }
+        let wal_sz = eng.checkpoint_wal_bytes + eng.wal_bytes_since_checkpoint
+        let ck_total = if eng.next_checkpoint_id > 1u64 { eng.next_checkpoint_id - 1u64 } else { 0u64 }
+        let ck_prog = if eng.checkpoint_in_progress { 1u64 } else { 0u64 }
+        let pairs: Vec<(str, u64)> = [
+            ("Uptime", uptime_s),
+            ("Threads_connected", eng.active_connections),
+            ("Connections", eng.total_connections),
+            ("Questions", eng.total_queries),
+            ("Memory_rss_bytes", rss),
+            ("Wal_bytes", wal_sz),
+            ("Wal_bytes_since_checkpoint", eng.wal_bytes_since_checkpoint),
+            ("Wal_frames_since_checkpoint", eng.wal_frames_since_checkpoint),
+            ("Checkpoints_total", ck_total),
+            ("Checkpoint_in_progress", ck_prog),
+            ("Last_snapshot_bytes", eng.last_snapshot_bytes),
+            ("Last_snapshot_live_rows", eng.last_snapshot_live_rows),
+        ]
+        let pi: u64 = 0u64
+        while pi < pairs.len() {
+            let (nm, vl) = pairs[pi]
+            rows.push([.Text(nm.clone()), .Text("${vl}")])
+            pi = pi + 1u64
+        }
+        return .Rows { cols: [ResultCol { name: "Variable_name", table: "", col_type: .Varchar }, ResultCol { name: "Value", table: "", col_type: .Varchar }], rows }
+    }
+    if what == "VARIABLES" {
+        let rows: Vec<Vec<Value>> = []
+        rows.push([.Text("version"), .Text("0.2-blooddb")])
+        rows.push([.Text("wait_timeout"), .Text("${eng.cfg_wait_timeout_ms / 1000u64}")])
+        rows.push([.Text("max_allowed_packet"), .Text("${eng.cfg_max_packet}")])
+        rows.push([.Text("autocommit"), .Text(if sess.autocommit { "ON" } else { "OFF" })])
+        rows.push([.Text("transaction_isolation"), .Text(sess.isolation_level.clone())])
+        rows.push([.Text("sync_wal"), .Text(if eng.no_fsync { "OFF" } else { "ON" })])
+        return .Rows { cols: [ResultCol { name: "Variable_name", table: "", col_type: .Varchar }, ResultCol { name: "Value", table: "", col_type: .Varchar }], rows }
+    }
     if what == "DATABASES" {
         let rows: Vec<Vec<Value>> = []
         let keys = eng.dbs.keys_view()

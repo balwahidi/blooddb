@@ -101,6 +101,9 @@ pub fn main() fails { std.sys.IoError } {
         let wal_path = eng.wal_path.clone()
         eng.defer_wal_flush = true
 
+        eng.started_ns = std.sys.Clock.now()
+        eng.cfg_wait_timeout_ms = wait_timeout_ms
+        eng.cfg_max_packet = max_packet
         let eng_shared = std.sync.Shared.new_mutex(move eng)
         defer std.sync.Shared.release_mutex_with(move eng_shared) { move e => e.release() }
         let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), port)
