@@ -987,7 +987,7 @@ pub fn handle_mysql_client(
                 execute_sql(mut eng, mut sess, "USE `$db_name`", [])
             }
             cb.autocommit = sess.autocommit
-            let _ = queue_exec_result(mut cb, next_seq(seq), sess.current_db, res, sess.tx.active, false, false)
+            let _ = queue_exec_result(mut cb, next_seq(seq), sess.current_db, res, sess.tx.active, false, false).0
             if !flush_tx(fd, mut cb) { break }
         } else if cmd == COM_QUERY {
             let sql_raw = std.text.from_utf8_slice(payload.view_of()[1u64..payload.len()]) ?? ""
@@ -1003,8 +1003,12 @@ pub fn handle_mysql_client(
                     let res = exec_with_lock_retry(eng_shared, gc_sink, mut cb, mut sess, stmts[si], [])
                     let is_err = res is .Err { .. }
                     cb.autocommit = sess.autocommit
-                    cur_seq = queue_exec_result(mut cb, cur_seq, sess.current_db, res, sess.tx.active, more && !is_err, false)
-                    if is_err { break }
+                    let (next_cur, emitted_err) = queue_exec_result(mut cb, cur_seq, sess.current_db, res, sess.tx.active, more && !is_err, false)
+                    cur_seq = next_cur
+                    // Stop the batch on ANY emitted error packet (including the
+                    // zero-column fail-closed guard): no subsequent statements
+                    // execute or commit, and no extra reply packets are sent.
+                    if is_err || emitted_err { break }
                     si = si + 1u64
                 }
             }
@@ -1059,7 +1063,7 @@ pub fn handle_mysql_client(
                     let params = decode_binary_params(payload.view_of(), pcount)
                     let res = exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, ps_stmt, ps_sql, params.view_of())
                     cb.autocommit = sess.autocommit
-                    let _ = queue_exec_result(mut cb, next_seq(seq), sess.current_db, res, sess.tx.active, false, true)
+                    let _ = queue_exec_result(mut cb, next_seq(seq), sess.current_db, res, sess.tx.active, false, true).0
                 } else {
                     let err = build_err_packet(1243u16, "HY000", "Unknown prepared statement handler ($sid)")
                     queue_packet(mut cb, next_seq(seq), err.view_of())
@@ -1685,6 +1689,9 @@ priv fn run_decoupled_checkpoint(
     }
 }
 
+// Returns (next_seq, emitted_error). emitted_error is true whenever an error
+// packet was queued, so multi-statement batches stop immediately instead of
+// executing/committing subsequent statements after a failure.
 priv fn queue_exec_result(
     mut cb: ConnBuf,
     seq: u8,
@@ -1693,24 +1700,32 @@ priv fn queue_exec_result(
     in_tx: bool,
     more_results: bool,
     binary: bool,
-) -> u8 {
+) -> (u8, bool) {
     match res {
         .Ok { affected_rows, last_insert_id, .. } => {
             let ok = build_ok_packet(affected_rows, last_insert_id, in_tx, more_results, false, cb.autocommit)
             queue_packet(mut cb, seq, ok.view_of())
-            next_seq(seq)
+            (next_seq(seq), false)
         }
         .Rows { cols, rows } => {
-            if binary {
-                queue_binary_resultset(mut cb, seq, db, cols.view_of(), rows.view_of(), in_tx)
+            if cols.len() == 0u64 {
+                // A zero-column result set would encode as a single 0x00 column-count
+                // packet, which clients parse as an OK packet, desyncing the connection.
+                // Wildcard headers are schema-derived so this should be unreachable;
+                // fail closed with an explicit error instead of corrupting the wire.
+                let err = build_err_packet(1021u16, "HY000", "Internal error: zero-column result set")
+                queue_packet(mut cb, seq, err.view_of())
+                (next_seq(seq), true)
+            } else if binary {
+                (queue_binary_resultset(mut cb, seq, db, cols.view_of(), rows.view_of(), in_tx), false)
             } else {
-                queue_text_resultset(mut cb, seq, db, cols.view_of(), rows.view_of(), in_tx, more_results)
+                (queue_text_resultset(mut cb, seq, db, cols.view_of(), rows.view_of(), in_tx, more_results), false)
             }
         }
         .Err { code, sqlstate, msg } => {
             let err = build_err_packet(code, sqlstate, msg)
             queue_packet(mut cb, seq, err.view_of())
-            next_seq(seq)
+            (next_seq(seq), true)
         }
     }
 }

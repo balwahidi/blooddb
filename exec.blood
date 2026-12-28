@@ -267,6 +267,26 @@ priv fn take_pending_text(mut sess: Session, key: str) -> Option<str> {
     .None
 }
 
+// WHERE/HAVING/ON predicates have no error channel: an arithmetic overflow
+// yields the decimal sentinel deep inside scan loops that return rows, not
+// Results. Filtering on it would silently drop rows, so filter sites funnel
+// through here: the sentinel is never truthy, and a pending-overflow marker
+// is recorded on the session (same channel as trigger pending state) for the
+// statement-level boundary to surface as error 1690.
+priv fn where_truthy(mut sess: Session, v: Value) -> bool {
+    if v is .Dec(d) && Decimal.is_overflow(d) {
+        sess.where_overflow = true
+        return false
+    }
+    Value.is_truthy(v)
+}
+
+priv fn take_where_overflow(mut sess: Session) -> bool {
+    let r = sess.where_overflow
+    sess.where_overflow = false
+    r
+}
+
 priv fn trigger_event_sql_name(event: TriggerEvent) -> str {
     match event {
         .Insert => "INSERT",
@@ -1028,7 +1048,11 @@ pub fn execute_stmt(
         .Describe { table, .. } => exec_show(eng, sess, "COLUMNS", table),
 
         .Select(sel) => {
+            let _ = take_where_overflow(mut sess)
             let sr = exec_select(mut eng, mut sess, sel, params)
+            if take_where_overflow(mut sess) {
+                return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+            }
             if sr is .Rows { rows, .. } {
                 let ri: u64 = 0u64
                 while ri < rows.len() {
@@ -1606,6 +1630,15 @@ pub fn apply_single_set_var(
 ) -> Result<bool, ExecResult> needs { std.sys.Clock } {
     let empty = EvalRow.empty()
     let v = eval_expr(eng, sess, it.expr, empty, params)
+    // an overflowing expression is an error at assignment time (1690), not a
+    // stored sentinel that only fails later when the variable is read
+    if v is .Dec(svd) && Decimal.is_overflow(svd) {
+        return .Err(.Err {
+            code: 1690u16,
+            sqlstate: "22003",
+            msg: "DECIMAL value is out of range in arithmetic",
+        })
+    }
     let low = ascii_to_lower(it.name)
     if it.is_user {
         sess.user_vars.insert(low, move v)
@@ -2435,6 +2468,10 @@ priv fn try_indexed_scan(
                         }
                         if !(is_text_col && is_num_val) {
                             let lookup_val = coerce_value(val, t.cols[ci].ty)
+                            // an overflow sentinel must never become an index probe key:
+                            // the lookup would silently miss every row, hiding the pending
+                            // 1690. Bail to full evaluation, which surfaces the error.
+                            if lookup_val is .Dec(ovd) && Decimal.is_overflow(ovd) { return .None }
                             if t.lookup_by_col(ci, lookup_val) is .Some(rids) {
                                 let out: Vec<LiveRow> = []
                                 let i: u64 = 0u64
@@ -2656,12 +2693,14 @@ pub fn eval_expr(
             let v = eval_expr(eng, sess, expr, row, params)
             match op {
                 .Not => {
-                    if Value.is_null(v) { .Null } else { .Int(if Value.is_truthy(v) { 0 } else { 1 }) }
+                    if Value.is_null(v) { .Null }
+                    else if v is .Dec(nd) && Decimal.is_overflow(nd) { v }
+                    else { .Int(if Value.is_truthy(v) { 0 } else { 1 }) }
                 }
                 .Neg => {
                     match v {
                         .Null => .Null,
-                        .Int(n) => .Int(0 - n),
+                        .Int(n) => int_or_overflow(checked_neg_int(n)),
                         .Dec(d) => .Dec(Decimal.neg(d)),
                         .Float(f) => .Float(0.0 - f),
                         _ => {
@@ -2678,16 +2717,20 @@ pub fn eval_expr(
         .Binary { op, left, right } => {
             if op == .And {
                 let lv = eval_expr(eng, sess, left, row, params)
+                if lv is .Dec(ad) && Decimal.is_overflow(ad) { return lv }
                 if !Value.is_null(lv) && !Value.is_truthy(lv) { return .Int(0) }
                 let rv = eval_expr(eng, sess, right, row, params)
+                if rv is .Dec(bd) && Decimal.is_overflow(bd) { return rv }
                 if !Value.is_null(rv) && !Value.is_truthy(rv) { return .Int(0) }
                 if Value.is_null(lv) || Value.is_null(rv) { return .Null }
                 return .Int(1)
             }
             if op == .Or {
                 let lv = eval_expr(eng, sess, left, row, params)
+                if lv is .Dec(ad) && Decimal.is_overflow(ad) { return lv }
                 if !Value.is_null(lv) && Value.is_truthy(lv) { return .Int(1) }
                 let rv = eval_expr(eng, sess, right, row, params)
+                if rv is .Dec(bd) && Decimal.is_overflow(bd) { return rv }
                 if !Value.is_null(rv) && Value.is_truthy(rv) { return .Int(1) }
                 if Value.is_null(lv) || Value.is_null(rv) { return .Null }
                 return .Int(0)
@@ -2746,7 +2789,8 @@ pub fn eval_expr(
         .InSubquery { expr, query, negated } => {
             let v = eval_expr(eng, sess, expr, row, params)
             if Value.is_null(v) { return .Null }
-            let sub_rows = eval_subquery_rows(eng, sess, query, row, params)
+            let (sub_rows, pred_ovf, out_ovf) = eval_subquery_rows(eng, sess, query, row, params)
+            if pred_ovf || out_ovf { return .Dec(Decimal.overflow()) }
             let matched = false
             let i: u64 = 0u64
             while i < sub_rows.len() {
@@ -2759,12 +2803,14 @@ pub fn eval_expr(
             .Int(if negated { if matched { 0 } else { 1 } } else { if matched { 1 } else { 0 } })
         }
         .Exists { query, negated } => {
-            let sub_rows = eval_subquery_rows(eng, sess, query, row, params)
+            let (sub_rows, pred_ovf, _) = eval_subquery_rows(eng, sess, query, row, params)
+            if pred_ovf { return .Dec(Decimal.overflow()) }
             let has = sub_rows.len() > 0u64
             .Int(if negated { if has { 0 } else { 1 } } else { if has { 1 } else { 0 } })
         }
         .Subquery(sub) => {
-            let sub_rows = eval_subquery_rows(eng, sess, sub, row, params)
+            let (sub_rows, pred_ovf, out_ovf) = eval_subquery_rows(eng, sess, sub, row, params)
+            if pred_ovf || out_ovf { return .Dec(Decimal.overflow()) }
             if sub_rows.len() > 0u64 && sub_rows[0].len() > 0u64 {
                 sub_rows[0][0].clone()
             } else {
@@ -2850,10 +2896,25 @@ priv fn eval_subquery_rows(
     sub: SelectStmt,
     outer_row: EvalRow,
     params: [Value],
-) -> Vec<Vec<Value>> needs { std.sys.Clock } {
-    // Evaluate read-only subquery (supports correlated outer columns via outer_row)
-    let (_, rows) = run_select_readonly(eng, sess, sub, outer_row, params)
-    rows
+) -> (Vec<Vec<Value>>, bool, bool) needs { std.sys.Clock } {
+    // Evaluate read-only subquery (supports correlated outer columns via outer_row).
+    // The subquery runs against a cloned session; its WHERE/HAVING overflow marker
+    // (and any sentinel reaching its output rows) must propagate to the caller as
+    // an error, never collapse into a boolean subquery result.
+    let sub_sess = sess.clone()
+    // never leak outer predicate state into the subquery evaluation
+    sub_sess.where_overflow = false
+    let (_, rows) = run_select_readonly(eng, mut sub_sess, sub, outer_row, params)
+    // predicate/HAVING overflow only: EXISTS tests row existence and must not
+    // reject unused projected values, so callers decide which kind matters
+    let pred_ovf = sub_sess.where_overflow
+    let out_ovf = false
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        if row_has_decimal_overflow(rows[ri]) { out_ovf = true; break }
+        ri = ri + 1u64
+    }
+    (rows, pred_ovf, out_ovf)
 }
 
 // coerce_value is defined in value.blood
@@ -2869,6 +2930,26 @@ struct LockTarget {
 struct JoinedRow {
     eval_row: EvalRow,
     targets: Vec<LockTarget>,
+}
+
+// Rows produced by evaluating a table factor or join, together with the exact
+// (col_names, qual_names) shape every row carries. The shape is known even when
+// rows is empty, so wildcard result headers never depend on a sample row and
+// outer joins can null-pad an empty side with its exact schema columns.
+struct ShapedRows {
+    rows: Vec<JoinedRow>,
+    col_names: Vec<str>,
+    col_quals: Vec<str>,
+}
+
+priv fn concat_shape(a_names: [str], a_quals: [str], b_names: [str], b_quals: [str]) -> (Vec<str>, Vec<str>) {
+    let names: Vec<str> = []
+    let quals: Vec<str> = []
+    let i: u64 = 0u64
+    while i < a_names.len { names.push(a_names[i].clone()); quals.push(a_quals[i].clone()); i = i + 1u64 }
+    let j: u64 = 0u64
+    while j < b_names.len { names.push(b_names[j].clone()); quals.push(b_quals[j].clone()); j = j + 1u64 }
+    (names, quals)
 }
 
 priv fn exec_select(
@@ -2912,8 +2993,15 @@ priv fn exec_select(
             }
         }
     }
-    let (cols, jrows) = run_select_joined(eng, sess, sel, EvalRow.empty(), params)
+    let (cols, jrows) = run_select_joined(eng, mut sess, sel, EvalRow.empty(), params)
     sess.tx_current_read = prev_cr
+
+    // Overflow in the predicate must error BEFORE any row lock is acquired:
+    // a failed locking read that already held locks would block concurrent
+    // writers for the rest of the transaction.
+    if take_where_overflow(mut sess) {
+        return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+    }
 
     let kept_rows: Vec<Vec<Value>> = []
     if needs_lock {
@@ -3249,6 +3337,9 @@ priv fn fast_group_plan(sel: SelectStmt, t: Table, tbl_k: str, alias: str, param
 
 // Evaluate the small deterministic predicate subset needed by reporting scans without
 // materializing a joined row. Unsupported expressions return None and use the general path.
+priv fn fast_dec_ovf(lv: Value, rv: Value) -> bool {
+    (lv is .Dec(ld) && Decimal.is_overflow(ld)) || (rv is .Dec(rd) && Decimal.is_overflow(rd))
+}
 priv fn fast_eval_simple_expr(
     e: Expr,
     t: Table,
@@ -3269,11 +3360,15 @@ priv fn fast_eval_simple_expr(
         .Unary { op, expr } => {
             if fast_eval_simple_expr(expr, t, tbl_k, alias, vals, sess, params) is .Some(v) {
                 match op {
-                    .Not => .Some(if Value.is_null(v) { .Null } else { .Int(if Value.is_truthy(v) { 0 } else { 1 }) }),
+                    .Not => {
+                        if Value.is_null(v) { .Some(.Null) }
+                        else if v is .Dec(nd) && Decimal.is_overflow(nd) { .Some(v) }
+                        else { .Some(.Int(if Value.is_truthy(v) { 0 } else { 1 })) }
+                    }
                     .Neg => match v {
                         .Null => .Some(.Null),
-                        .Int(n) => .Some(.Int(0 - n)),
-                        .Dec(d) => .Some(.Dec(Decimal { val: 0 - d.val, scale: d.scale })),
+                        .Int(n) => .Some(int_or_overflow(checked_neg_int(n))),
+                        .Dec(d) => .Some(.Dec(Decimal.neg(d))),
                         .Float(f) => .Some(.Float(0.0 - f)),
                         _ => .None,
                     },
@@ -3282,38 +3377,42 @@ priv fn fast_eval_simple_expr(
             } else { .None }
         }
         .Binary { op, left, right } => {
+            // short-circuit AND/OR exactly like eval_expr: the right side is
+            // only evaluated when the left side does not decide the result
+            if op == .And || op == .Or {
+                if fast_eval_simple_expr(left, t, tbl_k, alias, vals, sess, params) is .Some(lv) {
+                    if lv is .Dec(ld) && Decimal.is_overflow(ld) { return .Some(lv) }
+                    let l_null = Value.is_null(lv)
+                    let l_truth = Value.is_truthy(lv)
+                    if op == .And && !l_null && !l_truth { return .Some(.Int(0)) }
+                    if op == .Or && !l_null && l_truth { return .Some(.Int(1)) }
+                    if fast_eval_simple_expr(right, t, tbl_k, alias, vals, sess, params) is .Some(rv) {
+                        if rv is .Dec(rd) && Decimal.is_overflow(rd) { return .Some(rv) }
+                        let r_null = Value.is_null(rv)
+                        let r_truth = Value.is_truthy(rv)
+                        if op == .And {
+                            if !r_null && !r_truth { return .Some(.Int(0)) }
+                            if l_null || r_null { return .Some(.Null) }
+                            return .Some(.Int(1))
+                        }
+                        if !r_null && r_truth { return .Some(.Int(1)) }
+                        if l_null || r_null { return .Some(.Null) }
+                        return .Some(.Int(0))
+                    }
+                    return .None
+                }
+                return .None
+            }
             if fast_eval_simple_expr(left, t, tbl_k, alias, vals, sess, params) is .Some(lv) {
                 if fast_eval_simple_expr(right, t, tbl_k, alias, vals, sess, params) is .Some(rv) {
                     match op {
-                        .NullSafeEq => .Some(.Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 })),
-                        .Eq => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) }),
-                        .Neq => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) }),
-                        .Lt => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) }),
-                        .Le => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) }),
-                        .Gt => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) }),
-                        .Ge => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) }),
-                        .And => {
-                            let l_null = Value.is_null(lv)
-                            let r_null = Value.is_null(rv)
-                            if (!l_null && !Value.is_truthy(lv)) || (!r_null && !Value.is_truthy(rv)) {
-                                .Some(.Int(0))
-                            } else if l_null || r_null {
-                                .Some(.Null)
-                            } else {
-                                .Some(.Int(1))
-                            }
-                        }
-                        .Or => {
-                            let l_null = Value.is_null(lv)
-                            let r_null = Value.is_null(rv)
-                            if (!l_null && Value.is_truthy(lv)) || (!r_null && Value.is_truthy(rv)) {
-                                .Some(.Int(1))
-                            } else if l_null || r_null {
-                                .Some(.Null)
-                            } else {
-                                .Some(.Int(0))
-                            }
-                        }
+                        .NullSafeEq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(.Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 })) },
+                        .Eq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) }) },
+                        .Neq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) }) },
+                        .Lt => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) }) },
+                        .Le => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) }) },
+                        .Gt => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) }) },
+                        .Ge => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) }) },
                         .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor => .Some(eval_arith(op, lv, rv)),
                         _ => .None,
                     }
@@ -3371,7 +3470,16 @@ priv fn fast_eval_simple_expr(
         }
         .Cast { expr, target } => {
             if fast_eval_simple_expr(expr, t, tbl_k, alias, vals, sess, params) is .Some(v) {
-                .Some(coerce_value(v, target))
+                if Value.is_null(v) { return .Some(.Null) }
+                let cv = coerce_value(v, target)
+                // match eval_expr: a decimal CAST result exceeding the declared
+                // precision is the overflow sentinel (surfaced as 1690), not a value
+                if cv is .Dec(d) && !Decimal.is_overflow(d) {
+                    if target is .Decimal { prec, .. } {
+                        if Decimal.exceeds_precision(d, prec) { return .Some(.Dec(Decimal.overflow())) }
+                    }
+                }
+                .Some(cv)
             } else { .None }
         }
         .Func { name, args, .. } => {
@@ -3442,17 +3550,1350 @@ priv fn fast_agg_result(spec: FastAggSpec, st: FastAggState) -> Value {
 
 priv fn fast_group_key_match(a: [Value], b: [Value]) -> bool {
     if a.len != b.len { return false }
+    // Must agree with the map keys byte-for-byte: group entries are registered
+    // under encode_all_vals_key of the ci-folded values, so the linear scan
+    // applies the same folding and encoding. This keeps type discrimination
+    // (Int vs numeric Text never merge) while ci text grouping stays exact.
+    let fa: Vec<Value> = []
+    let fb: Vec<Value> = []
     let i: u64 = 0u64
     while i < a.len {
-        if Value.cmp(a[i], b[i]) != Ordering.Equal { return false }
+        fa.push(match a[i] {
+            .Text(s) => .Text(ascii_to_lower(s)),
+            other => other.clone(),
+        })
+        fb.push(match b[i] {
+            .Text(s) => .Text(ascii_to_lower(s)),
+            other => other.clone(),
+        })
         i = i + 1u64
+    }
+    let ea = encode_all_vals_key(fa)
+    let eb = encode_all_vals_key(fb)
+    if ea.len() != eb.len() { return false }
+    let j: u64 = 0u64
+    while j < ea.len() {
+        if ea[j] != eb[j] { return false }
+        j = j + 1u64
     }
     true
 }
 
-priv fn try_fast_group_select(
+
+// ─── Direct-scan bounded top-K ───
+// For single-table SELECTs with simple column projections, simple column ORDER BY
+// and a small LIMIT+OFFSET, scan table pages directly with a bounded max-heap and
+// materialize only the surviving K+O rows — avoiding the O(N) JoinedRow
+// materialization, projection cloning and full sort of the generic pipeline.
+
+priv fn cmp_topk_entry(keys: [Vec<Value>], seqs: [u64], ia: u64, ib: u64, order_by: [OrderItem]) -> Ordering {
+    let c = compare_sort_keys(keys[ia], keys[ib], order_by)
+    if c != Ordering.Equal { return c }
+    if seqs[ia] < seqs[ib] { return Ordering.Less }
+    if seqs[ia] > seqs[ib] { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn topk_heap_down(mut hkeys: Vec<Vec<Value>>, mut hseqs: Vec<u64>, mut hvals: Vec<Vec<Value>>, pos: u64, order_by: [OrderItem]) {
+    let n = hkeys.len()
+    let i = pos
+    while true {
+        let l = i * 2u64 + 1u64
+        let r = i * 2u64 + 2u64
+        let largest = i
+        if l < n && cmp_topk_entry(hkeys.view_of(), hseqs.view_of(), l, largest, order_by) == Ordering.Greater { largest = l }
+        if r < n && cmp_topk_entry(hkeys.view_of(), hseqs.view_of(), r, largest, order_by) == Ordering.Greater { largest = r }
+        if largest == i { return }
+        let tk = hkeys[i].clone()
+        hkeys[i] = hkeys[largest].clone()
+        hkeys[largest] = tk
+        let ts = hseqs[i]
+        hseqs[i] = hseqs[largest]
+        hseqs[largest] = ts
+        let tv = hvals[i].clone()
+        hvals[i] = hvals[largest].clone()
+        hvals[largest] = tv
+        i = largest
+    }
+}
+
+priv fn topk_heap_up(mut hkeys: Vec<Vec<Value>>, mut hseqs: Vec<u64>, mut hvals: Vec<Vec<Value>>, pos: u64, order_by: [OrderItem]) {
+    let i = pos
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if cmp_topk_entry(hkeys.view_of(), hseqs.view_of(), i, parent, order_by) != Ordering.Greater { return }
+        let tk = hkeys[i].clone()
+        hkeys[i] = hkeys[parent].clone()
+        hkeys[parent] = tk
+        let ts = hseqs[i]
+        hseqs[i] = hseqs[parent]
+        hseqs[parent] = ts
+        let tv = hvals[i].clone()
+        hvals[i] = hvals[parent].clone()
+        hvals[parent] = tv
+        i = parent
+    }
+}
+
+// Index mergesort ordered by entry keys with sequence-number tiebreak — the exact
+// total order the generic full sort produces, so top-K windows match it exactly.
+priv fn topk_mergesort(eng: Engine, mut idx: Vec<u64>, keys: [Vec<Value>], seqs: [u64], order_by: [OrderItem]) needs { std.sys.Clock } {
+    let n = idx.len()
+    if n < 2u64 { return }
+    let tmp: Vec<u64> = []
+    let z: u64 = 0u64
+    while z < n { tmp.push(0u64); z = z + 1u64 }
+    let width: u64 = 1u64
+    while width < n {
+        let start: u64 = 0u64
+        while start < n {
+            let mid = if start + width < n { start + width } else { n }
+            let end = if start + width * 2u64 < n { start + width * 2u64 } else { n }
+            let a = start
+            let b = mid
+            let t = start
+            while t < end {
+                let take_a = if a >= mid {
+                    false
+                } else if b >= end {
+                    true
+                } else {
+                    cmp_topk_entry(keys, seqs, idx[a], idx[b], order_by) != Ordering.Greater
+                }
+                if take_a {
+                    tmp[t] = idx[a]
+                    a = a + 1u64
+                } else {
+                    tmp[t] = idx[b]
+                    b = b + 1u64
+                }
+                t = t + 1u64
+            }
+            start = end
+        }
+        let c: u64 = 0u64
+        while c < n {
+            idx[c] = tmp[c]
+            c = c + 1u64
+        }
+        if eng.is_snapshot_aborted() { return }
+        width = width * 2u64
+    }
+}
+
+priv fn try_fast_topk_select(
+    eng: Engine,
+    mut sess: Session,
+    sel: SelectStmt,
+    params: [Value],
+) -> Option<(Vec<ResultCol>, Vec<JoinedRow>)> needs { std.sys.Clock } {
+    if sel.ctes.len() > 0u64 || sel.joins.len() > 0u64 || sel.group_by.len() > 0u64 { return .None }
+    if sel.having is .Some(_) || sel.distinct || sel.union_next is .Some(_) { return .None }
+    if sel.lock_mode != .None || !(sel.limit is .Some(_)) || sel.order_by.len() == 0u64 { return .None }
+    if !(sel.from is .Some(_)) { return .None }
+    let from_tf = if sel.from is .Some(tf) { tf } else { return .None }
+    if !(from_tf is .Base { .. }) { return .None }
+    let (db, name, alias_raw) = match from_tf {
+        .Base { db, name, alias } => (db.clone(), name.clone(), alias.clone()),
+        _ => return .None,
+    }
+    let db_k = resolve_db(db, sess)
+    let tbl_k = ascii_to_lower(name)
+    let alias = if alias_raw.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias_raw) }
+    if sess.tx.active { return .None }
+    if db_k == "information_schema" || tx_touches_table(sess.tx, db_k, tbl_k) { return .None }
+
+    // LIMIT/OFFSET must be small constants
+    let lim_i = if sel.limit is .Some(le) {
+        if le is .Lit(.Int(n)) { n } else { return .None }
+    } else { return .None }
+    let off_i: i64 = if sel.offset is .Some(oe) {
+        if oe is .Lit(.Int(n)) { n } else { return .None }
+    } else { 0 }
+    if lim_i < 0 || off_i < 0 { return .None }
+    let cap = lim_i.to_u64() + off_i.to_u64()
+    if cap == 0u64 || cap > 4096u64 { return .None }
+
+    if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(tbl_k) is .Some(t) {
+            // projection items: plain columns of this table only.
+            // Build the output-name -> source-column map first so ORDER BY
+            // resolution mirrors the generic path (projected name wins over
+            // a same-named table column, e.g. SELECT priority AS id ... ORDER BY id).
+            let proj_idxs: Vec<u64> = []
+            let out_names: Vec<str> = []
+            let ii: u64 = 0u64
+            while ii < sel.items.len() {
+                let ie = sel.items[ii].expr
+                if ie is .Col { table: itab, name: iname } {
+                    if !itab.is_empty() && ascii_to_lower(itab) != alias { return .None }
+                    if t.col_index(ascii_to_lower(iname)) is .Some(ic) {
+                        proj_idxs.push(ic)
+                        out_names.push(ascii_to_lower(select_item_name(sel.items[ii], ii)))
+                    } else { return .None }
+                } else { return .None }
+                ii = ii + 1u64
+            }
+            // ORDER BY items: plain columns resolvable against projection
+            // output names first, then table columns
+            let ord_idxs: Vec<u64> = []
+            let oi: u64 = 0u64
+            while oi < sel.order_by.len() {
+                let oe = sel.order_by[oi].expr
+                if oe is .Col { table: otab, name: oname } {
+                    if !otab.is_empty() && ascii_to_lower(otab) != alias { return .None }
+                    let oname_l = ascii_to_lower(oname)
+                    let resolved: u64 = 0u64
+                    let found = false
+                    if otab.is_empty() {
+                        // unqualified names resolve against projection output
+                        // names first, mirroring the generic layered lookup
+                        let pi2: u64 = 0u64
+                        while pi2 < out_names.len() {
+                            if out_names[pi2] == oname_l {
+                                resolved = proj_idxs[pi2]
+                                found = true
+                                break
+                            }
+                            pi2 = pi2 + 1u64
+                        }
+                    }
+                    // qualified names always mean the referenced table's column
+                    if !found {
+                        if t.col_index(oname_l) is .Some(oc) {
+                            resolved = oc
+                            found = true
+                        }
+                    }
+                    if !found { return .None }
+                    ord_idxs.push(resolved)
+                } else { return .None }
+                oi = oi + 1u64
+            }
+            // A highly selective indexed lookup must keep the cheap index
+            // probe instead of degenerating into a full-table scan here.
+            if sel.where_expr is .Some(_) {
+                if try_indexed_scan(eng, sess, db_k, tbl_k, sel.where_expr, params) is .Some(_) { return .None }
+            }
+
+            let rc_fast = eng.page_store.row_count(t.page_table_id)
+            if rc_fast <= cap * 4u64 { return .None }
+
+            let hkeys: Vec<Vec<Value>> = []
+            let hseqs: Vec<u64> = []
+            let hvals: Vec<Vec<Value>> = []
+            let kmasks: Vec<u64> = []
+            let zm: u64 = 0u64
+            while zm < ord_idxs.len() { kmasks.push(0u64); zm = zm + 1u64 }
+            let bail = false
+            let seq: u64 = 0u64
+            if t.page_table_id < eng.page_store.tables.len_linear() {
+                let pv = eng.page_store.tables.view_linear()[t.page_table_id].pages.view_linear()
+                let seen: u64 = 0u64
+                let pi: u64 = 0u64
+                while pi < pv.len && seen < rc_fast && !bail {
+                    std.sync.Shared.with(pv[pi]) { pg =>
+                        let si: u64 = 0u64
+                        while si < pg.slots.len() && seen < rc_fast && !bail {
+                            if pg.slots[si].alive {
+                                let vals = pg.slots[si].vals.view_of()
+                                let row_ok = true
+                                if sel.where_expr is .Some(w) {
+                                    if fast_eval_simple_expr(w, t, tbl_k, alias, vals, sess, params) is .Some(wv) {
+                                        row_ok = where_truthy(mut sess, wv)
+                                    } else {
+                                        bail = true
+                                        row_ok = false
+                                    }
+                                }
+                                if row_ok {
+                                    let kv: Vec<Value> = []
+                                    let ki: u64 = 0u64
+                                    while ki < ord_idxs.len() {
+                                        let ci = ord_idxs[ki]
+                                        kv.push(if ci < vals.len { vals[ci].clone() } else { .Null })
+                                        ki = ki + 1u64
+                                    }
+                                    let mi: u64 = 0u64
+                                    while mi < kv.len() {
+                                        kmasks[mi] = kmasks[mi] | sort_key_class_mask(kv[mi])
+                                        mi = mi + 1u64
+                                    }
+                                    if hkeys.len() < cap {
+                                        hkeys.push(move kv)
+                                        hseqs.push(seq)
+                                        let vc: Vec<Value> = []
+                                        let vcix: u64 = 0u64
+                                        while vcix < vals.len { vc.push(vals[vcix].clone()); vcix = vcix + 1u64 }
+                                        hvals.push(move vc)
+                                        topk_heap_up(mut hkeys, mut hseqs, mut hvals, hkeys.len() - 1u64, sel.order_by)
+                                    } else {
+                                        // compare candidate against heap root (worst kept row):
+                                        // replace when candidate is better (smaller in sort order)
+                                        let worse = compare_sort_keys(kv, hkeys[0], sel.order_by)
+                                        let replace = if worse == Ordering.Less {
+                                            true
+                                        } else if worse == Ordering.Equal {
+                                            seq < hseqs[0]
+                                        } else { false }
+                                        if replace {
+                                            hkeys[0] = move kv
+                                            hseqs[0] = seq
+                                            let vc: Vec<Value> = []
+                                            let vcix: u64 = 0u64
+                                            while vcix < vals.len { vc.push(vals[vcix].clone()); vcix = vcix + 1u64 }
+                                            hvals[0] = move vc
+                                            topk_heap_down(mut hkeys, mut hseqs, mut hvals, 0u64, sel.order_by)
+                                        }
+                                    }
+                                    seq = seq + 1u64
+                                }
+                            }
+                            seen = seen + 1u64
+                            if (seen & 4095u64) == 0u64 && eng.is_snapshot_aborted() { bail = true }
+                            si = si + 1u64
+                        }
+                    }
+                    pi = pi + 1u64
+                }
+            }
+            if bail { return .None }
+            // mixed numeric/text key classes make the comparator non-transitive;
+            // fall back to the generic layered sort instead of diverging
+            let km: u64 = 0u64
+            while km < kmasks.len() {
+                if kmasks[km] >= 3u64 { return .None }
+                km = km + 1u64
+            }
+
+            // sort the <=cap survivors with mergesort over their indices
+            let m = hkeys.len()
+            let idx: Vec<u64> = []
+            let z: u64 = 0u64
+            while z < m { idx.push(z); z = z + 1u64 }
+            if m > 1u64 {
+                topk_mergesort(eng, mut idx, hkeys.view_of(), hseqs.view_of(), sel.order_by)
+            }
+
+            let cols = build_select_headers(sel.items, EvalRow.empty())
+            let out: Vec<JoinedRow> = []
+            let start = if off_i.to_u64() < m { off_i.to_u64() } else { m }
+            let end = {
+                let e = start + lim_i.to_u64()
+                if e > m { m } else { e }
+            }
+            let r = start
+            while r < end {
+                let src = idx[r]
+                let vals_out: Vec<Value> = []
+                let names: Vec<str> = []
+                let quals: Vec<str> = []
+                let pj: u64 = 0u64
+                while pj < proj_idxs.len() {
+                    let ci = proj_idxs[pj]
+                    vals_out.push(if ci < hvals[src].len() { hvals[src][ci].clone() } else { .Null })
+                    let cname = select_item_name(sel.items[pj], pj)
+                    names.push(ascii_to_lower(cname))
+                    quals.push("")
+                    pj = pj + 1u64
+                }
+                let er = EvalRow { col_names: move names, qual_names: move quals, vals: move vals_out }
+                out.push(JoinedRow { eval_row: er, targets: [] })
+                r = r + 1u64
+            }
+            return .Some((cols, out))
+        }
+    }
+    .None
+}
+
+// ─── Streaming equi-join aggregates ───
+// For aggregate-only SELECTs over a single inner equi-join of two base tables,
+// build a compact hash of the smaller side (key -> only the column values the
+// aggregates/group keys actually need) and stream probe-side rows straight into
+// aggregate accumulators. This avoids materializing one JoinedRow per output
+// pair, which dominated wall time for large equi-joins. Any unsupported shape
+// falls back to the generic pipeline unchanged.
+
+priv fn fast_update_agg_direct(st: FastAggState, kind: FastAggKind, v: Value) -> FastAggState {
+    let out = st.clone()
+    match kind {
+        .CountStar => { out.count = out.count + 1u64 }
+        .CountCol => { if !Value.is_null(v) { out.count = out.count + 1u64 } }
+        .Sum => {
+            if !Value.is_null(v) {
+                let prev_opt = out.sum_val.clone()
+                out.sum_val = if prev_opt is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v.clone()) }
+            }
+        }
+        .Avg => {
+            if !Value.is_null(v) {
+                if Value.as_decimal(v) is .Some(d) {
+                    out.sum_dec = Decimal.add(out.sum_dec, d)
+                    out.count = out.count + 1u64
+                }
+            }
+        }
+        .Min | .Max => {
+            if !Value.is_null(v) {
+                let is_max = kind == .Max
+                let prev_opt = out.best.clone()
+                out.best = if prev_opt is .Some(prev) {
+                    let c = Value.cmp(v, prev)
+                    if (is_max && c == Ordering.Greater) || (!is_max && c == Ordering.Less) { .Some(v.clone()) } else { .Some(prev) }
+                } else { .Some(v.clone()) }
+            }
+        }
+    }
+    out
+}
+
+// Resolve a column reference against the two join sides.
+// Returns (side, col_index): side 1 = left (FROM), side 2 = right (JOIN).
+priv fn join_agg_col_side(
+    e: Expr,
+    lt: Table,
+    ltbl: str,
+    lalias: str,
+    rt: Table,
+    rtbl: str,
+    ralias: str,
+) -> Option<(u64, u64)> {
+    if e is .Col { table, name } {
+        let tl = ascii_to_lower(table)
+        let nl = ascii_to_lower(name)
+        if tl.is_empty() {
+            let in_l = lt.col_index(nl)
+            let in_r = rt.col_index(nl)
+            if in_l is .Some(li) && in_r is .None { return .Some((1u64, li)) }
+            if in_r is .Some(ri) && in_l is .None { return .Some((2u64, ri)) }
+            return .None
+        }
+        // strict effective-alias matching: once a side is aliased, its original
+        // table name no longer resolves (SQL semantics), and a qualifier naming
+        // both effective aliases is ambiguous rather than left-biased
+        let hit_l = tl == lalias
+        let hit_r = tl == ralias
+        if hit_l && hit_r { return .None }
+        if hit_l {
+            if lt.col_index(nl) is .Some(li) { return .Some((1u64, li)) }
+            return .None
+        }
+        if hit_r {
+            if rt.col_index(nl) is .Some(ri) { return .Some((2u64, ri)) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn try_fast_equi_join_agg(
     eng: Engine,
     sess: Session,
+    sel: SelectStmt,
+    params: [Value],
+) -> Option<(Vec<ResultCol>, Vec<JoinedRow>)> needs { std.sys.Clock } {
+    if sel.ctes.len() > 0u64 || sel.distinct || sel.having is .Some(_) { return .None }
+    if sel.union_next is .Some(_) || sel.lock_mode != .None { return .None }
+    if sel.joins.len() != 1u64 || sel.order_by.len() > 0u64 { return .None }
+    if sel.limit is .Some(_) || sel.offset is .Some(_) || sel.where_expr is .Some(_) { return .None }
+    if !(sel.from is .Some(_)) { return .None }
+    let jc = sel.joins[0]
+    if jc.kind != .Inner || jc.using_cols.len() > 0u64 { return .None }
+    if !(jc.on_expr is .Some(_)) { return .None }
+    let on_expr = if jc.on_expr is .Some(o) { o } else { return .None }
+    if !(jc.right is .Base { .. }) { return .None }
+    let from_tf = if sel.from is .Some(tf) { tf } else { return .None }
+    if !(from_tf is .Base { .. }) { return .None }
+    let (ldb, lname, lalias_raw) = match from_tf {
+        .Base { db, name, alias } => (db.clone(), name.clone(), alias.clone()),
+        _ => return .None,
+    }
+    let (rdb, rname, ralias_raw) = match jc.right {
+        .Base { db, name, alias } => (db.clone(), name.clone(), alias.clone()),
+        _ => return .None,
+    }
+    let ldb_k = resolve_db(ldb, sess)
+    let rdb_k = resolve_db(rdb, sess)
+    if ldb_k != rdb_k || ldb_k == "information_schema" { return .None }
+    let ltbl = ascii_to_lower(lname)
+    let rtbl = ascii_to_lower(rname)
+    if ltbl == rtbl { return .None }
+    let lalias = if lalias_raw.is_empty() { ltbl.clone() } else { ascii_to_lower(lalias_raw) }
+    let ralias = if ralias_raw.is_empty() { rtbl.clone() } else { ascii_to_lower(ralias_raw) }
+    if sess.tx.active && !sess.tx_current_read && sess.tx.isolation_level == "REPEATABLE READ" { return .None }
+    if tx_touches_table(sess.tx, ldb_k, ltbl) || tx_touches_table(sess.tx, ldb_k, rtbl) { return .None }
+
+    if !(eng.dbs.get_view(ldb_k) is .Some(_)) { return .None }
+    let dd = if eng.dbs.get_view(ldb_k) is .Some(d0) { d0 } else { return .None }
+    // a name shadowed by a view must never be read as the base table here
+    if dd.views.contains(ltbl) || dd.views.contains(rtbl) { return .None }
+    if !(dd.tables.get_view(ltbl) is .Some(_)) || !(dd.tables.get_view(rtbl) is .Some(_)) { return .None }
+    let lt = if dd.tables.get_view(ltbl) is .Some(t0) { t0 } else { return .None }
+    let rt = if dd.tables.get_view(rtbl) is .Some(t1) { t1 } else { return .None }
+
+    // equi-join pairs: every conjunct must be a bare column equality across sides
+    let conjuncts: Vec<Expr> = []
+    collect_and_conjuncts(on_expr, mut conjuncts)
+    if conjuncts.len() == 0u64 { return .None }
+    let lkey_idxs: Vec<u64> = []
+    let rkey_idxs: Vec<u64> = []
+    let ci0: u64 = 0u64
+    while ci0 < conjuncts.len() {
+        let ce = conjuncts[ci0]
+        if !(ce is .Binary { op: .Eq, .. }) { return .None }
+        if ce is .Binary { left, right, .. } {
+            let ls = join_agg_col_side(left, lt, ltbl, lalias, rt, rtbl, ralias)
+            let rs = join_agg_col_side(right, lt, ltbl, lalias, rt, rtbl, ralias)
+            if ls is .Some((1u64, li)) && rs is .Some((2u64, ri)) {
+                lkey_idxs.push(li)
+                rkey_idxs.push(ri)
+            } else if ls is .Some((2u64, ri2)) && rs is .Some((1u64, li2)) {
+                lkey_idxs.push(li2)
+                rkey_idxs.push(ri2)
+            } else { return .None }
+        } else { return .None }
+        ci0 = ci0 + 1u64
+    }
+
+    // group keys: plain columns of either side
+    let group_cols: Vec<(u64, u64)> = []
+    let gi0: u64 = 0u64
+    while gi0 < sel.group_by.len() {
+        if join_agg_col_side(sel.group_by[gi0], lt, ltbl, lalias, rt, rtbl, ralias) is .Some((gs, gc)) {
+            group_cols.push((gs, gc))
+        } else { return .None }
+        gi0 = gi0 + 1u64
+    }
+
+    // projection items: aggregates, plain group columns, or constants
+    let jaggs: Vec<(FastAggKind, u64, u64)> = []
+    // item kinds: 0 = agg, 1 = group col, 2 = const
+    let item_kind: Vec<u64> = []
+    let item_agg_ix: Vec<u64> = []
+    let item_gcol_ix: Vec<u64> = []
+    let item_const: Vec<Value> = []
+    let ii0: u64 = 0u64
+    let agg_count: u64 = 0u64
+    while ii0 < sel.items.len() {
+        let e = sel.items[ii0].expr
+        if e is .Func { name, args, distinct, over } {
+            if distinct || over is .Some(_) { return .None }
+            let kind_opt: Option<FastAggKind> = if name == "COUNT" {
+                if args.len() == 0u64 || (args.len() > 0u64 && args[0] is .Star { .. }) { .Some(.CountStar) } else { .Some(.CountCol) }
+            } else if name == "SUM" { .Some(.Sum) }
+            else if name == "AVG" { .Some(.Avg) }
+            else if name == "MIN" { .Some(.Min) }
+            else if name == "MAX" { .Some(.Max) }
+            else { .None }
+            if !(kind_opt is .Some(_)) { return .None }
+            let kind = if kind_opt is .Some(k) { k } else { return .None }
+            let side: u64 = 0u64
+            let col: u64 = 0u64
+            if kind != .CountStar {
+                if args.len() != 1u64 { return .None }
+                if join_agg_col_side(args[0], lt, ltbl, lalias, rt, rtbl, ralias) is .Some((as_, ac)) {
+                    side = as_
+                    col = ac
+                } else { return .None }
+            }
+            jaggs.push((kind, side, col))
+            item_kind.push(0u64)
+            item_agg_ix.push(jaggs.len() - 1u64)
+            item_gcol_ix.push(0u64)
+            item_const.push(.Null)
+            agg_count = agg_count + 1u64
+        } else if e is .Col { .. } {
+            if group_cols.len() == 0u64 { return .None }
+            if join_agg_col_side(e, lt, ltbl, lalias, rt, rtbl, ralias) is .Some((cs, cc)) {
+                let found: i64 = -1
+                let gc0: u64 = 0u64
+                while gc0 < group_cols.len() {
+                    if group_cols[gc0] == (cs, cc) { found = gc0.to_i64(); break }
+                    gc0 = gc0 + 1u64
+                }
+                if found < 0 { return .None }
+                item_kind.push(1u64)
+                item_agg_ix.push(0u64)
+                item_gcol_ix.push(found.to_u64())
+                item_const.push(.Null)
+            } else { return .None }
+        } else if e is .Lit(v) {
+            item_kind.push(2u64)
+            item_agg_ix.push(0u64)
+            item_gcol_ix.push(0u64)
+            item_const.push(v.clone())
+        } else { return .None }
+        ii0 = ii0 + 1u64
+    }
+    if agg_count == 0u64 { return .None }
+
+    // choose build side = smaller row count; side 1 = left, 2 = right.
+    // Exception: SUM/AVG accumulation order affects float rounding and decimal
+    // overflow boundaries, so when either is present the probe must scan in
+    // left-table order (build = right) to reproduce the generic pipeline's
+    // accumulation order exactly.
+    let lrc = eng.page_store.row_count(lt.page_table_id)
+    let rrc = eng.page_store.row_count(rt.page_table_id)
+    let order_sensitive = false
+    let osi: u64 = 0u64
+    while osi < jaggs.len() {
+        let (okind, _, _) = jaggs[osi]
+        if okind == .Sum || okind == .Avg { order_sensitive = true; break }
+        osi = osi + 1u64
+    }
+    let build_side: u64 = if order_sensitive { 2u64 } else if lrc <= rrc { 1u64 } else { 2u64 }
+    let bt = if build_side == 1u64 { lt } else { rt }
+    let pt = if build_side == 1u64 { rt } else { lt }
+    let brc = if build_side == 1u64 { lrc } else { rrc }
+    let prc = if build_side == 1u64 { rrc } else { lrc }
+    if bt.page_table_id >= eng.page_store.tables.len_linear() || pt.page_table_id >= eng.page_store.tables.len_linear() { return .None }
+
+    // key column indices in build/probe terms
+    let bkey_idxs: Vec<u64> = []
+    let pkey_idxs: Vec<u64> = []
+    let ki0: u64 = 0u64
+    while ki0 < lkey_idxs.len() {
+        if build_side == 1u64 {
+            bkey_idxs.push(lkey_idxs[ki0])
+            pkey_idxs.push(rkey_idxs[ki0])
+        } else {
+            bkey_idxs.push(rkey_idxs[ki0])
+            pkey_idxs.push(lkey_idxs[ki0])
+        }
+        ki0 = ki0 + 1u64
+    }
+
+    // build-side value template: every build column needed by aggs or group keys
+    let tmpl_cols: Vec<u64> = []
+    let ti0: u64 = 0u64
+    while ti0 < jaggs.len() {
+        let (_, jside, jcol) = jaggs[ti0]
+        let needs = (build_side == 1u64 && jside == 1u64) || (build_side == 2u64 && jside == 2u64)
+        if needs {
+            let dup = false
+            let dj: u64 = 0u64
+            while dj < tmpl_cols.len() {
+                if tmpl_cols[dj] == jcol { dup = true; break }
+                dj = dj + 1u64
+            }
+            if !dup { tmpl_cols.push(jcol) }
+        }
+        ti0 = ti0 + 1u64
+    }
+    let tg0: u64 = 0u64
+    while tg0 < group_cols.len() {
+        let (gs, gc) = group_cols[tg0]
+        let needs = (build_side == 1u64 && gs == 1u64) || (build_side == 2u64 && gs == 2u64)
+        if needs {
+            let dup = false
+            let dj: u64 = 0u64
+            while dj < tmpl_cols.len() {
+                if tmpl_cols[dj] == gc { dup = true; break }
+                dj = dj + 1u64
+            }
+            if !dup { tmpl_cols.push(gc) }
+        }
+        tg0 = tg0 + 1u64
+    }
+
+    // build phase: compact hash key -> list of needed-value tuples
+    let hmap: Map<Vec<u8>, Vec<Vec<Value>>> = Map.new()
+    let bail = false
+    let kind_mask: u64 = 0u64
+    if brc > 0u64 {
+        let bpv = eng.page_store.tables.view_linear()[bt.page_table_id].pages.view_linear()
+        let bseen: u64 = 0u64
+        let bpi: u64 = 0u64
+        while bpi < bpv.len && bseen < brc && !bail {
+            std.sync.Shared.with(bpv[bpi]) { pg =>
+                let si: u64 = 0u64
+                while si < pg.slots.len() && bseen < brc && !bail {
+                    if pg.slots[si].alive {
+                        let vals = pg.slots[si].vals.view_of()
+                        let (key, kkind, has_null) = build_join_key(vals, bkey_idxs.view_of())
+                        if kkind < 0 { bail = true }
+                        if kkind > 0 { kind_mask = kind_mask | kkind.to_u64() }
+                        if !has_null && !bail {
+                            let entry: Vec<Value> = []
+                            let ej: u64 = 0u64
+                            while ej < tmpl_cols.len() {
+                                let cc = tmpl_cols[ej]
+                                entry.push(if cc < vals.len { vals[cc].clone() } else { .Null })
+                                ej = ej + 1u64
+                            }
+                            let nl: Vec<Vec<Value>> = hmap.remove(key.clone()) ?? []
+                            nl.push(move entry)
+                            hmap.insert(move key, move nl)
+                        }
+                    }
+                    bseen = bseen + 1u64
+                    if (bseen & 4095u64) == 0u64 && eng.is_snapshot_aborted() { bail = true }
+                    si = si + 1u64
+                }
+            }
+            bpi = bpi + 1u64
+        }
+    }
+    if bail { return .None }
+    if kind_mask == 3u64 { return .None }
+
+    // probe phase: stream probe rows into aggregate accumulators
+    let accs: Vec<FastGroupAcc> = []
+    let key_to_g: Map<Vec<u8>, u64> = Map.new()
+    if group_cols.len() == 0u64 {
+        let states: Vec<FastAggState> = []
+        let z: u64 = 0u64
+        while z < jaggs.len() { states.push(fast_agg_state_new()); z = z + 1u64 }
+        accs.push(FastGroupAcc { key_vals: [], states })
+    }
+    if prc > 0u64 {
+        let ppv = eng.page_store.tables.view_linear()[pt.page_table_id].pages.view_linear()
+        let pseen: u64 = 0u64
+        let ppi: u64 = 0u64
+        while ppi < ppv.len && pseen < prc && !bail {
+            std.sync.Shared.with(ppv[ppi]) { pg =>
+                let si: u64 = 0u64
+                while si < pg.slots.len() && pseen < prc && !bail {
+                    if pg.slots[si].alive {
+                        let vals = pg.slots[si].vals.view_of()
+                        let (key, kkind, has_null) = build_join_key(vals, pkey_idxs.view_of())
+                        if kkind < 0 { bail = true }
+                        if kkind > 0 { kind_mask = kind_mask | kkind.to_u64() }
+                        if kind_mask == 3u64 { bail = true }
+                        if !has_null && !bail {
+                            if hmap.get_view(key) is .Some(entries) {
+                                let ent_len = entries.len()
+                                let en: u64 = 0u64
+                                while en < ent_len {
+                                    let entry = entries[en].clone()
+                                    // resolve group key values for this matched pair
+                                    let gidx: u64 = 0u64
+                                    if group_cols.len() > 0u64 {
+                                        let kvals: Vec<Value> = []
+                                        let gg: u64 = 0u64
+                                        while gg < group_cols.len() {
+                                            let (gs, gc) = group_cols[gg]
+                                            let on_build = (build_side == 1u64 && gs == 1u64) || (build_side == 2u64 && gs == 2u64)
+                                            if on_build {
+                                                let tpos: u64 = 0u64
+                                                let tp_found: i64 = -1
+                                                while tpos < tmpl_cols.len() {
+                                                    if tmpl_cols[tpos] == gc { tp_found = tpos.to_i64(); break }
+                                                    tpos = tpos + 1u64
+                                                }
+                                                if tp_found >= 0 && tp_found.to_u64() < entry.len() {
+                                                    kvals.push(entry[tp_found.to_u64()].clone())
+                                                } else { kvals.push(.Null) }
+                                            } else {
+                                                kvals.push(if gc < vals.len { vals[gc].clone() } else { .Null })
+                                            }
+                                            gg = gg + 1u64
+                                        }
+                                        let found_g: Option<u64> = .None
+                                        if accs.len() <= 16u64 {
+                                            let scan_g: u64 = 0u64
+                                            while scan_g < accs.len() {
+                                                if fast_group_key_match(accs[scan_g].key_vals, kvals.view_of()) {
+                                                    found_g = .Some(scan_g)
+                                                    break
+                                                }
+                                                scan_g = scan_g + 1u64
+                                            }
+                                        } else {
+                                            let folded: Vec<Value> = []
+                                            let fi: u64 = 0u64
+                                            while fi < kvals.len() {
+                                                folded.push(match kvals[fi] {
+                                                    .Text(s) => .Text(ascii_to_lower(s)),
+                                                    other => other.clone(),
+                                                })
+                                                fi = fi + 1u64
+                                            }
+                                            let gkey = encode_all_vals_key(folded)
+                                            if key_to_g.lookup(gkey) is .Some(existing) {
+                                                found_g = .Some(existing)
+                                            }
+                                        }
+                                        if found_g is .Some(fg) {
+                                            gidx = fg
+                                        } else {
+                                            let nidx = accs.len()
+                                            let states: Vec<FastAggState> = []
+                                            let z: u64 = 0u64
+                                            while z < jaggs.len() { states.push(fast_agg_state_new()); z = z + 1u64 }
+                                            accs.push(FastGroupAcc { key_vals: kvals.clone(), states })
+                                            // always register: once cardinality passes the linear-scan
+                                            // threshold, lookups rely on the map for every group
+                                            let folded: Vec<Value> = []
+                                            let fi: u64 = 0u64
+                                            while fi < kvals.len() {
+                                                folded.push(match kvals[fi] {
+                                                    .Text(s) => .Text(ascii_to_lower(s)),
+                                                    other => other.clone(),
+                                                })
+                                                fi = fi + 1u64
+                                            }
+                                            let gkey = encode_all_vals_key(folded)
+                                            key_to_g.insert(move gkey, nidx)
+                                            gidx = nidx
+                                        }
+                                    }
+                                    // accumulate each aggregate for this matched pair
+                                    let ai0: u64 = 0u64
+                                    while ai0 < jaggs.len() {
+                                        let (akind, aside, acol) = jaggs[ai0]
+                                        let av: Value = if akind == .CountStar {
+                                            .Null
+                                        } else {
+                                            let on_build = (build_side == 1u64 && aside == 1u64) || (build_side == 2u64 && aside == 2u64)
+                                            if on_build {
+                                                let tpos: u64 = 0u64
+                                                let tp_found: i64 = -1
+                                                while tpos < tmpl_cols.len() {
+                                                    if tmpl_cols[tpos] == acol { tp_found = tpos.to_i64(); break }
+                                                    tpos = tpos + 1u64
+                                                }
+                                                if tp_found >= 0 && tp_found.to_u64() < entry.len() {
+                                                    entry[tp_found.to_u64()].clone()
+                                                } else { .Null }
+                                            } else {
+                                                if acol < vals.len { vals[acol].clone() } else { .Null }
+                                            }
+                                        }
+                                        let st = accs[gidx].states[ai0].clone()
+                                        accs[gidx].states[ai0] = fast_update_agg_direct(st, akind, av)
+                                        ai0 = ai0 + 1u64
+                                    }
+                                    en = en + 1u64
+                                }
+                            }
+                        }
+                    }
+                    pseen = pseen + 1u64
+                    if (pseen & 4095u64) == 0u64 && eng.is_snapshot_aborted() { bail = true }
+                    si = si + 1u64
+                }
+            }
+            ppi = ppi + 1u64
+        }
+    }
+    if bail { return .None }
+    if kind_mask == 3u64 { return .None }
+
+    // emit rows
+    let cols = build_select_headers(sel.items, EvalRow.empty())
+    let out: Vec<JoinedRow> = []
+    let gi2: u64 = 0u64
+    while gi2 < accs.len() {
+        let vals_out: Vec<Value> = []
+        let names: Vec<str> = []
+        let quals: Vec<str> = []
+        let pj: u64 = 0u64
+        while pj < sel.items.len() {
+            if item_kind[pj] == 0u64 {
+                let (akind, _, acol) = jaggs[item_agg_ix[pj]]
+                let fspec = FastAggSpec { kind: akind, col_idx: .Some(acol), arg_expr: .None, item_ix: pj }
+                vals_out.push(fast_agg_result(fspec, accs[gi2].states[item_agg_ix[pj]].clone()))
+            } else if item_kind[pj] == 1u64 {
+                let gp = item_gcol_ix[pj]
+                vals_out.push(if gp < accs[gi2].key_vals.len() { accs[gi2].key_vals[gp].clone() } else { .Null })
+            } else {
+                vals_out.push(item_const[pj].clone())
+            }
+            let cname = select_item_name(sel.items[pj], pj)
+            names.push(ascii_to_lower(cname))
+            quals.push("")
+            pj = pj + 1u64
+        }
+        let er = EvalRow { col_names: move names, qual_names: move quals, vals: move vals_out }
+        out.push(JoinedRow { eval_row: er, targets: [] })
+        gi2 = gi2 + 1u64
+    }
+    // ungrouped aggregate over an empty join still yields exactly one row
+    if out.len() == 0u64 && group_cols.len() == 0u64 {
+        let vals_out: Vec<Value> = []
+        let names: Vec<str> = []
+        let quals: Vec<str> = []
+        let pj: u64 = 0u64
+        while pj < sel.items.len() {
+            if item_kind[pj] == 0u64 {
+                let (akind, _, acol) = jaggs[item_agg_ix[pj]]
+                let fspec = FastAggSpec { kind: akind, col_idx: .Some(acol), arg_expr: .None, item_ix: pj }
+                vals_out.push(fast_agg_result(fspec, accs[0].states[item_agg_ix[pj]].clone()))
+            } else {
+                vals_out.push(item_const[pj].clone())
+            }
+            let cname = select_item_name(sel.items[pj], pj)
+            names.push(ascii_to_lower(cname))
+            quals.push("")
+            pj = pj + 1u64
+        }
+        let er = EvalRow { col_names: move names, qual_names: move quals, vals: move vals_out }
+        out.push(JoinedRow { eval_row: er, targets: [] })
+    }
+    .Some((cols, out))
+}
+
+
+// ─── Dense flat-accumulator grouped equi-join ───
+// Specialized shape: single inner equi-join on ONE integer key pair, GROUP BY the
+// build-side key column itself, optional ORDER BY that same key with LIMIT/OFFSET.
+// Each distinct build key owns one dense ordinal: aggregates accumulate in flat
+// per-ordinal state vectors indexed directly (no per-match Vec cloning, no string
+// key encoding, no group hash churn), multiplicity from duplicate build keys is
+// preserved by per-ordinal repeat counting, and only LIMIT+OFFSET rows are ever
+// materialized as JoinedRow.
+
+priv fn flat_mergesort(mut keys: Vec<i64>, mut ords: Vec<u64>, lo: u64, hi: u64, desc: bool) {
+    if hi - lo <= 1u64 { return }
+    let mid = lo + (hi - lo) / 2u64
+    flat_mergesort(mut keys, mut ords, lo, mid, desc)
+    flat_mergesort(mut keys, mut ords, mid, hi, desc)
+    let tk: Vec<i64> = []
+    let to: Vec<u64> = []
+    let i = lo
+    let j = mid
+    while i < mid && j < hi {
+        let take_l = if desc { keys[i] >= keys[j] } else { keys[i] <= keys[j] }
+        if take_l {
+            tk.push(keys[i]); to.push(ords[i]); i = i + 1u64
+        } else {
+            tk.push(keys[j]); to.push(ords[j]); j = j + 1u64
+        }
+    }
+    while i < mid { tk.push(keys[i]); to.push(ords[i]); i = i + 1u64 }
+    while j < hi { tk.push(keys[j]); to.push(ords[j]); j = j + 1u64 }
+    let w: u64 = 0u64
+    while w < tk.len() {
+        keys[lo + w] = tk[w]
+        ords[lo + w] = to[w]
+        w = w + 1u64
+    }
+}
+
+priv fn int_key_bytes(n: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_u64_be(n.to_u64() ^ 0x8000_0000_0000_0000u64)
+    let r: Vec<u8> = []
+    let bi: u64 = 0u64
+    while bi < out.len() { r.push(out.byte(bi)); bi = bi + 1u64 }
+    r
+}
+
+priv fn try_fast_join_group_flat(
+    eng: Engine,
+    mut sess: Session,
+    sel: SelectStmt,
+    params: [Value],
+) -> Option<(Vec<ResultCol>, Vec<JoinedRow>)> needs { std.sys.Clock } {
+    if sel.ctes.len() > 0u64 || sel.distinct || sel.having is .Some(_) { return .None }
+    if sel.union_next is .Some(_) || sel.lock_mode != .None { return .None }
+    if sel.joins.len() != 1u64 || sel.where_expr is .Some(_) { return .None }
+    if !(sel.from is .Some(_)) { return .None }
+    let jc = sel.joins[0]
+    if jc.kind != .Inner || jc.using_cols.len() > 0u64 { return .None }
+    if !(jc.on_expr is .Some(_)) { return .None }
+    let on_expr = if jc.on_expr is .Some(o) { o } else { return .None }
+    if !(jc.right is .Base { .. }) { return .None }
+    let from_tf = if sel.from is .Some(tf) { tf } else { return .None }
+    if !(from_tf is .Base { .. }) { return .None }
+    let (ldb, lname, lalias_raw) = match from_tf {
+        .Base { db, name, alias } => (db.clone(), name.clone(), alias.clone()),
+        _ => return .None,
+    }
+    let (rdb, rname, ralias_raw) = match jc.right {
+        .Base { db, name, alias } => (db.clone(), name.clone(), alias.clone()),
+        _ => return .None,
+    }
+    let ldb_k = resolve_db(ldb, sess)
+    let rdb_k = resolve_db(rdb, sess)
+    if ldb_k != rdb_k || ldb_k == "information_schema" { return .None }
+    let ltbl = ascii_to_lower(lname)
+    let rtbl = ascii_to_lower(rname)
+    if ltbl == rtbl { return .None }
+    let lalias = if lalias_raw.is_empty() { ltbl.clone() } else { ascii_to_lower(lalias_raw) }
+    let ralias = if ralias_raw.is_empty() { rtbl.clone() } else { ascii_to_lower(ralias_raw) }
+    if sess.tx.active && !sess.tx_current_read && sess.tx.isolation_level == "REPEATABLE READ" { return .None }
+    if tx_touches_table(sess.tx, ldb_k, ltbl) || tx_touches_table(sess.tx, ldb_k, rtbl) { return .None }
+    if !(eng.dbs.get_view(ldb_k) is .Some(_)) { return .None }
+    let dd = if eng.dbs.get_view(ldb_k) is .Some(d0) { d0 } else { return .None }
+    if dd.views.contains(ltbl) || dd.views.contains(rtbl) { return .None }
+    if !(dd.tables.get_view(ltbl) is .Some(_)) || !(dd.tables.get_view(rtbl) is .Some(_)) { return .None }
+    let lt = if dd.tables.get_view(ltbl) is .Some(t0) { t0 } else { return .None }
+    let rt = if dd.tables.get_view(rtbl) is .Some(t1) { t1 } else { return .None }
+
+    // exactly one bare integer equality across sides
+    let conjuncts: Vec<Expr> = []
+    collect_and_conjuncts(on_expr, mut conjuncts)
+    if conjuncts.len() != 1u64 { return .None }
+    let ce = conjuncts[0]
+    if !(ce is .Binary { op: .Eq, .. }) { return .None }
+    let (lkci, rkci) = if ce is .Binary { left, right, .. } {
+        let ls = join_agg_col_side(left, lt, ltbl, lalias, rt, rtbl, ralias)
+        let rs = join_agg_col_side(right, lt, ltbl, lalias, rt, rtbl, ralias)
+        if ls is .Some((1u64, li)) && rs is .Some((2u64, ri)) {
+            (li, ri)
+        } else if ls is .Some((2u64, ri)) && rs is .Some((1u64, li)) {
+            (li, ri)
+        } else { return .None }
+    } else { return .None }
+    // both key columns integer-family
+    let lint = match lt.cols[lkci].ty { .TinyInt | .SmallInt | .Int | .BigInt => true, _ => false }
+    let rint = match rt.cols[rkci].ty { .TinyInt | .SmallInt | .Int | .BigInt => true, _ => false }
+    if !lint || !rint { return .None }
+
+    // GROUP BY exactly the right-side (build) key column
+    if sel.group_by.len() != 1u64 { return .None }
+    let gb = sel.group_by[0]
+    if !(gb is .Col { .. }) { return .None }
+    let gside = join_agg_col_side(gb, lt, ltbl, lalias, rt, rtbl, ralias)
+    let gok = if gside is .Some((s2, gc2)) { s2 == 2u64 && gc2 == rkci } else { false }
+    if !gok { return .None }
+
+    // ORDER BY (if any) must be that same group key column only
+    let desc_ord = false
+    let oi: u64 = 0u64
+    while oi < sel.order_by.len() {
+        let oe = sel.order_by[oi]
+        if !(oe.expr is .Col { .. }) { return .None }
+        // unqualified ORDER BY names resolve to output projection aliases first:
+        // if any non-group-key item exposes the same output name, the generic
+        // executor must decide, so decline here
+        if oe.expr is .Col { table, name } {
+            if table.is_empty() {
+                let oname = ascii_to_lower(name)
+                let ai2: u64 = 0u64
+                while ai2 < sel.items.len() {
+                    let it2 = sel.items[ai2]
+                    if it2.expr is .Func { .. } || it2.expr is .Lit(_) {
+                        if ascii_to_lower(select_item_name(it2, ai2)) == oname { return .None }
+                    }
+                    ai2 = ai2 + 1u64
+                }
+            }
+        }
+        let oside = join_agg_col_side(oe.expr, lt, ltbl, lalias, rt, rtbl, ralias)
+        let ook = if oside is .Some((s3, gc3)) { s3 == 2u64 && gc3 == rkci } else { false }
+        if !ook { return .None }
+        if oe.desc { desc_ord = true }
+        oi = oi + 1u64
+    }
+    // mixed asc/desc across multiple keys is meaningless here (same col), accept either
+    // LIMIT/OFFSET must be constant ints when present
+    let lim_n: u64 = 1_000_000_000u64
+    let off_n: u64 = 0u64
+    if sel.limit is .Some(le) {
+        if le is .Lit(lv) {
+            if lv is .Int(n) {
+                if n < 0 { return .None }
+                lim_n = n.to_u64()
+            } else { return .None }
+        } else { return .None }
+    }
+    if sel.offset is .Some(ofe) {
+        if ofe is .Lit(ofv) {
+            if ofv is .Int(ofn) {
+                if ofn < 0 { return .None }
+                off_n = ofn.to_u64()
+            } else { return .None }
+        } else { return .None }
+    }
+
+    // items: group key column, simple aggs over PROBE-side cols or COUNT, consts
+    let naggs: u64 = 0u64
+    let jaggs: Vec<(FastAggKind, u64)> = []   // (kind, probe col idx or u64MAX for star)
+    let item_kind: Vec<u64> = []              // 0=agg 1=groupkey 2=const
+    let item_agg_ix: Vec<u64> = []
+    let item_const: Vec<Value> = []
+    let ii0: u64 = 0u64
+    let agg_count: u64 = 0u64
+    while ii0 < sel.items.len() {
+        let it = sel.items[ii0]
+        let e = it.expr
+        if e is .Func { name, args, distinct } {
+            if distinct { return .None }
+            let uname = ascii_to_upper(name)
+            let kind_opt: Option<FastAggKind> = if uname == "COUNT" {
+                if args.len() == 0u64 || (args.len() == 1u64 && args[0] is .Star { .. }) { .Some(.CountStar) } else { .Some(.CountCol) }
+            } else if uname == "SUM" { .Some(.Sum) }
+            else if uname == "AVG" { .Some(.Avg) }
+            else if uname == "MIN" { .Some(.Min) }
+            else if uname == "MAX" { .Some(.Max) }
+            else { .None }
+            if kind_opt is .None { return .None }
+            let kind = if kind_opt is .Some(k0) { k0 } else { return .None }
+            let colix: u64 = 1_844_674_407_370_000_000u64
+            if kind == .CountStar {
+                // no arg column needed
+            } else {
+                if args.len() != 1u64 { return .None }
+                let a0 = args[0]
+                if !(a0 is .Col { .. }) { return .None }
+                let aside = join_agg_col_side(a0, lt, ltbl, lalias, rt, rtbl, ralias)
+                // aggregates may only scan probe-side columns: build-side values
+                // would need per-duplicate-row materialization this path avoids
+                if aside is .Some((1u64, pac)) {
+                    colix = pac
+                } else { return .None }
+            }
+            item_kind.push(0u64)
+            item_agg_ix.push(naggs)
+            item_const.push(.Null)
+            jaggs.push((kind, colix))
+            naggs = naggs + 1u64
+            agg_count = agg_count + 1u64
+        } else if e is .Col { .. } {
+            // only the group key column itself may be projected
+            let cside = join_agg_col_side(e, lt, ltbl, lalias, rt, rtbl, ralias)
+            let cok = if cside is .Some((s4, gc4)) { s4 == 2u64 && gc4 == rkci } else { false }
+            if !cok { return .None }
+            item_kind.push(1u64)
+            item_agg_ix.push(0u64)
+            item_const.push(.Null)
+        } else if e is .Lit(cvl) {
+            item_kind.push(2u64)
+            item_agg_ix.push(0u64)
+            item_const.push(cvl.clone())
+        } else { return .None }
+        ii0 = ii0 + 1u64
+    }
+    if agg_count == 0u64 { return .None }
+    if lt.page_table_id >= eng.page_store.tables.len_linear() || rt.page_table_id >= eng.page_store.tables.len_linear() { return .None }
+
+    // ── build phase: scan right table, assign one dense ordinal per distinct key ──
+    let rrc = eng.page_store.row_count(rt.page_table_id)
+    let key_to_ord: Map<i64, u64> = Map.new()
+    let ord_mult: Vec<u64> = Vec.with_capacity(if rrc < 1_000_000u64 { rrc } else { 1_000_000u64 })
+    let ord_key: Vec<i64> = Vec.with_capacity(if rrc < 1_000_000u64 { rrc } else { 1_000_000u64 })
+    let nord: u64 = 0u64
+    let lrc = eng.page_store.row_count(lt.page_table_id)
+    let bp = eng.page_store.tables.view_linear()[rt.page_table_id].pages.view_linear()
+    let seen_b: u64 = 0u64
+    let bail = false
+    let pi: u64 = 0u64
+    while pi < bp.len && seen_b < rrc && !bail {
+        std.sync.Shared.with(bp[pi]) { pg =>
+            let si: u64 = 0u64
+            while si < pg.slots.len() && seen_b < rrc && !bail {
+                if pg.slots[si].alive {
+                    seen_b = seen_b + 1u64
+                    if rkci < pg.slots[si].vals.len() {
+                        let kv = pg.slots[si].vals[rkci].clone()
+                        if kv is .Int(kn) {
+                            if key_to_ord.lookup(kn) is .Some(existing) {
+                                ord_mult[existing] = ord_mult[existing] + 1u64
+                            } else {
+                                key_to_ord.insert(kn, nord)
+                                ord_mult.push(1u64)
+                                ord_key.push(kn)
+                                nord = nord + 1u64
+                            }
+                        } else if !(kv is .Null) {
+                            // type-shifted stored values (e.g. Dec after ALTER
+                            // TABLE MODIFY) must never be coerced into integer
+                            // keys: bail so the generic join compares exactly
+                            bail = true
+                        }
+                        // NULL keys never join; skip ordinal
+                    }
+                }
+                si = si + 1u64
+            }
+        }
+        pi = pi + 1u64
+    }
+    if bail { return .None }
+
+    // lazy flat aggregate states: group_slot[ord] is the dense slot of the
+    // first probe match (u64 sentinel while unmatched); states are allocated
+    // only for matched ordinals so wide sparse joins carry zero per-key state
+    let sentinel: u64 = 1_844_674_407_370_000_000u64
+    let group_slot: Vec<u64> = Vec.filled(nord, move sentinel)
+    let flat_states: Vec<FastAggState> = []
+    let matched_ord: Vec<u64> = []
+
+    // ── probe phase: stream left rows, accumulate in place ──
+    let lp = eng.page_store.tables.view_linear()[lt.page_table_id].pages.view_linear()
+    let seen_l: u64 = 0u64
+    let pj2: u64 = 0u64
+    while pj2 < lp.len && seen_l < lrc && !bail {
+        if (pj2 & 31u64) == 0u64 && eng.is_snapshot_aborted() { bail = true }
+        std.sync.Shared.with(lp[pj2]) { pg =>
+            let si: u64 = 0u64
+            while si < pg.slots.len() && seen_l < lrc {
+                if pg.slots[si].alive {
+                    seen_l = seen_l + 1u64
+                    if lkci < pg.slots[si].vals.len() {
+                        let pkv = pg.slots[si].vals[lkci].clone()
+                        if pkv is .Int(kn) {
+                            if key_to_ord.lookup(kn) is .Some(ord) {
+                                let slot = group_slot[ord]
+                                if slot == sentinel {
+                                    slot = matched_ord.len()
+                                    group_slot[ord] = slot
+                                    matched_ord.push(ord)
+                                    let zai: u64 = 0u64
+                                    while zai < naggs {
+                                        flat_states.push(fast_agg_state_new())
+                                        zai = zai + 1u64
+                                    }
+                                }
+                                let mult = ord_mult[ord]
+                                let mi: u64 = 0u64
+                                while mi < mult && !bail {
+                                    if mult > 1u64 && (mi & 255u64) == 255u64 && eng.is_snapshot_aborted() { bail = true }
+                                    let ai: u64 = 0u64
+                                    while ai < naggs {
+                                        let (akind, acol) = jaggs[ai]
+                                        let av: Value = if akind == .CountStar {
+                                            .Int(1)
+                                        } else if acol < pg.slots[si].vals.len() {
+                                            pg.slots[si].vals[acol].clone()
+                                        } else { .Null }
+                                        let six = slot * naggs + ai
+                                        flat_states[six] = fast_update_agg_direct(flat_states[six].clone(), akind, av)
+                                        ai = ai + 1u64
+                                    }
+                                    mi = mi + 1u64
+                                }
+                            }
+                        } else if !(pkv is .Null) {
+                            bail = true
+                        }
+                    }
+                }
+                si = si + 1u64
+            }
+        }
+        pj2 = pj2 + 1u64
+    }
+    if bail { return .None }
+
+    // ── collect matched slots, order by key, emit only LIMIT+OFFSET window ──
+    let keys_t: Vec<i64> = []
+    let ords_t: Vec<u64> = []
+    let nmatch = matched_ord.len()
+    let win = lim_n + off_n
+    if win > 0u64 && win <= 4096u64 && win < nmatch / 4u64 && nmatch > 1u64 {
+        // bounded selection: binary heap of size win instead of sorting everything.
+        // ASC keeps the win smallest keys in a max-heap (root = worst kept);
+        // DESC keeps the win largest in a min-heap. Final entries sorted exactly.
+        let hk: Vec<i64> = []
+        let hs: Vec<u64> = []
+        let si2: u64 = 0u64
+        while si2 < nmatch {
+            let k2 = ord_key[matched_ord[si2]]
+            let use = true
+            if hk.len() >= win {
+                if desc_ord {
+                    if k2 <= hk[0] { use = false }
+                } else {
+                    if k2 >= hk[0] { use = false }
+                }
+            }
+            if use {
+                if hk.len() >= win {
+                    // replace root with the better key, sift down
+                    hk[0] = k2
+                    hs[0] = si2
+                    let ci: u64 = 0u64
+                    while true {
+                        let lft = ci * 2u64 + 1u64
+                        let rgt = ci * 2u64 + 2u64
+                        if lft >= hk.len() { break }
+                        let best = ci
+                        if desc_ord {
+                            if hk[lft] < hk[best] { best = lft }
+                            if rgt < hk.len() && hk[rgt] < hk[best] { best = rgt }
+                        } else {
+                            if hk[lft] > hk[best] { best = lft }
+                            if rgt < hk.len() && hk[rgt] > hk[best] { best = rgt }
+                        }
+                        if best == ci { break }
+                        let tk3 = hk[ci]; hk[ci] = hk[best]; hk[best] = tk3
+                        let ts3 = hs[ci]; hs[ci] = hs[best]; hs[best] = ts3
+                        ci = best
+                    }
+                } else {
+                    hk.push(k2)
+                    hs.push(si2)
+                    let ci = hk.len() - 1u64
+                    while ci > 0u64 {
+                        let par = (ci - 1u64) / 2u64
+                        let up = if desc_ord { hk[ci] < hk[par] } else { hk[ci] > hk[par] }
+                        if !up { break }
+                        let tk3 = hk[ci]; hk[ci] = hk[par]; hk[par] = tk3
+                        let ts3 = hs[ci]; hs[ci] = hs[par]; hs[par] = ts3
+                        ci = par
+                    }
+                }
+            }
+            si2 = si2 + 1u64
+        }
+        // sort the heap contents exactly by key for output order
+        keys_t = hk
+        ords_t = hs
+        if keys_t.len() > 1u64 {
+            flat_mergesort(mut keys_t, mut ords_t, 0u64, keys_t.len(), desc_ord)
+        }
+    } else {
+        let si3: u64 = 0u64
+        while si3 < nmatch {
+            keys_t.push(ord_key[matched_ord[si3]])
+            ords_t.push(si3)
+            si3 = si3 + 1u64
+        }
+        if keys_t.len() > 1u64 {
+            flat_mergesort(mut keys_t, mut ords_t, 0u64, keys_t.len(), desc_ord)
+        }
+    }
+    let ntouch = keys_t.len()
+
+    // headers
+    let cols: Vec<ResultCol> = []
+    let hi2: u64 = 0u64
+    while hi2 < sel.items.len() {
+        let cname = select_item_name(sel.items[hi2], hi2)
+        cols.push(ResultCol { name: cname, table: "", col_type: .Varchar })
+        hi2 = hi2 + 1u64
+    }
+
+    let out: Vec<JoinedRow> = []
+    let start_ix = if off_n < ntouch { off_n } else { ntouch }
+    let end_ix = if start_ix + lim_n < ntouch { start_ix + lim_n } else { ntouch }
+    let wi = start_ix
+    while wi < end_ix {
+        let slot = ords_t[wi]
+        let vals_out: Vec<Value> = []
+        let names: Vec<str> = []
+        let quals: Vec<str> = []
+        let pj3: u64 = 0u64
+        while pj3 < sel.items.len() {
+            if item_kind[pj3] == 0u64 {
+                let (akind, acol) = jaggs[item_agg_ix[pj3]]
+                let fspec = FastAggSpec { kind: akind, col_idx: if acol == 1_844_674_407_370_000_000u64 { .None } else { .Some(acol) }, arg_expr: .None, item_ix: pj3 }
+                vals_out.push(fast_agg_result(fspec, flat_states[slot * naggs + item_agg_ix[pj3]].clone()))
+            } else if item_kind[pj3] == 1u64 {
+                vals_out.push(.Int(keys_t[wi]))
+            } else {
+                vals_out.push(item_const[pj3].clone())
+            }
+            let cname = select_item_name(sel.items[pj3], pj3)
+            names.push(ascii_to_lower(cname))
+            quals.push("")
+            pj3 = pj3 + 1u64
+        }
+        let er = EvalRow { col_names: move names, qual_names: move quals, vals: move vals_out }
+        out.push(JoinedRow { eval_row: er, targets: [] })
+        wi = wi + 1u64
+    }
+    .Some((cols, out))
+}
+
+priv fn try_fast_group_select(
+    eng: Engine,
+    mut sess: Session,
     sel: SelectStmt,
     params: [Value],
 ) -> Option<(Vec<ResultCol>, Vec<JoinedRow>)> needs { std.sys.Clock } {
@@ -3526,7 +4967,7 @@ priv fn try_fast_group_select(
                                     let row_ok = true
                                     if sel.where_expr is .Some(w) {
                                         if fast_eval_simple_expr(w, t, tbl_k, alias, vals, sess, params) is .Some(wv) {
-                                            row_ok = Value.is_truthy(wv)
+                                            row_ok = where_truthy(mut sess, wv)
                                         } else {
                                             bail = true
                                             row_ok = false
@@ -3984,23 +5425,23 @@ priv fn clone_cte_map(src: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>) -> Map<s
 
 priv fn run_select_readonly(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     outer_row: EvalRow,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<Vec<Value>>) needs { std.sys.Clock } {
-    run_select_readonly_scoped(eng, sess, sel, outer_row, Map.new(), params)
+    run_select_readonly_scoped(eng, mut sess, sel, outer_row, Map.new(), params)
 }
 
 priv fn run_select_readonly_scoped(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     outer_row: EvalRow,
     inherited_ctes: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<Vec<Value>>) needs { std.sys.Clock } {
-    let (cols, jrows) = run_select_joined_scoped(eng, sess, sel, outer_row, inherited_ctes, params)
+    let (cols, jrows) = run_select_joined_scoped(eng, mut sess, sel, outer_row, inherited_ctes, params)
     let out: Vec<Vec<Value>> = []
     let i: u64 = 0u64
     while i < jrows.len() {
@@ -4012,17 +5453,17 @@ priv fn run_select_readonly_scoped(
 
 priv fn run_select_joined(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     outer_row: EvalRow,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<JoinedRow>) needs { std.sys.Clock } {
-    run_select_joined_scoped(eng, sess, sel, outer_row, Map.new(), params)
+    run_select_joined_scoped(eng, mut sess, sel, outer_row, Map.new(), params)
 }
 
 priv fn run_select_joined_scoped(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     outer_row: EvalRow,
     inherited_ctes: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
@@ -4035,10 +5476,28 @@ priv fn run_select_joined_scoped(
                 cte_shadows_from = true
             }
         }
+        let sj: u64 = 0u64
+        while sj < sel.joins.len() {
+            if sel.joins[sj].right is .Base { name, .. } {
+                if inherited_ctes.contains(ascii_to_lower(name)) {
+                    cte_shadows_from = true
+                }
+            }
+            sj = sj + 1u64
+        }
     }
     if !cte_shadows_from && outer_row.col_names.len() == 0u64 {
-        if try_fast_group_select(eng, sess, sel, params) is .Some(fast_result) {
+        if try_fast_group_select(eng, mut sess, sel, params) is .Some(fast_result) {
             return fast_result
+        }
+        if try_fast_topk_select(eng, mut sess, sel, params) is .Some(fast_topk) {
+            return fast_topk
+        }
+        if try_fast_join_group_flat(eng, mut sess, sel, params) is .Some(flat_join) {
+            return flat_join
+        }
+        if try_fast_equi_join_agg(eng, sess, sel, params) is .Some(fast_join_agg) {
+            return fast_join_agg
         }
     }
 
@@ -4047,16 +5506,17 @@ priv fn run_select_joined_scoped(
     let ci: u64 = 0u64
     while ci < sel.ctes.len() {
         let cname = ascii_to_lower(sel.ctes[ci].name)
-        let (ccols, crows) = run_select_readonly_scoped(eng, sess, sel.ctes[ci].query, outer_row, clone_cte_map(cte_map), params)
+        let (ccols, crows) = run_select_readonly_scoped(eng, mut sess, sel.ctes[ci].query, outer_row, clone_cte_map(cte_map), params)
         cte_map.insert(cname, (ccols, crows))
         ci = ci + 1u64
     }
 
     // 2. Build FROM + JOINs
-    let working: Vec<JoinedRow> = []
-    if sel.from is .None {
-        working.push(JoinedRow { eval_row: outer_row.clone(), targets: [] })
+    let working_shaped: ShapedRows = if sel.from is .None {
+        let single: Vec<JoinedRow> = [JoinedRow { eval_row: outer_row.clone(), targets: [] }]
+        ShapedRows { rows: single, col_names: outer_row.col_names.clone(), col_quals: outer_row.qual_names.clone() }
     } else if sel.from is .Some(from_tf) {
+        let working: ShapedRows = ShapedRows { rows: [], col_names: [], col_quals: [] }
         // Fast index path for single base table without joins
         let used_fast = false
         if sel.joins.len() == 0u64 {
@@ -4073,16 +5533,32 @@ priv fn run_select_joined_scoped(
             }
         }
         if !used_fast {
-            working = eval_table_factor(eng, sess, from_tf, cte_map, outer_row, params)
+            working = eval_table_factor(eng, mut sess, from_tf, cte_map, outer_row, params)
             let ji: u64 = 0u64
             while ji < sel.joins.len() {
                 let jc = sel.joins[ji]
-                let right_rows = eval_table_factor(eng, sess, jc.right, cte_map, outer_row, params)
-                working = exec_join(eng, sess, working, right_rows, jc.kind, jc.on_expr, params)
+                let right_rows = eval_table_factor(eng, mut sess, jc.right, cte_map, outer_row, params)
+                if pad_empty_outer_join(eng, working, right_rows, jc.kind, jc.on_expr) is .Some(padded) {
+                    working = padded
+                } else {
+                    let (jn, jq) = concat_shape(working.col_names.view_of(), working.col_quals.view_of(), right_rows.col_names.view_of(), right_rows.col_quals.view_of())
+                    let jrows = exec_join(eng, mut sess, working.rows.view_of(), right_rows.rows.view_of(), jc.kind, jc.on_expr, params)
+                    working = ShapedRows { rows: jrows, col_names: move jn, col_quals: move jq }
+                }
                 ji = ji + 1u64
             }
         }
+        working
+    } else {
+        ShapedRows { rows: [], col_names: [], col_quals: [] }
     }
+
+    // 2b. Wildcard header shape: carried out of the FROM/JOIN evaluation itself,
+    // so exact column metadata is known even when the scan yields zero rows and
+    // no table factor ever has to be re-executed for metadata.
+    let ShapedRows { rows, col_names, col_quals } = working_shaped
+    let shape_row = EvalRow { col_names, qual_names: col_quals, vals: [] }
+    let working: Vec<JoinedRow> = rows
 
     // 3. WHERE filter
     let filtered: Vec<JoinedRow> = []
@@ -4091,7 +5567,7 @@ priv fn run_select_joined_scoped(
         while i < working.len() {
             if (i & 255u64) == 0u64 && eng.is_snapshot_aborted() { return ([], []) }
             let v = eval_expr(eng, sess, w, working[i].eval_row, params)
-            if Value.is_truthy(v) {
+            if where_truthy(mut sess, v) {
                 filtered.push(working[i].clone())
             }
             i = i + 1u64
@@ -4112,6 +5588,7 @@ priv fn run_select_joined_scoped(
 
     let proj_cols: Vec<ResultCol> = []
     let proj_rows: Vec<JoinedRow> = []
+    let src_rows: Vec<EvalRow> = []
 
     if has_agg {
         // Collect any column aliases produced with an explicit *_bin COLLATE in a derived subquery
@@ -4127,7 +5604,12 @@ priv fn run_select_joined_scoped(
             let gvals: Vec<Value> = []
             let gi: u64 = 0u64
             while gi < sel.group_by.len() {
-                gvals.push(eval_group_key(eng, sess, sel.group_by[gi], filtered[ri].eval_row, params, bin_cols.view_of()))
+                let gk = eval_group_key(eng, sess, sel.group_by[gi], filtered[ri].eval_row, params, bin_cols.view_of())
+                // a group key decides membership before HAVING: if it overflowed,
+                // grouping on it would merge everything into one phantom group —
+                // this is predicate overflow and must surface as 1690
+                if gk is .Dec(gkd) && Decimal.is_overflow(gkd) { sess.where_overflow = true }
+                gvals.push(gk)
                 gi = gi + 1u64
             }
             let gkey = encode_all_vals_key(gvals)
@@ -4149,7 +5631,7 @@ priv fn run_select_joined_scoped(
         }
 
         // Build result column headers
-        proj_cols = build_select_headers(sel.items, if filtered.len() > 0u64 { filtered[0].eval_row } else { EvalRow.empty() })
+        proj_cols = build_select_headers(sel.items, shape_row)
 
         // Evaluate each group
         let gi: u64 = 0u64
@@ -4159,7 +5641,7 @@ priv fn run_select_joined_scoped(
             let pass_having = true
             if sel.having is .Some(hev) {
                 let hv = eval_agg_expr(eng, sess, hev, grp, params)
-                pass_having = Value.is_truthy(hv)
+                pass_having = where_truthy(mut sess, hv)
             }
             if pass_having {
                 let out_vals: Vec<Value> = []
@@ -4167,22 +5649,43 @@ priv fn run_select_joined_scoped(
                 let out_quals: Vec<str> = []
                 let ii: u64 = 0u64
                 while ii < sel.items.len() {
-                    let v = eval_agg_expr(eng, sess, sel.items[ii].expr, grp, params)
-                    let cname = select_item_name(sel.items[ii], ii)
-                    out_vals.push(move v)
-                    out_names.push(ascii_to_lower(cname))
-                    out_quals.push("")
+                    // Wildcards in an aggregate projection expand into exactly the
+                    // same columns build_select_headers emits (as NULL placeholders),
+                    // so header count and row value count always match and aggregate
+                    // values never shift into the wrong column.
+                    if sel.items[ii].expr is .Star { table: star_tbl } {
+                        let pref = if star_tbl.is_empty() { "" } else { "${ascii_to_lower(star_tbl)}." }
+                        let ci: u64 = 0u64
+                        while ci < shape_row.col_names.len() {
+                            if pref.is_empty() || shape_row.qual_names[ci].starts_with(pref) {
+                                out_vals.push(.Null)
+                                out_names.push(shape_row.col_names[ci].clone())
+                                out_quals.push(shape_row.qual_names[ci].clone())
+                            }
+                            ci = ci + 1u64
+                        }
+                    } else {
+                        let v = eval_agg_expr(eng, sess, sel.items[ii].expr, grp, params)
+                        let cname = select_item_name(sel.items[ii], ii)
+                        out_vals.push(move v)
+                        out_names.push(ascii_to_lower(cname))
+                        out_quals.push("")
+                    }
                     ii = ii + 1u64
                 }
                 let er = EvalRow { col_names: out_names, qual_names: out_quals, vals: out_vals }
                 proj_rows.push(JoinedRow { eval_row: er, targets: [] })
+                if grp.len() > 0u64 {
+                    src_rows.push(grp[0].eval_row.clone())
+                } else {
+                    src_rows.push(EvalRow.empty())
+                }
             }
             gi = gi + 1u64
         }
     } else {
         // Non-aggregate projection (handles *, t.*, aliases)
-        let sample_row = if filtered.len() > 0u64 { filtered[0].eval_row } else { EvalRow.empty() }
-        proj_cols = build_select_headers(sel.items, sample_row)
+        proj_cols = build_select_headers(sel.items, shape_row)
 
         let ri: u64 = 0u64
         while ri < filtered.len() {
@@ -4196,8 +5699,13 @@ priv fn run_select_joined_scoped(
                 match sel.items[ii].expr {
                     .Star { table: star_tbl } => {
                         let pref = if star_tbl.is_empty() { "" } else { "${ascii_to_lower(star_tbl)}." }
+                        // Scan only the factor's own columns (the schema shape width
+                        // used by build_select_headers), never the trailing outer_row
+                        // values correlated rows carry for expression lookup — copying
+                        // those would emit extra unannounced values and shift every
+                        // subsequent projected column.
                         let ci: u64 = 0u64
-                        while ci < src.vals.len() {
+                        while ci < src.vals.len() && ci < shape_row.col_names.len() {
                             if pref.is_empty() || src.qual_names[ci].starts_with(pref) {
                                 out_vals.push(src.vals[ci].clone())
                                 out_names.push(src.col_names[ci].clone())
@@ -4228,6 +5736,7 @@ priv fn run_select_joined_scoped(
             // Merge source columns at end for ORDER BY evaluation on non-projected columns
             let full_row = EvalRow { col_names: out_names, qual_names: out_quals, vals: out_vals }
             proj_rows.push(JoinedRow { eval_row: full_row, targets: filtered[ri].targets.clone() })
+            src_rows.push(filtered[ri].eval_row.clone())
             ri = ri + 1u64
         }
     }
@@ -4236,15 +5745,18 @@ priv fn run_select_joined_scoped(
     if sel.distinct {
         let seen: Set<Vec<u8>> = Set.new()
         let dedup: Vec<JoinedRow> = []
+        let dedup_src: Vec<EvalRow> = []
         let i: u64 = 0u64
         while i < proj_rows.len() {
             let k = encode_all_vals_key(proj_rows[i].eval_row.vals)
             if seen.insert(move k) {
                 dedup.push(proj_rows[i].clone())
+                dedup_src.push(src_rows[i].clone())
             }
             i = i + 1u64
         }
         proj_rows = dedup
+        src_rows = dedup_src
     }
 
     // 6. ORDER BY (insertion sort / merge sort for deterministic ordering)
@@ -4265,20 +5777,34 @@ priv fn run_select_joined_scoped(
                         Value.Int(pos)
                     }
                 } else {
-                    let use_src_first = !has_agg && i < filtered.len() && !(oe is .Col { .. })
+                    let use_src_first = !has_agg && i < src_rows.len() && !(oe is .Col { .. })
                     if use_src_first {
-                        let v_src = eval_expr(eng, sess, oe, filtered[i].eval_row, params)
+                        let v_src = eval_expr(eng, sess, oe, src_rows[i], params)
                         if Value.is_null(v_src) {
                             eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
                         } else {
                             v_src
                         }
                     } else {
-                        let v1 = eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
-                        if Value.is_null(v1) && !has_agg && i < filtered.len() {
-                            eval_expr(eng, sess, oe, filtered[i].eval_row, params)
+                        // Qualified column references (ORDER BY r.k) name source
+                        // table columns, never projection aliases — resolve them
+                        // against the source row first so an output alias shadowing
+                        // the same bare name cannot capture the tie-break.
+                        let qual_col = oe is .Col { table, .. } && !match oe { .Col { table, .. } => table.is_empty(), _ => true }
+                        if qual_col && i < src_rows.len() {
+                            let v_src = eval_expr(eng, sess, oe, src_rows[i], params)
+                            if Value.is_null(v_src) {
+                                eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
+                            } else {
+                                v_src
+                            }
                         } else {
-                            v1
+                            let v1 = eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
+                            if Value.is_null(v1) && !has_agg && i < src_rows.len() {
+                                eval_expr(eng, sess, oe, src_rows[i], params)
+                            } else {
+                                v1
+                            }
                         }
                     }
                 }
@@ -4288,12 +5814,42 @@ priv fn run_select_joined_scoped(
             sort_keys.push(move kv)
             i = i + 1u64
         }
+        // Bounded top-K pre-selection: when LIMIT k [OFFSET o] is small, keep only
+        // the best k+o rows in a size-(k+o) max-heap instead of sorting all N rows.
+        // Exact parity with a full sort is guaranteed by the total order (sort keys
+        // plus original-position tiebreak). Safe here because DISTINCT dedup and
+        // window evaluation have already been applied to proj_rows, and skipped
+        // entirely when a UNION concatenates further rows afterwards.
+        if sel.union_next is .None {
+            if sel.limit is .Some(le) {
+                let lv = Value.as_i64(eval_expr(eng, sess, le, EvalRow.empty(), params)) ?? -1
+                let ov: i64 = if sel.offset is .Some(oe) {
+                    Value.as_i64(eval_expr(eng, sess, oe, EvalRow.empty(), params)) ?? 0
+                } else { 0 }
+                if lv >= 0 {
+                    let cap = lv.to_u64() + (if ov > 0 { ov.to_u64() } else { 0u64 })
+                    if cap >= 1u64 && cap <= 4096u64 && cap < proj_rows.len() && sort_keys_homogeneous(sort_keys.view_of(), sel.order_by.len()) {
+                        let keep = topk_select(eng, sort_keys.view_of(), sel.order_by, cap)
+                        let trimmed_rows: Vec<JoinedRow> = []
+                        let trimmed_keys: Vec<Vec<Value>> = []
+                        let ki: u64 = 0u64
+                        while ki < keep.len() {
+                            trimmed_rows.push(proj_rows[keep[ki]].clone())
+                            trimmed_keys.push(sort_keys[keep[ki]].clone())
+                            ki = ki + 1u64
+                        }
+                        proj_rows = move trimmed_rows
+                        sort_keys = move trimmed_keys
+                    }
+                }
+            }
+        }
         sort_joined_rows(eng, mut proj_rows, mut sort_keys, sel.order_by)
     }
 
     // 7. UNION / UNION ALL
     if sel.union_next is .Some(next_sel) {
-        let (_, next_rows) = run_select_joined_scoped(eng, sess, next_sel, outer_row, clone_cte_map(cte_map), params)
+        let (_, next_rows) = run_select_joined_scoped(eng, mut sess, next_sel, outer_row, clone_cte_map(cte_map), params)
         let ni: u64 = 0u64
         while ni < next_rows.len() {
             proj_rows.push(next_rows[ni].clone())
@@ -4341,23 +5897,134 @@ priv fn run_select_joined_scoped(
     (proj_cols, proj_rows)
 }
 
-priv fn sort_joined_rows(eng: Engine, mut rows: Vec<JoinedRow>, mut keys: Vec<Vec<Value>>, order_by: [OrderItem]) needs { std.sys.Clock } {
-    let n = rows.len()
-    let i: u64 = 1u64
+// Total ordering over row indices: sort keys first, original position as tiebreak.
+// The tiebreak makes the order total and deterministic, so bounded top-K selection
+// and full sorting always agree exactly (including on ties).
+priv fn cmp_key_idx(keys: [Vec<Value>], ia: u64, ib: u64, order_by: [OrderItem]) -> Ordering {
+    let c = compare_sort_keys(keys[ia], keys[ib], order_by)
+    if c != Ordering.Equal { return c }
+    if ia < ib { return Ordering.Less }
+    if ia > ib { return Ordering.Greater }
+    Ordering.Equal
+}
+
+// Bottom-up stable mergesort over an index permutation: O(N log N) comparisons
+// with O(N) u64 scratch instead of the old O(N^2) insertion sort.
+priv fn mergesort_idx(eng: Engine, mut idx: Vec<u64>, keys: [Vec<Value>], order_by: [OrderItem]) needs { std.sys.Clock } {
+    let n = idx.len()
+    if n < 2u64 { return }
+    let tmp: Vec<u64> = []
+    let z: u64 = 0u64
+    while z < n { tmp.push(0u64); z = z + 1u64 }
+    let width: u64 = 1u64
+    while width < n {
+        let start: u64 = 0u64
+        while start < n {
+            let mid = if start + width < n { start + width } else { n }
+            let end = if start + width * 2u64 < n { start + width * 2u64 } else { n }
+            let a = start
+            let b = mid
+            let t = start
+            while t < end {
+                let take_a = if a >= mid {
+                    false
+                } else if b >= end {
+                    true
+                } else {
+                    cmp_key_idx(keys, idx[a], idx[b], order_by) != Ordering.Greater
+                }
+                if take_a {
+                    tmp[t] = idx[a]
+                    a = a + 1u64
+                } else {
+                    tmp[t] = idx[b]
+                    b = b + 1u64
+                }
+                t = t + 1u64
+            }
+            start = end
+        }
+        let c: u64 = 0u64
+        while c < n {
+            idx[c] = tmp[c]
+            c = c + 1u64
+        }
+        if eng.is_snapshot_aborted() { return }
+        width = width * 2u64
+    }
+}
+
+// Max-heap operations over row indices ordered by cmp_key_idx: the root is always
+// the worst (greatest) row currently kept, so better rows can evict it.
+priv fn heap_sift_down(mut h: Vec<u64>, pos: u64, keys: [Vec<Value>], order_by: [OrderItem]) {
+    let n = h.len()
+    let i = pos
+    while true {
+        let l = i * 2u64 + 1u64
+        let r = i * 2u64 + 2u64
+        let largest = i
+        if l < n && cmp_key_idx(keys, h[l], h[largest], order_by) == Ordering.Greater { largest = l }
+        if r < n && cmp_key_idx(keys, h[r], h[largest], order_by) == Ordering.Greater { largest = r }
+        if largest == i { return }
+        let tmp = h[i]
+        h[i] = h[largest]
+        h[largest] = tmp
+        i = largest
+    }
+}
+
+priv fn heap_sift_up(mut h: Vec<u64>, pos: u64, keys: [Vec<Value>], order_by: [OrderItem]) {
+    let i = pos
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if cmp_key_idx(keys, h[i], h[parent], order_by) != Ordering.Greater { return }
+        let tmp = h[i]
+        h[i] = h[parent]
+        h[parent] = tmp
+        i = parent
+    }
+}
+
+// Bounded top-K selection: keep exactly the best `cap` row indices per the total
+// order using a binary max-heap of size cap — O(N log cap) time, O(cap) memory.
+priv fn topk_select(eng: Engine, keys: [Vec<Value>], order_by: [OrderItem], cap: u64) -> Vec<u64> needs { std.sys.Clock } {
+    let n = keys.len
+    let heap: Vec<u64> = []
+    let i: u64 = 0u64
     while i < n {
-        if (i & 255u64) == 0u64 && eng.is_snapshot_aborted() { return }
-        let j = i
-        while j > 0u64 && compare_sort_keys(keys[j - 1u64], keys[j], order_by) == Ordering.Greater {
-            let tmp_r = rows[j - 1u64].clone()
-            rows[j - 1u64] = rows[j].clone()
-            rows[j] = tmp_r
-            let tmp_k = keys[j - 1u64].clone()
-            keys[j - 1u64] = keys[j].clone()
-            keys[j] = tmp_k
-            j = j - 1u64
+        if (i & 255u64) == 0u64 && eng.is_snapshot_aborted() { return [] }
+        if heap.len() < cap {
+            heap.push(i)
+            heap_sift_up(mut heap, heap.len() - 1u64, keys, order_by)
+        } else if cmp_key_idx(keys, i, heap[0], order_by) == Ordering.Less {
+            heap[0] = i
+            heap_sift_down(mut heap, 0u64, keys, order_by)
         }
         i = i + 1u64
     }
+    move heap
+}
+
+priv fn sort_joined_rows(eng: Engine, mut rows: Vec<JoinedRow>, mut keys: Vec<Vec<Value>>, order_by: [OrderItem]) needs { std.sys.Clock } {
+    let n = rows.len()
+    if n < 2u64 { return }
+    let idx: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        idx.push(i)
+        i = i + 1u64
+    }
+    mergesort_idx(eng, mut idx, keys.view_of(), order_by)
+    let new_rows: Vec<JoinedRow> = []
+    let new_keys: Vec<Vec<Value>> = []
+    let w: u64 = 0u64
+    while w < n {
+        new_rows.push(rows[idx[w]].clone())
+        new_keys.push(keys[idx[w]].clone())
+        w = w + 1u64
+    }
+    rows = move new_rows
+    keys = move new_keys
 }
 
 priv fn compare_sort_keys(a: [Value], b: [Value], order_by: [OrderItem]) -> Ordering {
@@ -4373,6 +6040,45 @@ priv fn compare_sort_keys(a: [Value], b: [Value], order_by: [OrderItem]) -> Orde
         i = i + 1u64
     }
     Ordering.Equal
+}
+
+// Type-class homogeneity guard for bounded top-K parity: Value.cmp switches
+// between numeric and lexical comparison for mixed text/numeric keys, which
+// is not a transitive ordering. Heap selection and mergesort require
+// transitivity, so mixed-class key columns must fall back to the full sort
+// path of the calling layer (bit 1 = numeric, bit 2 = text, bit 3 = other).
+priv fn sort_key_class_mask(v: Value) -> u64 {
+    match v {
+        .Null => 0u64,
+        .Int(_) => 1u64,
+        .Dec(_) => 1u64,
+        .Float(_) => 1u64,
+        .Text(_) => 2u64,
+        _ => 4u64,
+    }
+}
+
+priv fn sort_keys_homogeneous(keys: [Vec<Value>], ncols: u64) -> bool {
+    let masks: Vec<u64> = []
+    let z: u64 = 0u64
+    while z < ncols { masks.push(0u64); z = z + 1u64 }
+    let i: u64 = 0u64
+    while i < keys.len {
+        let j: u64 = 0u64
+        while j < ncols && j < keys[i].len() {
+            let m = sort_key_class_mask(keys[i][j])
+            if m == 4u64 { return false }
+            masks[j] = masks[j] | m
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let k: u64 = 0u64
+    while k < ncols {
+        if masks[k] == 3u64 { return false }
+        k = k + 1u64
+    }
+    true
 }
 
 priv fn collect_bin_cols_from_select(sel: SelectStmt, mut out: Vec<str>) {
@@ -4637,6 +6343,28 @@ priv fn eval_agg_expr(
             if op == .Add || op == .Sub || op == .Mul || op == .Div || op == .Mod {
                 return eval_arith(op, lv, rv)
             }
+            // logical operators keep eval_expr's short-circuit value semantics:
+            // a decisive left side wins even when the right side overflowed
+            if op == .And {
+                if lv is .Dec(ad2) && Decimal.is_overflow(ad2) { return lv }
+                if !Value.is_null(lv) && !Value.is_truthy(lv) { return .Int(0) }
+                if rv is .Dec(bd2) && Decimal.is_overflow(bd2) { return rv }
+                if !Value.is_null(rv) && !Value.is_truthy(rv) { return .Int(0) }
+                if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+                return .Int(1)
+            }
+            if op == .Or {
+                if lv is .Dec(ad3) && Decimal.is_overflow(ad3) { return lv }
+                if !Value.is_null(lv) && Value.is_truthy(lv) { return .Int(1) }
+                if rv is .Dec(bd3) && Decimal.is_overflow(bd3) { return rv }
+                if !Value.is_null(rv) && Value.is_truthy(rv) { return .Int(1) }
+                if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+                return .Int(0)
+            }
+            // overflow propagates through comparisons exactly like eval_expr:
+            // collapsing the sentinel into a boolean here would hide 1690 in HAVING
+            if lv is .Dec(ld) && Decimal.is_overflow(ld) { return lv }
+            if rv is .Dec(rd) && Decimal.is_overflow(rd) { return rv }
             if Value.is_null(lv) || Value.is_null(rv) { return .Null }
             let c = Value.cmp(lv, rv)
             match op {
@@ -4646,8 +6374,6 @@ priv fn eval_agg_expr(
                 .Le => .Int(if c != Ordering.Greater { 1 } else { 0 }),
                 .Gt => .Int(if c == Ordering.Greater { 1 } else { 0 }),
                 .Ge => .Int(if c != Ordering.Less { 1 } else { 0 }),
-                .And => .Int(if Value.is_truthy(lv) && Value.is_truthy(rv) { 1 } else { 0 }),
-                .Or => .Int(if Value.is_truthy(lv) || Value.is_truthy(rv) { 1 } else { 0 }),
                 _ => .Null,
             }
         }
@@ -4699,7 +6425,7 @@ priv fn build_joined_from_live(
     tcols: [ColDef],
     lrows: [LiveRow],
     outer_row: EvalRow,
-) -> Vec<JoinedRow> {
+) -> ShapedRows {
     let base_names: Vec<str> = []
     let base_quals: Vec<str> = []
     let ci: u64 = 0u64
@@ -4715,7 +6441,11 @@ priv fn build_joined_from_live(
         let cn = base_names.clone()
         let qn = base_quals.clone()
         let vs = lrows[ri].vals.clone()
-        // Append outer_row for correlated subqueries
+        // Append outer_row for correlated lookups. Rows carry it, but the
+        // ShapedRows schema shape below deliberately does NOT: outer columns
+        // belong to the enclosing query, not this factor. Otherwise null-padding
+        // an empty outer-join side would emit NULL copies that precede and
+        // shadow the real outer-query values in merged rows.
         let oi: u64 = 0u64
         while oi < outer_row.vals.len() {
             cn.push(outer_row.col_names[oi].clone())
@@ -4727,17 +6457,18 @@ priv fn build_joined_from_live(
         out.push(JoinedRow { eval_row: EvalRow { col_names: cn, qual_names: qn, vals: vs }, targets: move tgts })
         ri = ri + 1u64
     }
-    out
+    // Schema shape describes ONLY this factor's own columns (see above).
+    ShapedRows { rows: out, col_names: base_names, col_quals: base_quals }
 }
 
 priv fn eval_table_factor(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     tf: TableFactor,
     cte_map: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
     outer_row: EvalRow,
     params: [Value],
-) -> Vec<JoinedRow> needs { std.sys.Clock } {
+) -> ShapedRows needs { std.sys.Clock } {
     match tf {
         .Base { db, name, alias } => {
             let db_k = resolve_db(db, sess)
@@ -4751,13 +6482,13 @@ priv fn eval_table_factor(
 
             // Virtual information_schema tables
             if db_k == "information_schema" {
-                return query_information_schema(eng, tbl_k, eff_alias)
+                return query_information_schema(eng, tbl_k, eff_alias).1
             }
 
             // Check views
             if eng.dbs.get_view(db_k) is .Some(d) {
                 if d.views.get_view(tbl_k) is .Some(vd) {
-                    let (vcols, vrows) = run_select_readonly(eng, sess, vd.query.clone(), outer_row, params)
+                    let (vcols, vrows) = run_select_readonly(eng, mut sess, vd.query.clone(), outer_row, params)
                     return build_joined_from_result(eff_alias, vcols, vrows)
                 }
             }
@@ -4765,19 +6496,25 @@ priv fn eval_table_factor(
             if scan_table_visible(eng, sess, db_k, tbl_k) is .Some((tcols, lrows)) {
                 return build_joined_from_live(db_k, tbl_k, eff_alias, tcols, lrows, outer_row)
             }
-            []
+            ShapedRows { rows: [], col_names: [], col_quals: [] }
         }
         .Subquery { query, alias } => {
-            let (scols, srows) = run_select_readonly_scoped(eng, sess, query, outer_row, clone_cte_map(cte_map), params)
+            let (scols, srows) = run_select_readonly_scoped(eng, mut sess, query, outer_row, clone_cte_map(cte_map), params)
             let eff_alias = ascii_to_lower(alias)
             build_joined_from_result(eff_alias, scols, srows)
         }
         .Grouped { left, joins } => {
-            let acc = eval_table_factor(eng, sess, left, cte_map, outer_row, params)
+            let acc = eval_table_factor(eng, mut sess, left, cte_map, outer_row, params)
             let ji: u64 = 0u64
             while ji < joins.len() {
-                let r = eval_table_factor(eng, sess, joins[ji].right, cte_map, outer_row, params)
-                acc = exec_join(eng, sess, acc, r, joins[ji].kind, joins[ji].on_expr, params)
+                let r = eval_table_factor(eng, mut sess, joins[ji].right, cte_map, outer_row, params)
+                if pad_empty_outer_join(eng, acc, r, joins[ji].kind, joins[ji].on_expr) is .Some(padded) {
+                    acc = padded
+                } else {
+                    let (jn, jq) = concat_shape(acc.col_names.view_of(), acc.col_quals.view_of(), r.col_names.view_of(), r.col_quals.view_of())
+                    let jrows = exec_join(eng, mut sess, acc.rows.view_of(), r.rows.view_of(), joins[ji].kind, joins[ji].on_expr, params)
+                    acc = ShapedRows { rows: jrows, col_names: move jn, col_quals: move jq }
+                }
                 ji = ji + 1u64
             }
             acc
@@ -4785,7 +6522,7 @@ priv fn eval_table_factor(
     }
 }
 
-priv fn build_joined_from_result(eff_alias: str, cols: [ResultCol], rows: [Vec<Value>]) -> Vec<JoinedRow> {
+priv fn build_joined_from_result(eff_alias: str, cols: [ResultCol], rows: [Vec<Value>]) -> ShapedRows {
     let base_names: Vec<str> = []
     let base_quals: Vec<str> = []
     let ci: u64 = 0u64
@@ -4804,7 +6541,7 @@ priv fn build_joined_from_result(eff_alias: str, cols: [ResultCol], rows: [Vec<V
         })
         ri = ri + 1u64
     }
-    out
+    ShapedRows { rows: out, col_names: base_names, col_quals: base_quals }
 }
 
 priv fn merge_joined_rows(l: JoinedRow, r: JoinedRow) -> JoinedRow {
@@ -4827,21 +6564,28 @@ priv fn merge_joined_rows(l: JoinedRow, r: JoinedRow) -> JoinedRow {
     JoinedRow { eval_row: EvalRow { col_names: cn, qual_names: qn, vals: vs }, targets: move tgts }
 }
 
-priv fn make_null_pad(sample: JoinedRow) -> JoinedRow {
+// Null-padded placeholder row for outer joins, built from the side's exact
+// schema shape so even a completely empty nullable side contributes its full
+// column set (as NULLs) instead of zero columns.
+priv fn make_null_pad_from_shape(col_names: [str], col_quals: [str]) -> JoinedRow {
     let vs: Vec<Value> = []
-    let i: u64 = 0u64
-    while i < sample.eval_row.col_names.len() {
+    let cn: Vec<str> = []
+    let qn: Vec<str> = []
+    let ci: u64 = 0u64
+    while ci < col_names.len {
         vs.push(.Null)
-        i = i + 1u64
+        cn.push(col_names[ci].clone())
+        qn.push(col_quals[ci].clone())
+        ci = ci + 1u64
     }
     JoinedRow {
-        eval_row: EvalRow {
-            col_names: sample.eval_row.col_names.clone(),
-            qual_names: sample.eval_row.qual_names.clone(),
-            vals: vs,
-        },
+        eval_row: EvalRow { col_names: cn, qual_names: qn, vals: vs },
         targets: [],
     }
+}
+
+priv fn make_null_pad(sample: JoinedRow) -> JoinedRow {
+    make_null_pad_from_shape(sample.eval_row.col_names.view_of(), sample.eval_row.qual_names.view_of())
 }
 
 priv fn cross_join(left: [JoinedRow], right: [JoinedRow]) -> Vec<JoinedRow> {
@@ -4858,9 +6602,304 @@ priv fn cross_join(left: [JoinedRow], right: [JoinedRow]) -> Vec<JoinedRow> {
     out
 }
 
-priv fn exec_join(
+
+// ─── Hash equi-join ───
+// Extract conjunctive equality column pairs from the ON expression and probe a
+// hash index of the smaller side in O(N + M) instead of the O(N*M) nested loop.
+// Correctness rules:
+//  - the full ON expression is still evaluated on every candidate merged row,
+//    so residual/non-equi predicates are exact;
+//  - key encoding is type-consistent with Value.cmp equality: integers/decimals
+//    share one canonical exact-decimal encoding, text uses ascii-ci-folded bytes
+//    (ci equality is implied by any stronger binary collation equality);
+//  - any Float/Blob key value or mixed text<->numeric key types make hashing
+//    inconsistent with SQL comparison coercion, so we fall back to nested loop.
+
+priv fn resolve_join_col_index(col_names: [str], qual_names: [str], table: str, name: str) -> Option<u64> {
+    let low_n = ascii_to_lower(name)
+    if !table.is_empty() {
+        let key = "${ascii_to_lower(table)}.$low_n"
+        let i: u64 = 0u64
+        while i < qual_names.len {
+            if qual_names[i] == key { return .Some(i) }
+            i = i + 1u64
+        }
+        return .None
+    }
+    let j: u64 = 0u64
+    while j < col_names.len {
+        if col_names[j] == low_n { return .Some(j) }
+        j = j + 1u64
+    }
+    .None
+}
+
+// Classify one equality conjunct `a = b` of plain column references into owning
+// sides. Returns (left_idx, right_idx, ok): ok=false when not a usable equi pair.
+priv fn classify_equi_pair(
+    a: Expr,
+    b: Expr,
+    lcn: [str], lqn: [str],
+    rcn: [str], rqn: [str],
+) -> Option<(u64, u64)> {
+    if !(a is .Col { .. }) || !(b is .Col { .. }) { return .None }
+    if a is .Col { table: ta, name: na } {
+        if b is .Col { table: tb, name: nb } {
+            let la = resolve_join_col_index(lcn, lqn, ta, na)
+            let ra = resolve_join_col_index(rcn, rqn, ta, na)
+            let lb = resolve_join_col_index(lcn, lqn, tb, nb)
+            let rb = resolve_join_col_index(rcn, rqn, tb, nb)
+            // Unqualified columns are ambiguous when both sides carry the name.
+            let a_ambig = ta.is_empty() && la is .Some(_) && ra is .Some(_)
+            let b_ambig = tb.is_empty() && lb is .Some(_) && rb is .Some(_)
+            if a_ambig || b_ambig { return .None }
+            // Orientation 1: a in left, b in right.
+            if la is .Some(ai) {
+                if rb is .Some(bi) {
+                    // qualified columns must not resolve in the wrong side at all;
+                    // if they do (self-join aliasing edge), skip hashing.
+                    if !ta.is_empty() && ra is .Some(_) { return .None }
+                    if !tb.is_empty() && lb is .Some(_) { return .None }
+                    return .Some((ai, bi))
+                }
+            }
+            // Orientation 2: b in left, a in right.
+            if lb is .Some(bi) {
+                if ra is .Some(ai) {
+                    if !ta.is_empty() && la is .Some(_) { return .None }
+                    if !tb.is_empty() && rb is .Some(_) { return .None }
+                    return .Some((bi, ai))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_and_conjuncts(e: Expr, mut out: Vec<Expr>) {
+    if e is .Binary { op, left, right } {
+        if op == .And {
+            collect_and_conjuncts(left, mut out)
+            collect_and_conjuncts(right, mut out)
+            return
+        }
+    }
+    out.push(e.clone())
+}
+
+// Canonical join-key encoding consistent with Value.cmp equality for homogeneous
+// key types. Returns (key_bytes, kind, has_null): kind 0 = no non-null value seen,
+// 1 = numeric, 2 = text, -1 = poisoned (Float/Blob or mixed numeric/text keys).
+// Integers and decimals share the numeric tag because decimal trailing-zero
+// normalization reduces integer-valued decimals to the exact integer encoding.
+priv fn build_join_key(vals: [Value], idxs: [u64]) -> (Vec<u8>, i64, bool) {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let kind: i64 = 0
+    let has_null = false
+    let i: u64 = 0u64
+    while i < idxs.len {
+        let v = vals[idxs[i]].clone()
+        if Value.is_null(v) {
+            has_null = true
+        } else if v is .Int(n) {
+            if kind == 2 { kind = -1 } else if kind == 0 { kind = 1 }
+            out.push_byte(1u8)
+            out.push_u64_be(n.to_u64() ^ 0x8000_0000_0000_0000u64)
+            out.push_byte(0u8)
+        } else if v is .Dec(d) {
+            if Decimal.is_overflow(d) {
+                kind = -1
+            } else {
+                if kind == 2 { kind = -1 } else if kind == 0 { kind = 1 }
+                // Normalize: strip trailing fractional zeros so 1.5 == 1.50 and
+                // integer-valued decimals collapse to the integer encoding.
+                let dv = d.val
+                let ds = d.scale
+                if dv == 0 {
+                    ds = 0u8
+                } else {
+                    while ds > 0u8 && (dv % 10) == 0 {
+                        dv = dv / 10
+                        ds = ds - 1u8
+                    }
+                }
+                out.push_byte(1u8)
+                out.push_u64_be(dv.to_u64() ^ 0x8000_0000_0000_0000u64)
+                out.push_byte(ds)
+            }
+        } else if v is .Text(t) {
+            if kind == 1 { kind = -1 } else if kind == 0 { kind = 2 }
+            out.push_byte(2u8)
+            let b: [u8] = t
+            let j: u64 = 0u64
+            while j < b.len {
+                out.push_byte(ascii_lower_byte(b[j]))
+                j = j + 1u64
+            }
+            out.push_byte(255u8)
+        } else {
+            kind = -1
+        }
+        if kind == -1 { break }
+        i = i + 1u64
+    }
+    (std.bytes.Bytes.into_vec(move out), kind, has_null)
+}
+
+priv fn merge_join_kind_scan(eng: Engine, rows: [JoinedRow], idxs: [u64]) -> i64 needs { std.sys.Clock } {
+    let kind: i64 = 0
+    let i: u64 = 0u64
+    while i < rows.len {
+        let (_, kd, _) = build_join_key(rows[i].eval_row.vals.view_of(), idxs)
+        if kd == -1 { return -1 }
+        if kd != 0 {
+            if kind == 0 { kind = kd } else if kind != kd { return -1 }
+        }
+        i = i + 1u64
+    }
+    kind
+}
+
+priv fn try_hash_join(
     eng: Engine,
     sess: Session,
+    left: [JoinedRow],
+    right: [JoinedRow],
+    kind: JoinKind,
+    on_expr: Expr,
+    params: [Value],
+) -> Option<Vec<JoinedRow>> needs { std.sys.Clock } {
+    if left.len == 0u64 || right.len == 0u64 { return .None }
+    let conjuncts: Vec<Expr> = []
+    collect_and_conjuncts(on_expr, mut conjuncts)
+    let pairs: Vec<(u64, u64)> = []
+    let ci: u64 = 0u64
+    while ci < conjuncts.len() {
+        if conjuncts[ci] is .Binary { op, left: ca, right: cb } {
+            if op == .Eq {
+                if classify_equi_pair(
+                    ca, cb,
+                    left[0].eval_row.col_names.view_of(), left[0].eval_row.qual_names.view_of(),
+                    right[0].eval_row.col_names.view_of(), right[0].eval_row.qual_names.view_of(),
+                ) is .Some(pr) {
+                    pairs.push(pr)
+                }
+            }
+        }
+        ci = ci + 1u64
+    }
+    if pairs.len() == 0u64 { return .None }
+    // When every conjunct of the ON expression is one of the extracted equi pairs,
+    // hash-key equality already implies the full predicate for validated homogeneous
+    // key types, so candidate rows need no residual re-evaluation.
+    let skip_residual = pairs.len() == conjuncts.len()
+
+    let lidx: Vec<u64> = []
+    let ridx: Vec<u64> = []
+    let pi: u64 = 0u64
+    while pi < pairs.len() {
+        lidx.push(pairs[pi].0)
+        ridx.push(pairs[pi].1)
+        pi = pi + 1u64
+    }
+
+    // Type-compatibility: key values must be uniformly numeric or uniformly text
+    // across both sides; anything else makes hash equality inconsistent with SQL
+    // comparison coercion and falls back to the nested loop.
+    let left_kind = merge_join_kind_scan(eng, left, lidx.view_of())
+    if left_kind == -1 { return .None }
+    let right_kind = merge_join_kind_scan(eng, right, ridx.view_of())
+    if right_kind == -1 { return .None }
+    if left_kind != 0 && right_kind != 0 && left_kind != right_kind { return .None }
+
+    // Build hash on the right side: key -> right row indices.
+    let table: Map<Vec<u8>, Vec<u64>> = Map.new()
+    let ri: u64 = 0u64
+    while ri < right.len {
+        if (ri & 255u64) == 0u64 && eng.is_snapshot_aborted() { return .Some([]) }
+        let (k, kd, has_null) = build_join_key(right[ri].eval_row.vals.view_of(), ridx.view_of())
+        if kd == -1 { return .None }
+        if !has_null {
+            let ids: Vec<u64> = table.remove(k.clone()) ?? []
+            ids.push(ri)
+            table.insert(move k, move ids)
+        }
+        ri = ri + 1u64
+    }
+
+    let out: Vec<JoinedRow> = []
+    if kind == .Right {
+        // Probe reversed: iterate right rows, match into left rows.
+        let ltable: Map<Vec<u8>, Vec<u64>> = Map.new()
+        let li2: u64 = 0u64
+        while li2 < left.len {
+            if (li2 & 255u64) == 0u64 && eng.is_snapshot_aborted() { return .Some([]) }
+            let (k, kd, has_null) = build_join_key(left[li2].eval_row.vals.view_of(), lidx.view_of())
+            if kd == -1 { return .None }
+            if !has_null {
+                let ids: Vec<u64> = ltable.remove(k.clone()) ?? []
+                ids.push(li2)
+                ltable.insert(move k, move ids)
+            }
+            li2 = li2 + 1u64
+        }
+        let left_null = make_null_pad(left[0])
+        let rj: u64 = 0u64
+        while rj < right.len {
+            if (rj & 255u64) == 0u64 && eng.is_snapshot_aborted() { return .Some([]) }
+            let matched = false
+            let (pk, _, has_null) = build_join_key(right[rj].eval_row.vals.view_of(), ridx.view_of())
+            if !has_null {
+                if ltable.get_view(pk.clone()) is .Some(ids) {
+                    let ii: u64 = 0u64
+                    while ii < ids.len() {
+                        let merged = merge_joined_rows(left[ids[ii]], right[rj])
+                        if skip_residual || Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                            out.push(move merged)
+                            matched = true
+                        }
+                        ii = ii + 1u64
+                    }
+                }
+            }
+            if !matched {
+                out.push(merge_joined_rows(left_null, right[rj]))
+            }
+            rj = rj + 1u64
+        }
+        return .Some(out)
+    }
+
+    let right_null = make_null_pad(right[0])
+    let li: u64 = 0u64
+    while li < left.len {
+        if (li & 255u64) == 0u64 && eng.is_snapshot_aborted() { return .Some([]) }
+        let matched = false
+        let (pk, _, has_null) = build_join_key(left[li].eval_row.vals.view_of(), lidx.view_of())
+        if !has_null {
+            if table.get_view(pk.clone()) is .Some(ids) {
+                let ii: u64 = 0u64
+                while ii < ids.len() {
+                    let merged = merge_joined_rows(left[li], right[ids[ii]])
+                    if skip_residual || Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                        out.push(move merged)
+                        matched = true
+                    }
+                    ii = ii + 1u64
+                }
+            }
+        }
+        if !matched && kind == .Left {
+            out.push(merge_joined_rows(left[li], right_null))
+        }
+        li = li + 1u64
+    }
+    .Some(out)
+}
+
+priv fn exec_join(
+    eng: Engine,
+    mut sess: Session,
     left: [JoinedRow],
     right: [JoinedRow],
     kind: JoinKind,
@@ -4871,6 +6910,9 @@ priv fn exec_join(
         return cross_join(left, right)
     }
     let on_expr: Expr = if on_opt is .Some(e) { e } else { Expr.Lit(Value.Int(1)) }
+    if try_hash_join(eng, sess, left, right, kind, on_expr, params) is .Some(hj) {
+        return hj
+    }
     let out: Vec<JoinedRow> = []
 
     if kind == .Right {
@@ -4882,14 +6924,14 @@ priv fn exec_join(
             let li: u64 = 0u64
             while li < left.len {
                 let merged = merge_joined_rows(left[li], right[ri])
-                if Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                if where_truthy(mut sess, eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
                     out.push(move merged)
                     matched = true
                 }
                 li = li + 1u64
             }
             if !matched {
-                out.push(merge_joined_rows(left_null, right[ri]))
+                out.push(merge_joined_rows(left_null.clone(), right[ri]))
             }
             ri = ri + 1u64
         }
@@ -4904,23 +6946,69 @@ priv fn exec_join(
         let ri: u64 = 0u64
         while ri < right.len {
             let merged = merge_joined_rows(left[li], right[ri])
-            if Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+            if where_truthy(mut sess, eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
                 out.push(move merged)
                 matched = true
             }
             ri = ri + 1u64
         }
         if !matched && kind == .Left {
-            out.push(merge_joined_rows(left[li], right_null))
+            out.push(merge_joined_rows(left[li], right_null.clone()))
         }
         li = li + 1u64
     }
     out
 }
 
+// Empty-side outer-join padding, independent of engine/session state so it
+// never interferes with exec_join's signature. Returns .Some(padded) when the
+// nullable side of a LEFT/RIGHT join is completely empty (each row of the other
+// side padded with the empty side's exact schema columns as NULLs), .None otherwise.
+priv fn pad_empty_outer_join(
+    eng: Engine,
+    left: ShapedRows,
+    right: ShapedRows,
+    kind: JoinKind,
+    on_opt: Option<Expr>,
+) -> Option<ShapedRows> needs { std.sys.Clock } {
+    if on_opt is .None { return .None }
+    if kind == .Left && right.rows.len() == 0u64 {
+        let right_null = make_null_pad_from_shape(right.col_names.view_of(), right.col_quals.view_of())
+        let (names, quals) = concat_shape(left.col_names.view_of(), left.col_quals.view_of(), right.col_names.view_of(), right.col_quals.view_of())
+        let out: Vec<JoinedRow> = []
+        let li: u64 = 0u64
+        while li < left.rows.len() {
+            // Mirror exec_join's snapshot-abort cancellation: a snapshot read
+            // racing a checkpoint rotation must bail out promptly instead of
+            // materializing the full padded result.
+            if (li & 255u64) == 0u64 && eng.is_snapshot_aborted() {
+                return .Some(ShapedRows { rows: [], col_names: move names, col_quals: move quals })
+            }
+            out.push(merge_joined_rows(left.rows[li], right_null.clone()))
+            li = li + 1u64
+        }
+        return .Some(ShapedRows { rows: out, col_names: names, col_quals: quals })
+    }
+    if kind == .Right && left.rows.len() == 0u64 {
+        let left_null = make_null_pad_from_shape(left.col_names.view_of(), left.col_quals.view_of())
+        let (names, quals) = concat_shape(left.col_names.view_of(), left.col_quals.view_of(), right.col_names.view_of(), right.col_quals.view_of())
+        let out: Vec<JoinedRow> = []
+        let ri: u64 = 0u64
+        while ri < right.rows.len() {
+            if (ri & 255u64) == 0u64 && eng.is_snapshot_aborted() {
+                return .Some(ShapedRows { rows: [], col_names: move names, col_quals: move quals })
+            }
+            out.push(merge_joined_rows(left_null.clone(), right.rows[ri]))
+            ri = ri + 1u64
+        }
+        return .Some(ShapedRows { rows: out, col_names: names, col_quals: quals })
+    }
+    .None
+}
+
 // ─── Virtual information_schema ───────────────────────────────────────────────
 
-priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec<JoinedRow> {
+priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Vec<ResultCol>, ShapedRows) {
     if tbl_k == "tables" {
         let cols: Vec<ResultCol> = [
             ResultCol { name: "TABLE_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
@@ -4955,7 +7043,7 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec
             }
             di = di + 1u64
         }
-        return build_joined_from_result(eff_alias, cols, rows)
+        return (cols.clone(), build_joined_from_result(eff_alias, cols, rows))
     }
     if tbl_k == "columns" {
         let cols: Vec<ResultCol> = [
@@ -5005,7 +7093,7 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec
             }
             di = di + 1u64
         }
-        return build_joined_from_result(eff_alias, cols, rows)
+        return (cols.clone(), build_joined_from_result(eff_alias, cols, rows))
     }
     if tbl_k == "statistics" {
         let cols: Vec<ResultCol> = [
@@ -5056,7 +7144,7 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec
             }
             di = di + 1u64
         }
-        return build_joined_from_result(eff_alias, cols, rows)
+        return (cols.clone(), build_joined_from_result(eff_alias, cols, rows))
     }
     if tbl_k == "schemata" {
         let cols: Vec<ResultCol> = [ResultCol { name: "SCHEMA_NAME", table: eff_alias.clone(), col_type: .Varchar }]
@@ -5069,9 +7157,9 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec
             }
             di = di + 1u64
         }
-        return build_joined_from_result(eff_alias, cols, rows)
+        return (cols.clone(), build_joined_from_result(eff_alias, cols, rows))
     }
-    []
+    ([], ShapedRows { rows: [], col_names: [], col_quals: [] })
 }
 
 // ─── SHOW statements ──────────────────────────────────────────────────────────
@@ -5173,7 +7261,13 @@ priv fn exec_insert(
     let raw_rows: Vec<Vec<Value>> = []
     let explicit_val_last_id: u64 = 0u64
     if select_src is .Some(sel) {
-        let (_, srows) = run_select_readonly(eng, sess, sel, EvalRow.empty(), params)
+        // Source-predicate overflow is an error before a single row is written:
+        // clear any stale marker, evaluate, and check before the tx even begins.
+        let _ = take_where_overflow(mut sess)
+        let (_, srows) = run_select_readonly(eng, mut sess, sel, EvalRow.empty(), params)
+        if take_where_overflow(mut sess) {
+            return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+        }
         raw_rows = srows
     } else {
         let ri: u64 = 0u64
@@ -5209,6 +7303,13 @@ priv fn exec_insert(
 
     let ri: u64 = 0u64
     while ri < raw_rows.len() {
+        // Reject arithmetic-overflow expressions BEFORE any coercion or auto-id
+        // allocation: coercion can launder the sentinel into ordinary data.
+        if row_has_decimal_overflow(raw_rows[ri]) {
+            while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+            if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+            return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+        }
         let full_vals = build_full_insert_row(eng, sess, tcols, cols, raw_rows[ri], mut next_ai, params)
         if validate_decimal_row_vals(full_vals, tcols) is .Some((dec_code, dec_msg)) {
             while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
@@ -5292,7 +7393,13 @@ priv fn exec_insert(
             if on_dup.len > 0u64 {
                 // Evaluate ON DUPLICATE KEY UPDATE assignments
                 let cur_vals = get_visible_row_vals(eng, sess, db_k, tbl_k, existing_rid) ?? full_vals.clone()
-                let updated = apply_assignments_with_new(eng, sess, tcols, cur_vals, full_vals, on_dup, params)
+                let updated_opt = apply_assignments_with_new(eng, sess, tcols, cur_vals, full_vals, on_dup, params)
+                if updated_opt is .None {
+                    while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                    if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                    return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+                }
+                let updated = updated_opt ?? []
                 if validate_decimal_row_vals(updated, tcols) is .Some((dec_code, dec_msg)) {
                     while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
                     if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
@@ -5362,7 +7469,10 @@ priv fn validate_decimal_row_vals(vals: [Value], tcols: [ColDef]) -> Option<(u16
     while i < vals.len && i < tcols.len {
         if vals[i] is .Dec(d) {
             if Decimal.is_overflow(d) {
-                return .Some((1690u16, "DECIMAL value is out of range in arithmetic"))
+                // arithmetic overflow in expressions is already rejected with 1690
+                // before coercion; a sentinel surviving to column assignment is an
+                // out-of-range value for that column (MySQL 1264)
+                return .Some((1264u16, "Out of range value for column '${tcols[i].name}'"))
             }
             if tcols[i].ty is .Decimal { prec, .. } {
                 if Decimal.exceeds_precision(d, prec) {
@@ -5633,7 +7743,7 @@ priv fn apply_assignments_with_new(
     new_vals: [Value],
     assigns: [Assignment],
     params: [Value],
-) -> Vec<Value> needs { std.sys.Clock } {
+) -> Option<Vec<Value>> needs { std.sys.Clock } {
     let out = cur_vals.to_vec()
     let cnames: Vec<str> = []
     let qnames: Vec<str> = []
@@ -5657,6 +7767,10 @@ priv fn apply_assignments_with_new(
         while j < tcols.len {
             if ascii_to_lower(tcols[j].name) == tk {
                 let v = eval_expr(eng, sess, assigns[ai].expr, er, params)
+                // arithmetic overflow in the raw assignment expression is 1690
+                // (like regular UPDATE), distinct from post-coercion column
+                // range overflow which the validators report as 1264
+                if v is .Dec(dv) && Decimal.is_overflow(dv) { return .None }
                 out[j] = coerce_value(v, tcols[j].ty)
                 break
             }
@@ -5665,7 +7779,7 @@ priv fn apply_assignments_with_new(
         ai = ai + 1u64
     }
     recompute_generated_cols(eng, sess, tcols, mut out, params)
-    out
+    .Some(out)
 }
 
 priv fn check_fk_parents(
@@ -5776,7 +7890,15 @@ priv fn exec_update(
         if lim_opt is .Some(lim) { if affected >= lim { break } }
         let er = EvalRow { col_names: cnames.clone(), qual_names: qnames.clone(), vals: lrows[ri].vals.clone() }
         let matched = if where_clause is .Some(w) {
-            Value.is_truthy(eval_expr(eng, sess, w, er, params))
+            let wv = eval_expr(eng, sess, w, er, params)
+            // Overflow in the predicate is an error, never a truth value:
+            // filtering on it would mutate the wrong rows.
+            if wv is .Dec(wd) && Decimal.is_overflow(wd) {
+                while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+            }
+            Value.is_truthy(wv)
         } else { true }
 
         if matched {
@@ -5803,6 +7925,13 @@ priv fn exec_update(
                 while j < tcols.len() {
                     if ascii_to_lower(tcols[j].name) == tk {
                         let v = eval_expr(eng, sess, sets[ai].expr, er, params)
+                        // Reject arithmetic overflow BEFORE coercion launders the
+                        // sentinel into ordinary data for float/text/blob columns.
+                        if v is .Dec(dv) && Decimal.is_overflow(dv) {
+                            while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                            if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                            return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+                        }
                         if sets[ai].expr is .Func { name, args, .. } {
                             if ascii_to_upper(name) == "LAST_INSERT_ID" && args.len() == 1u64 {
                                 let lid_i = Value.as_i64(v) ?? 0
@@ -5909,7 +8038,13 @@ priv fn exec_delete(
         if lim_opt is .Some(lim) { if affected >= lim { break } }
         let er = EvalRow { col_names: cnames.clone(), qual_names: qnames.clone(), vals: lrows[ri].vals.clone() }
         let matched = if where_clause is .Some(w) {
-            Value.is_truthy(eval_expr(eng, sess, w, er, params))
+            let wv = eval_expr(eng, sess, w, er, params)
+            if wv is .Dec(wd) && Decimal.is_overflow(wd) {
+                while sess.tx.ops.len() > del_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+            }
+            Value.is_truthy(wv)
         } else { true }
 
         if matched {
@@ -6245,7 +8380,11 @@ pub fn exec_select_on_snapshot(
     if snap.snap_eng.is_snapshot_aborted() {
         return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" }
     }
+    let _ = take_where_overflow(mut sess)
     let r = exec_select(mut snap.snap_eng, mut sess, sel, params)
+    if take_where_overflow(mut sess) {
+        return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+    }
     if snap.snap_eng.is_snapshot_aborted() {
         return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" }
     }
@@ -6296,6 +8435,107 @@ pub fn release_select_snapshot_checked(
 }
 
 // ─── End-to-end Engine Test (OLTP order, rollback, FULLTEXT, WAL recovery) ──
+
+test "empty wildcard select keeps exact column metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_wildmeta", true)
+        defer eng.release()
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE app_test", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE app_test", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE t1 (x INT, y VARCHAR(32))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO t1 VALUES (1, 'a'), (2, 'b')", []) is .Ok { affected_rows: 2u64, .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE empty_tbl (a INT, b VARCHAR(16))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE t2 (x INT, z VARCHAR(8))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO t2 VALUES (1, 'p')", []) is .Ok { affected_rows: 1u64, .. }
+
+        // 1. Filtered empty base table: exact wildcard metadata, zero rows
+        let r1 = execute_sql(mut eng, mut sess, "SELECT * FROM t1 WHERE x > 100", [])
+        assert r1 is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 2u64
+        if r1 is .Rows { cols, .. } {
+            assert cols[0].name == "x" && cols[1].name == "y"
+        }
+
+        // 2. Empty table: exact metadata, zero rows
+        let r2 = execute_sql(mut eng, mut sess, "SELECT * FROM empty_tbl", [])
+        assert r2 is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 2u64
+        if r2 is .Rows { cols, .. } {
+            assert cols[0].name == "a" && cols[1].name == "b"
+        }
+
+        // 3. Qualified wildcards on empty results
+        let r3 = execute_sql(mut eng, mut sess, "SELECT t1.* FROM t1 WHERE x > 100", [])
+        assert r3 is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 2u64
+        if r3 is .Rows { cols, .. } {
+            assert cols[0].name == "x" && cols[1].name == "y"
+        }
+        let r3b = execute_sql(mut eng, mut sess, "SELECT a.* FROM t1 a WHERE a.x > 100", [])
+        assert r3b is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 2u64
+        if r3b is .Rows { cols, .. } {
+            assert cols[0].name == "x" && cols[1].name == "y"
+        }
+
+        // 4a. Inner join with impossible WHERE: combined metadata in join order
+        let r4 = execute_sql(mut eng, mut sess, "SELECT * FROM t1 JOIN t2 ON t1.x = t2.x WHERE 1=0", [])
+        assert r4 is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 4u64
+        if r4 is .Rows { cols, .. } {
+            assert cols[0].name == "x" && cols[1].name == "y" && cols[2].name == "x" && cols[3].name == "z"
+        }
+
+        // 4b. Qualified multi-wildcard over LEFT JOIN with empty result
+        let r5 = execute_sql(mut eng, mut sess, "SELECT t1.*, t2.* FROM t1 LEFT JOIN t2 ON t1.x = t2.x WHERE 1=0", [])
+        assert r5 is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 4u64
+        if r5 is .Rows { cols, .. } {
+            assert cols[0].name == "x" && cols[1].name == "y" && cols[2].name == "x" && cols[3].name == "z"
+        }
+
+        // 4c. Join where the ON matches nothing at all (zero working rows before WHERE)
+        let r6 = execute_sql(mut eng, mut sess, "SELECT * FROM t1 JOIN t2 ON t1.x = t2.x AND t1.x > 100", [])
+        assert r6 is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 4u64
+
+        // 5. LEFT JOIN with nonempty left and EMPTY right: right columns are exact-schema NULL pads
+        let rl = execute_sql(mut eng, mut sess, "SELECT r.* FROM t1 l LEFT JOIN empty_tbl r ON l.x = r.a WHERE l.x = 1", [])
+        assert rl is .Rows { cols, rows } && rows.len() == 1u64 && cols.len() == 2u64
+        if rl is .Rows { cols, rows } {
+            assert cols[0].name == "a" && cols[1].name == "b"
+            assert Value.is_null(rows[0][0]) && Value.is_null(rows[0][1])
+        }
+        let rl2 = execute_sql(mut eng, mut sess, "SELECT * FROM t1 l LEFT JOIN empty_tbl r ON l.x = r.a WHERE l.x = 1", [])
+        assert rl2 is .Rows { cols, rows } && rows.len() == 1u64 && cols.len() == 4u64
+        if rl2 is .Rows { rows, .. } {
+            assert rows[0][0] == .Int(1) && rows[0][1] == .Text("a")
+            assert Value.is_null(rows[0][2]) && Value.is_null(rows[0][3])
+        }
+
+        // 6. Aggregate with wildcard: header count matches row value count, aggregate lands under its own column
+        let ra = execute_sql(mut eng, mut sess, "SELECT *, COUNT(*) AS c FROM t1 WHERE x > 100", [])
+        assert ra is .Rows { cols, rows } && cols.len() == 3u64 && rows.len() == 1u64
+        if ra is .Rows { cols, rows } {
+            assert cols[0].name == "x" && cols[1].name == "y" && cols[2].name == "c"
+            assert rows[0].len() == 3u64
+            assert Value.is_null(rows[0][0]) && Value.is_null(rows[0][1])
+            assert rows[0][2] == .Int(0)
+        }
+
+        // 7. Nested empty derived tables: exact metadata, evaluated once per level
+        let rn = execute_sql(mut eng, mut sess, "SELECT * FROM (SELECT * FROM (SELECT * FROM t1 WHERE x > 100) d1) d2", [])
+        assert rn is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 2u64
+        if rn is .Rows { cols, .. } {
+            assert cols[0].name == "x" && cols[1].name == "y"
+        }
+
+        // Non-empty wildcard results keep working unchanged
+        let r7 = execute_sql(mut eng, mut sess, "SELECT * FROM t1 WHERE x = 1", [])
+        assert r7 is .Rows { cols, rows } && rows.len() == 1u64 && cols.len() == 2u64
+        if r7 is .Rows { rows, .. } {
+            assert rows[0][0] == .Int(1) && rows[0][1] == .Text("a")
+        }
+
+        // Scalar select still fine afterwards (same session, no desync)
+        let r8 = execute_sql(mut eng, mut sess, "SELECT 42", [])
+        assert r8 is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(42)
+    }
+}
 
 test "exec end-to-end oltp order rollback fulltext and wal recovery" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
@@ -6360,7 +8600,7 @@ test "streaming aggregate fast path plan and exact totals" {
             if eng.dbs.get_view("aggdb") is .Some(d) {
                 if d.tables.get_view("sales") is .Some(t) {
                     assert fast_group_plan(sel, t, "sales", "sales", []) is .Some(_)
-                    assert try_fast_group_select(eng, sess, sel, []) is .Some(_)
+                    assert try_fast_group_select(eng, mut sess, sel, []) is .Some(_)
                 } else { assert false }
             } else { assert false }
         } else { assert false }
@@ -6375,7 +8615,7 @@ test "streaming aggregate fast path plan and exact totals" {
             if eng.dbs.get_view("aggdb") is .Some(d) {
                 if d.tables.get_view("sales") is .Some(t) {
                     assert fast_group_plan(osel, t, "sales", "sales", []) is .Some(_)
-                    if try_fast_group_select(eng, sess, osel, []) is .Some((_, fast_rows)) {
+                    if try_fast_group_select(eng, mut sess, osel, []) is .Some((_, fast_rows)) {
                         assert fast_rows.len() == 2u64
                         assert fast_rows[0].eval_row.vals[0] == .Text("south")
                         assert fast_rows[1].eval_row.vals[0] == .Text("north")
@@ -7743,5 +9983,172 @@ test "decimal SUM and AVG aggregates never wrap silently" {
         if r4 is .Rows { rows, .. } {
             assert Decimal.rescale(Value.as_decimal(rows[0][0]) ?? Decimal.zero(2u8), 2u8).val == 0
         }
+    }
+}
+
+test "checked integer arithmetic overflow and oversized literals" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_intovf", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+
+        // exact boundary values must compute exactly
+        let r0 = execute_sql(mut eng, mut sa, "SELECT -9223372036854775808", [])
+        assert r0 is .Rows { rows, .. } && rows[0][0] == .Int(-9223372036854775807 - 1)
+        let r0b = execute_sql(mut eng, mut sa, "SELECT 9223372036854775807", [])
+        assert r0b is .Rows { rows, .. } && rows[0][0] == .Int(9223372036854775807)
+        let r0c = execute_sql(mut eng, mut sa, "SELECT 9223372036854775807 - 1", [])
+        assert r0c is .Rows { rows, .. } && rows[0][0] == .Int(9223372036854775806)
+
+        // arithmetic overflow -> explicit 1690, never a wrapped value
+        let r1 = execute_sql(mut eng, mut sa, "SELECT 9223372036854775807 + 1", [])
+        assert r1 is .Err { code: 1690u16, .. }
+        let r2 = execute_sql(mut eng, mut sa, "SELECT -9223372036854775808 - 1", [])
+        assert r2 is .Err { code: 1690u16, .. }
+        let r3 = execute_sql(mut eng, mut sa, "SELECT -( -9223372036854775808 )", [])
+        assert r3 is .Err { code: 1690u16, .. }
+        let r4 = execute_sql(mut eng, mut sa, "SELECT 3037000500 * 3037000500", [])
+        assert r4 is .Err { code: 1690u16, .. }
+
+        // exact large multiplication just below the boundary must succeed
+        let r5 = execute_sql(mut eng, mut sa, "SELECT 3037000499 * 3037000499", [])
+        assert r5 is .Rows { rows, .. } && rows[0][0] == .Int(9223372030926249001)
+
+        // negative multiplication overflow
+        let r6 = execute_sql(mut eng, mut sa, "SELECT 0 - 3037000500 * 3037000500", [])
+        assert r6 is .Err { code: 1690u16, .. }
+
+        // oversized integer literal -> 1690
+        let r7 = execute_sql(mut eng, mut sa, "SELECT 99999999999999999999999", [])
+        assert r7 is .Err { code: 1690u16, .. }
+
+        // oversized fixed-point decimal literal -> 1690 (never silent f64)
+        let r8 = execute_sql(mut eng, mut sa, "SELECT 99999999999999999999.5", [])
+        assert r8 is .Err { code: 1690u16, .. }
+
+        // in-range decimal literal still exact
+        let r9 = execute_sql(mut eng, mut sa, "SELECT 123.456", [])
+        assert r9 is .Rows { .. }
+
+        // DML atomicity: multi-row INSERT with an overflowing expression -> zero rows written
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE nums (id INT PRIMARY KEY, v BIGINT)", []) is .Ok { .. }
+        let r10 = execute_sql(mut eng, mut sa, "INSERT INTO nums VALUES (1, 100), (2, 9223372036854775807 + 1)", [])
+        assert r10 is .Err { .. }
+        let c10 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM nums", [])
+        assert c10 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+
+        // UPDATE overflow -> zero mutation
+        assert execute_sql(mut eng, mut sa, "INSERT INTO nums VALUES (1, 9223372036854775807)", []) is .Ok { .. }
+        let r11 = execute_sql(mut eng, mut sa, "UPDATE nums SET v = v + 1 WHERE id = 1", [])
+        assert r11 is .Err { .. }
+        let c11 = execute_sql(mut eng, mut sa, "SELECT v FROM nums WHERE id = 1", [])
+        assert c11 is .Rows { rows, .. } && rows[0][0] == .Int(9223372036854775807)
+
+        // modulo edge cases: INT64_MIN % -1 == 0 exactly, x % -1 == 0, no traps
+        let r12 = execute_sql(mut eng, mut sa, "SELECT -9223372036854775808 % -1", [])
+        assert r12 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+        let r13 = execute_sql(mut eng, mut sa, "SELECT 7 % -1", [])
+        assert r13 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+
+        // boundary magnitudes just above signed max must error, never wrap negative
+        let r14 = execute_sql(mut eng, mut sa, "SELECT 9223372036854775808", [])
+        assert r14 is .Err { code: 1690u16, .. }
+        let r15 = execute_sql(mut eng, mut sa, "SELECT 9223372036854775809", [])
+        assert r15 is .Err { code: 1690u16, .. }
+
+        // overflow inside a DML predicate is an error, never a truth value:
+        // filtering on it would mutate the wrong rows
+        assert execute_sql(mut eng, mut sa, "DELETE FROM nums", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO nums VALUES (1, 9223372036854775807), (2, 5)", []) is .Ok { .. }
+        let r16 = execute_sql(mut eng, mut sa, "DELETE FROM nums WHERE NOT (v + 1 < 0)", [])
+        assert r16 is .Err { code: 1690u16, .. }
+        let c16 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM nums", [])
+        assert c16 is .Rows { rows, .. } && rows[0][0] == .Int(2)
+        let r17 = execute_sql(mut eng, mut sa, "UPDATE nums SET v = 0 WHERE v + 1 > 0", [])
+        assert r17 is .Err { code: 1690u16, .. }
+        let c17 = execute_sql(mut eng, mut sa, "SELECT v FROM nums WHERE id = 2", [])
+        assert c17 is .Rows { rows, .. } && rows[0][0] == .Int(5)
+
+        // coercion must not launder overflow into ordinary float/text data
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ftab (id INT PRIMARY KEY, amount DOUBLE)", []) is .Ok { .. }
+        let r18 = execute_sql(mut eng, mut sa, "INSERT INTO ftab VALUES (1, 9223372036854775807 + 1)", [])
+        assert r18 is .Err { code: 1690u16, .. }
+        let c18 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM ftab", [])
+        assert c18 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ftab VALUES (7, 1.5)", []) is .Ok { .. }
+        let r19 = execute_sql(mut eng, mut sa, "UPDATE ftab SET amount = 9223372036854775807 + 1 WHERE id = 7", [])
+        assert r19 is .Err { code: 1690u16, .. }
+
+        // overflow into an AUTO_INCREMENT column must not allocate an id
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE aitab (id BIGINT AUTO_INCREMENT PRIMARY KEY, x INT)", []) is .Ok { .. }
+        let r20 = execute_sql(mut eng, mut sa, "INSERT INTO aitab VALUES (9223372036854775807 + 1, 5)", [])
+        assert r20 is .Err { code: 1690u16, .. }
+        let c20 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM aitab", [])
+        assert c20 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+    }
+}
+
+test "hash equi-join exactness and top-k bounded sort parity" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_hashjoin", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ja (id INT PRIMARY KEY, x INT, t VARCHAR(50))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE jb (id INT PRIMARY KEY, a_id INT, y INT, tt VARCHAR(50))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ja VALUES (1,10,'Alpha'),(2,20,'beta'),(3,30,NULL),(4,40,'Gamma')", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO jb VALUES (101,1,100,'alpha'),(102,1,200,'BETA'),(103,2,300,'beta'),(104,99,400,'zzz'),(105,NULL,500,'nul')", []) is .Ok { .. }
+
+        // inner equi-join exact rows
+        let r1 = execute_sql(mut eng, mut sa, "SELECT ja.id, jb.y FROM ja JOIN jb ON ja.id = jb.a_id ORDER BY ja.id, jb.y", [])
+        assert r1 is .Rows { rows, .. } && rows.len() == 3u64
+        if r1 is .Rows { rows, .. } {
+            assert rows[0][1] == .Int(100) && rows[1][1] == .Int(200) && rows[2][1] == .Int(300)
+        }
+
+        // left join null padding preserved
+        let r2 = execute_sql(mut eng, mut sa, "SELECT ja.id, jb.y FROM ja LEFT JOIN jb ON ja.id = jb.a_id ORDER BY ja.id, jb.y IS NULL, jb.y", [])
+        assert r2 is .Rows { rows, .. } && rows.len() == 5u64
+        if r2 is .Rows { rows, .. } {
+            assert rows[3][0] == .Int(3) && rows[3][1] == .Null
+            assert rows[4][0] == .Int(4) && rows[4][1] == .Null
+        }
+
+        // right join null padding preserved
+        let r3 = execute_sql(mut eng, mut sa, "SELECT ja.id, jb.id FROM ja RIGHT JOIN jb ON ja.id = jb.a_id ORDER BY jb.id", [])
+        assert r3 is .Rows { rows, .. } && rows.len() == 5u64
+        if r3 is .Rows { rows, .. } {
+            assert rows[3][0] == .Null && rows[4][0] == .Null
+        }
+
+        // text ci equi-join is case-insensitive consistent
+        let r4 = execute_sql(mut eng, mut sa, "SELECT ja.id, jb.id FROM ja JOIN jb ON ja.t = jb.tt ORDER BY ja.id, jb.id", [])
+        assert r4 is .Rows { rows, .. } && rows.len() == 3u64
+
+        // composite/residual ON predicates still filter exactly
+        let r5 = execute_sql(mut eng, mut sa, "SELECT ja.id, jb.y FROM ja JOIN jb ON ja.id = jb.a_id AND ja.x * 10 = jb.y ORDER BY jb.y", [])
+        assert r5 is .Rows { rows, .. } && rows.len() == 1u64
+
+        // int/decimal cross-type numeric keys match exactly when equal
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE dn (id INT PRIMARY KEY, dv DECIMAL(10,2))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO dn VALUES (1,1.00),(2,2.50),(3,3.00)", []) is .Ok { .. }
+        let r6 = execute_sql(mut eng, mut sa, "SELECT ja.id, dn.dv FROM ja JOIN dn ON ja.id = dn.dv ORDER BY ja.id", [])
+        assert r6 is .Rows { rows, .. } && rows.len() == 2u64
+
+        // top-k bounded sort: exact parity of LIMIT/OFFSET window against the full ordering
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE tk (id INT PRIMARY KEY, amount DECIMAL(12,2))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO tk VALUES (1,100.00),(2,700.00),(3,100.00),(4,700.00),(5,300.00),(6,700.00),(7,50.00),(8,300.00)", []) is .Ok { .. }
+        let rf = execute_sql(mut eng, mut sa, "SELECT id FROM tk ORDER BY amount DESC, id LIMIT 8", [])
+        let rw = execute_sql(mut eng, mut sa, "SELECT id FROM tk ORDER BY amount DESC, id LIMIT 3 OFFSET 2", [])
+        assert rf is .Rows { rows, .. } && rw is .Rows { .. }
+        if rf is .Rows { rows: fr, .. } {
+            if rw is .Rows { rows: wr, .. } {
+                assert wr.len() == 3u64
+                assert wr[0][0] == fr[2][0] && wr[1][0] == fr[3][0] && wr[2][0] == fr[4][0]
+            }
+        }
+
+        // self-join with distinct aliases remains exact
+        let r7 = execute_sql(mut eng, mut sa, "SELECT x.id, y.id FROM ja x JOIN ja y ON x.id = y.id ORDER BY x.id", [])
+        assert r7 is .Rows { rows, .. } && rows.len() == 4u64
     }
 }

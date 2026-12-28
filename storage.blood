@@ -868,6 +868,7 @@ pub struct Session {
     pub tx_current_read: bool,
     pub isolation_level: str,
     pub next_tx_isolation: str,
+    pub where_overflow: bool,
 }
 
 pub fn Session.new(conn_id: u64, default_db: str) -> Session {
@@ -892,6 +893,7 @@ pub fn Session.new(conn_id: u64, default_db: str) -> Session {
         tx_current_read: false,
         isolation_level: "REPEATABLE READ",
         next_tx_isolation: "",
+        where_overflow: false,
     }
 }
 
