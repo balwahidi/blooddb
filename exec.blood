@@ -2685,13 +2685,13 @@ pub fn eval_expr(
             let rv = eval_expr(eng, sess, right, row, params)
             let dec_ovf = (lv is .Dec(ld) && Decimal.is_overflow(ld)) || (rv is .Dec(rd) && Decimal.is_overflow(rd))
             match op {
-                .NullSafeEq => if dec_ovf { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) },
-                .Eq => if dec_ovf || Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) },
-                .Neq => if dec_ovf || Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) },
-                .Lt => if dec_ovf || Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) },
-                .Le => if dec_ovf || Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) },
-                .Gt => if dec_ovf || Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) },
-                .Ge => if dec_ovf || Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) },
+                .NullSafeEq => if dec_ovf { .Dec(Decimal.overflow()) } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) },
+                .Eq => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) },
+                .Neq => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) },
+                .Lt => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) },
+                .Le => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) },
+                .Gt => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) },
+                .Ge => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) },
                 .JsonExtract => {
                     if Value.is_null(lv) || Value.is_null(rv) { .Null }
                     else { json_extract_path(Value.to_text(lv), Value.to_text(rv), false) }
