@@ -2650,7 +2650,7 @@ pub fn eval_expr(
                 .Neg => {
                     match v {
                         .Null => .Null,
-                        .Int(n) => .Int(0 - n),
+                        .Int(n) => int_or_overflow(checked_neg_int(n)),
                         .Dec(d) => .Dec(Decimal.neg(d)),
                         .Float(f) => .Float(0.0 - f),
                         _ => {
@@ -3261,8 +3261,8 @@ priv fn fast_eval_simple_expr(
                     .Not => .Some(if Value.is_null(v) { .Null } else { .Int(if Value.is_truthy(v) { 0 } else { 1 }) }),
                     .Neg => match v {
                         .Null => .Some(.Null),
-                        .Int(n) => .Some(.Int(0 - n)),
-                        .Dec(d) => .Some(.Dec(Decimal { val: 0 - d.val, scale: d.scale })),
+                        .Int(n) => .Some(int_or_overflow(checked_neg_int(n))),
+                        .Dec(d) => .Some(.Dec(Decimal.neg(d))),
                         .Float(f) => .Some(.Float(0.0 - f)),
                         _ => .None,
                     },
@@ -7732,5 +7732,71 @@ test "decimal SUM and AVG aggregates never wrap silently" {
         if r4 is .Rows { rows, .. } {
             assert Decimal.rescale(Value.as_decimal(rows[0][0]) ?? Decimal.zero(2u8), 2u8).val == 0
         }
+    }
+}
+
+test "checked integer arithmetic overflow and oversized literals" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_intovf", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+
+        // exact boundary values must compute exactly
+        let r0 = execute_sql(mut eng, mut sa, "SELECT -9223372036854775808", [])
+        assert r0 is .Rows { rows, .. } && rows[0][0] == .Int(-9223372036854775807 - 1)
+        let r0b = execute_sql(mut eng, mut sa, "SELECT 9223372036854775807", [])
+        assert r0b is .Rows { rows, .. } && rows[0][0] == .Int(9223372036854775807)
+        let r0c = execute_sql(mut eng, mut sa, "SELECT 9223372036854775807 - 1", [])
+        assert r0c is .Rows { rows, .. } && rows[0][0] == .Int(9223372036854775806)
+
+        // arithmetic overflow -> explicit 1690, never a wrapped value
+        let r1 = execute_sql(mut eng, mut sa, "SELECT 9223372036854775807 + 1", [])
+        assert r1 is .Err { code: 1690u16, .. }
+        let r2 = execute_sql(mut eng, mut sa, "SELECT -9223372036854775808 - 1", [])
+        assert r2 is .Err { code: 1690u16, .. }
+        let r3 = execute_sql(mut eng, mut sa, "SELECT -( -9223372036854775808 )", [])
+        assert r3 is .Err { code: 1690u16, .. }
+        let r4 = execute_sql(mut eng, mut sa, "SELECT 3037000500 * 3037000500", [])
+        assert r4 is .Err { code: 1690u16, .. }
+
+        // exact large multiplication just below the boundary must succeed
+        let r5 = execute_sql(mut eng, mut sa, "SELECT 3037000499 * 3037000499", [])
+        assert r5 is .Rows { rows, .. } && rows[0][0] == .Int(9223372030926249001)
+
+        // negative multiplication overflow
+        let r6 = execute_sql(mut eng, mut sa, "SELECT 0 - 3037000500 * 3037000500", [])
+        assert r6 is .Err { code: 1690u16, .. }
+
+        // oversized integer literal -> 1690
+        let r7 = execute_sql(mut eng, mut sa, "SELECT 99999999999999999999999", [])
+        assert r7 is .Err { code: 1690u16, .. }
+
+        // oversized fixed-point decimal literal -> 1690 (never silent f64)
+        let r8 = execute_sql(mut eng, mut sa, "SELECT 99999999999999999999.5", [])
+        assert r8 is .Err { code: 1690u16, .. }
+
+        // in-range decimal literal still exact
+        let r9 = execute_sql(mut eng, mut sa, "SELECT 123.456", [])
+        assert r9 is .Rows { .. }
+
+        // DML atomicity: multi-row INSERT with an overflowing expression -> zero rows written
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE nums (id INT PRIMARY KEY, v BIGINT)", []) is .Ok { .. }
+        let r10 = execute_sql(mut eng, mut sa, "INSERT INTO nums VALUES (1, 100), (2, 9223372036854775807 + 1)", [])
+        assert r10 is .Err { .. }
+        let c10 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM nums", [])
+        assert c10 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+
+        // UPDATE overflow -> zero mutation
+        assert execute_sql(mut eng, mut sa, "INSERT INTO nums VALUES (1, 9223372036854775807)", []) is .Ok { .. }
+        let r11 = execute_sql(mut eng, mut sa, "UPDATE nums SET v = v + 1 WHERE id = 1", [])
+        assert r11 is .Err { .. }
+        let c11 = execute_sql(mut eng, mut sa, "SELECT v FROM nums WHERE id = 1", [])
+        assert c11 is .Rows { rows, .. } && rows[0][0] == .Int(9223372036854775807)
+
+        // modulo edge cases: INT64_MIN % -1 == 0 exactly, x % -1 == 0, no traps
+        let r12 = execute_sql(mut eng, mut sa, "SELECT -9223372036854775808 % -1", [])
+        assert r12 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+        let r13 = execute_sql(mut eng, mut sa, "SELECT 7 % -1", [])
+        assert r13 is .Rows { rows, .. } && rows[0][0] == .Int(0)
     }
 }
