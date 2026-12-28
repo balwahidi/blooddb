@@ -3244,6 +3244,9 @@ priv fn fast_group_plan(sel: SelectStmt, t: Table, tbl_k: str, alias: str, param
 
 // Evaluate the small deterministic predicate subset needed by reporting scans without
 // materializing a joined row. Unsupported expressions return None and use the general path.
+priv fn fast_dec_ovf(lv: Value, rv: Value) -> bool {
+    (lv is .Dec(ld) && Decimal.is_overflow(ld)) || (rv is .Dec(rd) && Decimal.is_overflow(rd))
+}
 priv fn fast_eval_simple_expr(
     e: Expr,
     t: Table,
@@ -3264,7 +3267,11 @@ priv fn fast_eval_simple_expr(
         .Unary { op, expr } => {
             if fast_eval_simple_expr(expr, t, tbl_k, alias, vals, sess, params) is .Some(v) {
                 match op {
-                    .Not => .Some(if Value.is_null(v) { .Null } else { .Int(if Value.is_truthy(v) { 0 } else { 1 }) }),
+                    .Not => {
+                        if Value.is_null(v) { .Some(.Null) }
+                        else if v is .Dec(nd) && Decimal.is_overflow(nd) { .Some(v) }
+                        else { .Some(.Int(if Value.is_truthy(v) { 0 } else { 1 })) }
+                    }
                     .Neg => match v {
                         .Null => .Some(.Null),
                         .Int(n) => .Some(int_or_overflow(checked_neg_int(n))),
@@ -3280,33 +3287,37 @@ priv fn fast_eval_simple_expr(
             if fast_eval_simple_expr(left, t, tbl_k, alias, vals, sess, params) is .Some(lv) {
                 if fast_eval_simple_expr(right, t, tbl_k, alias, vals, sess, params) is .Some(rv) {
                     match op {
-                        .NullSafeEq => .Some(.Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 })),
-                        .Eq => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) }),
-                        .Neq => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) }),
-                        .Lt => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) }),
-                        .Le => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) }),
-                        .Gt => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) }),
-                        .Ge => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) }),
+                        .NullSafeEq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(.Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 })) },
+                        .Eq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) }) },
+                        .Neq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) }) },
+                        .Lt => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) }) },
+                        .Le => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) }) },
+                        .Gt => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) }) },
+                        .Ge => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) }) },
                         .And => {
-                            let l_null = Value.is_null(lv)
-                            let r_null = Value.is_null(rv)
-                            if (!l_null && !Value.is_truthy(lv)) || (!r_null && !Value.is_truthy(rv)) {
-                                .Some(.Int(0))
-                            } else if l_null || r_null {
-                                .Some(.Null)
-                            } else {
-                                .Some(.Int(1))
+                            if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else {
+                                let l_null = Value.is_null(lv)
+                                let r_null = Value.is_null(rv)
+                                if (!l_null && !Value.is_truthy(lv)) || (!r_null && !Value.is_truthy(rv)) {
+                                    .Some(.Int(0))
+                                } else if l_null || r_null {
+                                    .Some(.Null)
+                                } else {
+                                    .Some(.Int(1))
+                                }
                             }
                         }
                         .Or => {
-                            let l_null = Value.is_null(lv)
-                            let r_null = Value.is_null(rv)
-                            if (!l_null && Value.is_truthy(lv)) || (!r_null && Value.is_truthy(rv)) {
-                                .Some(.Int(1))
-                            } else if l_null || r_null {
-                                .Some(.Null)
-                            } else {
-                                .Some(.Int(0))
+                            if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else {
+                                let l_null = Value.is_null(lv)
+                                let r_null = Value.is_null(rv)
+                                if (!l_null && Value.is_truthy(lv)) || (!r_null && Value.is_truthy(rv)) {
+                                    .Some(.Int(1))
+                                } else if l_null || r_null {
+                                    .Some(.Null)
+                                } else {
+                                    .Some(.Int(0))
+                                }
                             }
                         }
                         .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor => .Some(eval_arith(op, lv, rv)),
@@ -5364,7 +5375,10 @@ priv fn validate_decimal_row_vals(vals: [Value], tcols: [ColDef]) -> Option<(u16
     while i < vals.len && i < tcols.len {
         if vals[i] is .Dec(d) {
             if Decimal.is_overflow(d) {
-                return .Some((1690u16, "DECIMAL value is out of range in arithmetic"))
+                // arithmetic overflow in expressions is already rejected with 1690
+                // before coercion; a sentinel surviving to column assignment is an
+                // out-of-range value for that column (MySQL 1264)
+                return .Some((1264u16, "Out of range value for column '${tcols[i].name}'"))
             }
             if tcols[i].ty is .Decimal { prec, .. } {
                 if Decimal.exceeds_precision(d, prec) {

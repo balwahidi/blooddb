@@ -1589,7 +1589,7 @@ priv fn Parser.parse_unary_expr(mut p: Parser) -> Expr fails { ParseError } {
         // MySQL exactness: -9223372036854775808 is representable as i64::MIN even
         // though the positive magnitude 9223372036854775808 is out of i64 range.
         let nt = p.peek()
-        if nt.kind == .IntLit && nt.text == "9223372036854775808" {
+        if nt.kind == .IntLit && is_i64_min_magnitude(nt.text) {
             p.advance()
             return .Lit(.Int(-9223372036854775807 - 1))
         }
@@ -1617,6 +1617,13 @@ priv fn Parser.parse_unary_expr(mut p: Parser) -> Expr fails { ParseError } {
 }
 
 // Digit-magnitude check: does an unsigned integer literal fit in i64?
+// Is the digit text exactly the magnitude of i64::MIN, ignoring leading zeros?
+priv fn is_i64_min_magnitude(text: str) -> bool {
+    let t = text
+    while t.len() > 1u64 && t.starts_with("0") { t = t[1u64..] }
+    t == "9223372036854775808"
+}
+
 priv fn int_lit_fits_i64(text: str) -> bool {
     let t = text
     while t.len() > 1u64 && t.starts_with("0") { t = t[1u64..] }
