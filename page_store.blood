@@ -188,6 +188,50 @@ pub fn RowPage.push_flat_slot_move(mut pg: RowPage, move slot: RowSlot) {
     pg.alive.push(if slot.alive { 1u8 } else { 0u8 })
 }
 
+// Restore-focused append for a dead slot: contributes exactly `ncols` Null
+// padding cells (zero when no live row has established the stride yet, so
+// all-dead pages allocate nothing at all).
+pub fn RowPage.push_dead_restored(mut pg: RowPage) {
+    let ci: u64 = 0u64
+    while ci < pg.ncols {
+        pg.flat.push(.Null)
+        ci = ci + 1u64
+    }
+    pg.lens.push(0u32)
+    pg.alive.push(0u8)
+}
+
+// Restore-focused append for a live row: values MOVE out of scratch with zero
+// clones. Pages created with ncols=0 allocate no value cells until the first
+// live row arrives; that row reserves exact stride capacity once and backfills
+// any leading dead slots, so all-dead pages keep flat.len() == 0 / ncols == 0
+// while live pages keep 100% of the direct-decode speedup.
+pub fn RowPage.push_live_restored(mut pg: RowPage, cap: u64, mut scratch: Vec<Value>, vcnt: u64) {
+    if pg.ncols == 0u64 {
+        let lead = pg.lens.len()
+        pg.flat = Vec.with_capacity(cap * vcnt)
+        let di: u64 = 0u64
+        let total = lead * vcnt
+        while di < total {
+            pg.flat.push(.Null)
+            di = di + 1u64
+        }
+        pg.ncols = vcnt
+    }
+    if vcnt > pg.ncols { restride_page(mut pg, vcnt) }
+    let ci: u64 = 0u64
+    while ci < pg.ncols {
+        if ci < vcnt {
+            pg.flat.push(std.mem.replace(mut scratch[ci], .Null))
+        } else {
+            pg.flat.push(.Null)
+        }
+        ci = ci + 1u64
+    }
+    pg.lens.push(vcnt.to_u32())
+    pg.alive.push(1u8)
+}
+
 // Overwrite an existing slot position.
 pub fn RowPage.write_flat_slot(mut pg: RowPage, off: u64, slot: RowSlot) {
     let vl = if slot.alive { slot.vals.len() } else { 0u64 }
@@ -1814,4 +1858,31 @@ test "PageStore concurrent transfers + outside-mutex pinned scans conserve exact
         std.sync.Shared.release_mutex_with(move s_w2) { move s => s.release() }
         std.sync.Shared.release_mutex_with(move shared) { move s => s.release() }
     }
+}
+
+test "restored all-dead page allocates zero value cells" {
+    let pg = RowPage.with_capacity(4u64, 0u64)
+    pg.push_dead_restored()
+    pg.push_dead_restored()
+    pg.push_dead_restored()
+    assert pg.ncols == 0u64
+    assert pg.flat.len() == 0u64
+    assert pg.lens.len() == 3u64
+    assert pg.alive[0] == 0u8
+
+    // mixed page: dead rows before the first live row get backfilled exactly
+    let pg2 = RowPage.with_capacity(4u64, 0u64)
+    pg2.push_dead_restored()
+    let sc: Vec<Value> = [.Int(7), .Int(8)]
+    pg2.push_live_restored(4u64, mut sc, 2u64)
+    assert pg2.ncols == 2u64
+    assert pg2.flat.len() == 4u64
+    assert pg2.flat[2] == .Int(7)
+    assert pg2.flat[3] == .Int(8)
+    assert pg2.lens.len() == 2u64
+    assert pg2.alive[0] == 0u8
+    assert pg2.alive[1] == 1u8
+    pg2.push_dead_restored()
+    assert pg2.flat.len() == 6u64
+    assert pg2.lens.len() == 3u64
 }

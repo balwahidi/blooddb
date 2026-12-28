@@ -1430,19 +1430,13 @@ priv fn apply_snapshot_file_stream_fd_injected(mut eng: Engine, fd: std.os.Fd, f
                 while parse_ok && ri < row_count {
                     let remaining = row_count - ri
                     let page_cap = if remaining < page_rows { remaining } else { page_rows }
-                    let flat_pg = RowPage.with_capacity(page_cap, ncols_hint)
+                    let flat_pg = RowPage.with_capacity(page_cap, 0u64)
                     let pi: u64 = 0u64
                     while pi < page_cap && parse_ok {
                         let alive_b = snap_read_u8_stream(fd, mut r, false) ?? { parse_ok = false; 0u8 }
                         if !parse_ok { break }
                         if alive_b != 1u8 {
-                            let ci: u64 = 0u64
-                            while ci < flat_pg.ncols {
-                                flat_pg.flat.push(.Null)
-                                ci = ci + 1u64
-                            }
-                            flat_pg.lens.push(0u32)
-                            flat_pg.alive.push(0u8)
+                            flat_pg.push_dead_restored()
                         } else {
                             let vcnt = (snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 }).to_u64()
                             if !parse_ok { break }
@@ -1462,18 +1456,7 @@ priv fn apply_snapshot_file_stream_fd_injected(mut eng: Engine, fd: std.os.Fd, f
                                 }
                             }
                             t.live_count = t.live_count + 1u64
-                            if vcnt > flat_pg.ncols { restride_page(mut flat_pg, vcnt) }
-                            let ci: u64 = 0u64
-                            while ci < flat_pg.ncols {
-                                if ci < vcnt {
-                                    flat_pg.flat.push(std.mem.replace(mut scratch[ci], .Null))
-                                } else {
-                                    flat_pg.flat.push(.Null)
-                                }
-                                ci = ci + 1u64
-                            }
-                            flat_pg.lens.push(vcnt.to_u32())
-                            flat_pg.alive.push(1u8)
+                            flat_pg.push_live_restored(page_cap, mut scratch, vcnt)
                         }
                         ri = ri + 1u64
                         pi = pi + 1u64
