@@ -137,6 +137,18 @@ async function run() {
       console.log('[PASS] correlated RIGHT JOIN empty left: outer values not shadowed, matches preserved');
     }
 
+    // Nested correlated subquery wildcard: projected values must be the factor's own
+    // columns, never trailing outer-query values (c stays 99, not an outer_t value).
+    {
+      await conn.query('CREATE TABLE inner_t (z INT)');
+      await conn.query('INSERT INTO inner_t VALUES (5)');
+      const [nest] = await conn.query('SELECT (SELECT d.c FROM (SELECT *, 99 AS c FROM inner_t) d LIMIT 1) AS subc, x FROM outer_t ORDER BY x');
+      assert.equal(nest.length, 2, 'nested correlated row count');
+      assert.equal(Number(nest[0].subc), 99, 'nested wildcard c=99 (not outer value) row 1');
+      assert.equal(Number(nest[1].subc), 99, 'nested wildcard c=99 (not outer value) row 2');
+      console.log('[PASS] nested correlated wildcard: c=99, no outer-value leakage');
+    }
+
     // Non-empty wildcard results are unaffected.
     const [rows7] = await conn.query('SELECT * FROM t1 WHERE x = 1');
     assert.equal(rows7.length, 1);

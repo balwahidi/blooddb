@@ -4088,7 +4088,13 @@ priv fn run_select_joined_scoped(
             while ji < sel.joins.len() {
                 let jc = sel.joins[ji]
                 let right_rows = eval_table_factor(eng, sess, jc.right, cte_map, outer_row, params)
-                working = exec_join_shaped(eng, sess, working, right_rows, jc.kind, jc.on_expr, params)
+                if pad_empty_outer_join(working, right_rows, jc.kind, jc.on_expr) is .Some(padded) {
+                    working = padded
+                } else {
+                    let (jn, jq) = concat_shape(working.col_names.view_of(), working.col_quals.view_of(), right_rows.col_names.view_of(), right_rows.col_quals.view_of())
+                    let jrows = exec_join(eng, sess, working.rows.view_of(), right_rows.rows.view_of(), jc.kind, jc.on_expr, params)
+                    working = ShapedRows { rows: jrows, col_names: move jn, col_quals: move jq }
+                }
                 ji = ji + 1u64
             }
         }
@@ -4232,8 +4238,13 @@ priv fn run_select_joined_scoped(
                 match sel.items[ii].expr {
                     .Star { table: star_tbl } => {
                         let pref = if star_tbl.is_empty() { "" } else { "${ascii_to_lower(star_tbl)}." }
+                        // Scan only the factor's own columns (the schema shape width
+                        // used by build_select_headers), never the trailing outer_row
+                        // values correlated rows carry for expression lookup — copying
+                        // those would emit extra unannounced values and shift every
+                        // subsequent projected column.
                         let ci: u64 = 0u64
-                        while ci < src.vals.len() {
+                        while ci < src.vals.len() && ci < shape_row.col_names.len() {
                             if pref.is_empty() || src.qual_names[ci].starts_with(pref) {
                                 out_vals.push(src.vals[ci].clone())
                                 out_names.push(src.col_names[ci].clone())
@@ -4818,7 +4829,13 @@ priv fn eval_table_factor(
             let ji: u64 = 0u64
             while ji < joins.len() {
                 let r = eval_table_factor(eng, sess, joins[ji].right, cte_map, outer_row, params)
-                acc = exec_join_shaped(eng, sess, acc, r, joins[ji].kind, joins[ji].on_expr, params)
+                if pad_empty_outer_join(acc, r, joins[ji].kind, joins[ji].on_expr) is .Some(padded) {
+                    acc = padded
+                } else {
+                    let (jn, jq) = concat_shape(acc.col_names.view_of(), acc.col_quals.view_of(), r.col_names.view_of(), r.col_quals.view_of())
+                    let jrows = exec_join(eng, sess, acc.rows.view_of(), r.rows.view_of(), joins[ji].kind, joins[ji].on_expr, params)
+                    acc = ShapedRows { rows: jrows, col_names: move jn, col_quals: move jq }
+                }
                 ji = ji + 1u64
             }
             acc
@@ -4966,51 +4983,40 @@ priv fn exec_join(
     out
 }
 
-// Shape-preserving join wrapper: the merged shape is always the concatenation of
-// both sides' schema shapes, and a completely empty nullable outer-join side is
-// padded with its exact schema columns (as NULLs) instead of zero columns.
-// Non-empty joins delegate to exec_join unchanged.
-priv fn exec_join_shaped(
-    eng: Engine,
-    sess: Session,
+// Empty-side outer-join padding, independent of engine/session state so it
+// never interferes with exec_join's signature. Returns .Some(padded) when the
+// nullable side of a LEFT/RIGHT join is completely empty (each row of the other
+// side padded with the empty side's exact schema columns as NULLs), .None otherwise.
+priv fn pad_empty_outer_join(
     left: ShapedRows,
     right: ShapedRows,
     kind: JoinKind,
     on_opt: Option<Expr>,
-    params: [Value],
-) -> ShapedRows needs { std.sys.Clock } {
-    let (merged_names, merged_quals) = concat_shape(left.col_names.view_of(), left.col_quals.view_of(), right.col_names.view_of(), right.col_quals.view_of())
-
-    if kind == .Left && right.rows.len() == 0u64 && on_opt is .Some(_) {
+) -> Option<ShapedRows> {
+    if on_opt is .None { return .None }
+    if kind == .Left && right.rows.len() == 0u64 {
         let right_null = make_null_pad_from_shape(right.col_names.view_of(), right.col_quals.view_of())
         let out: Vec<JoinedRow> = []
         let li: u64 = 0u64
         while li < left.rows.len() {
-            if (li & 255u64) == 0u64 && eng.is_snapshot_aborted() {
-                return ShapedRows { rows: [], col_names: move merged_names, col_quals: move merged_quals }
-            }
             out.push(merge_joined_rows(left.rows[li], right_null.clone()))
             li = li + 1u64
         }
-        return ShapedRows { rows: out, col_names: move merged_names, col_quals: move merged_quals }
+        let (names, quals) = concat_shape(left.col_names.view_of(), left.col_quals.view_of(), right.col_names.view_of(), right.col_quals.view_of())
+        return .Some(ShapedRows { rows: out, col_names: names, col_quals: quals })
     }
-
-    if kind == .Right && left.rows.len() == 0u64 && on_opt is .Some(_) {
+    if kind == .Right && left.rows.len() == 0u64 {
         let left_null = make_null_pad_from_shape(left.col_names.view_of(), left.col_quals.view_of())
         let out: Vec<JoinedRow> = []
         let ri: u64 = 0u64
         while ri < right.rows.len() {
-            if (ri & 255u64) == 0u64 && eng.is_snapshot_aborted() {
-                return ShapedRows { rows: [], col_names: move merged_names, col_quals: move merged_quals }
-            }
             out.push(merge_joined_rows(left_null.clone(), right.rows[ri]))
             ri = ri + 1u64
         }
-        return ShapedRows { rows: out, col_names: move merged_names, col_quals: move merged_quals }
+        let (names, quals) = concat_shape(left.col_names.view_of(), left.col_quals.view_of(), right.col_names.view_of(), right.col_quals.view_of())
+        return .Some(ShapedRows { rows: out, col_names: names, col_quals: quals })
     }
-
-    let rows = exec_join(eng, sess, left.rows.view_of(), right.rows.view_of(), kind, on_opt, params)
-    ShapedRows { rows, col_names: move merged_names, col_quals: move merged_quals }
+    .None
 }
 
 // ─── Virtual information_schema ───────────────────────────────────────────────
