@@ -69,6 +69,7 @@ async function run() {
     await conn.query("INSERT INTO t1 VALUES (1, 'a'), (2, 'b')");
     await conn.query('CREATE TABLE empty_tbl (a INT, b VARCHAR(16))');
     await conn.query('CREATE TABLE t2 (x INT, z VARCHAR(8))');
+    await conn.query('CREATE TABLE empty_l (id INT, x INT)');
     await conn.query("INSERT INTO t2 VALUES (1, 'p')");
     console.log('[setup] fixtures ready');
 
@@ -118,6 +119,22 @@ async function run() {
       const [s42] = await conn.query('SELECT 42');
       assert.equal(Number(Object.values(s42[0])[0]), 42, 'SELECT 42 after batch on same connection');
       console.log('[PASS] batch after empty wildcard: connection in sync');
+    }
+
+    // Correlated RIGHT JOIN with empty left table: outer-query values must not be
+    // shadowed by NULL padding — the real outer value is visible and rows match.
+    {
+      await conn.query('CREATE TABLE outer_t (id INT, x INT)');
+      await conn.query("INSERT INTO outer_t VALUES (1, 10), (2, 20)");
+      await conn.query('CREATE TABLE right_t (id INT, x INT)');
+      await conn.query("INSERT INTO right_t VALUES (1, 10), (2, 99)");
+      const [corr] = await conn.query('SELECT o.id, (SELECT r.x FROM empty_l l RIGHT JOIN right_t r ON l.id = r.id WHERE r.x = o.x) AS subx FROM outer_t o ORDER BY o.id');
+      assert.equal(corr.length, 2, 'correlated row count');
+      assert.equal(Number(corr[0].subx), 10, 'correlated outer value visible (id 1)');
+      assert.equal(corr[1].subx, null, 'no match for id 2');
+      const [ex] = await conn.query('SELECT o.id FROM outer_t o WHERE EXISTS (SELECT * FROM empty_l l RIGHT JOIN right_t r ON l.id = r.id WHERE r.x = o.x) ORDER BY o.id');
+      assert.deepEqual(ex.map((r) => r.id), [1], 'EXISTS correlated right join keeps matching outer rows');
+      console.log('[PASS] correlated RIGHT JOIN empty left: outer values not shadowed, matches preserved');
     }
 
     // Non-empty wildcard results are unaffected.

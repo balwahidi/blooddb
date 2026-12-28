@@ -4745,29 +4745,29 @@ priv fn build_joined_from_live(
         base_quals.push("$eff_alias.$cn")
         ci = ci + 1u64
     }
-    // Append outer_row shape for correlated subqueries, exactly as rows do below.
-    let oi: u64 = 0u64
-    while oi < outer_row.vals.len() {
-        base_names.push(outer_row.col_names[oi].clone())
-        base_quals.push(outer_row.qual_names[oi].clone())
-        oi = oi + 1u64
-    }
     let out: Vec<JoinedRow> = []
     let ri: u64 = 0u64
     while ri < lrows.len {
         let cn = base_names.clone()
         let qn = base_quals.clone()
         let vs = lrows[ri].vals.clone()
-        // Append outer_row values for correlated subqueries
-        let oi2: u64 = 0u64
-        while oi2 < outer_row.vals.len() {
-            vs.push(outer_row.vals[oi2].clone())
-            oi2 = oi2 + 1u64
+        // Append outer_row for correlated lookups. Rows carry it, but the
+        // ShapedRows schema shape below deliberately does NOT: outer columns
+        // belong to the enclosing query, not this factor. Otherwise null-padding
+        // an empty outer-join side would emit NULL copies that precede and
+        // shadow the real outer-query values in merged rows.
+        let oi: u64 = 0u64
+        while oi < outer_row.vals.len() {
+            cn.push(outer_row.col_names[oi].clone())
+            qn.push(outer_row.qual_names[oi].clone())
+            vs.push(outer_row.vals[oi].clone())
+            oi = oi + 1u64
         }
         let tgts: Vec<LockTarget> = [LockTarget { db: db_k.clone(), table: tbl_k.clone(), row_id: lrows[ri].row_id }]
         out.push(JoinedRow { eval_row: EvalRow { col_names: cn, qual_names: qn, vals: vs }, targets: move tgts })
         ri = ri + 1u64
     }
+    // Schema shape describes ONLY this factor's own columns (see above).
     ShapedRows { rows: out, col_names: base_names, col_quals: base_quals }
 }
 
