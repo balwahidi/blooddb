@@ -1311,15 +1311,22 @@ priv fn snap_decode_row_stream(fd: std.os.Fd, mut r: SnapFileReader) -> Option<R
     .Some(RowSlot { alive: true, vals })
 }
 
-priv fn apply_snapshot_file_stream_fd(mut eng: Engine, fd: std.os.Fd, file_len: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+priv fn apply_snapshot_file_stream_fd(mut eng: Engine, fd: std.os.Fd, file_len: u64) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    apply_snapshot_file_stream_fd_injected(mut eng, fd, file_len, u64.MAX)
+}
+
+// fault_after_pages is u64.MAX in production. Tests can lower it to simulate a
+// second-pass read/decode failure after a page has already been installed.
+priv fn apply_snapshot_file_stream_fd_injected(mut eng: Engine, fd: std.os.Fd, file_len: u64, fault_after_pages: u64) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
     let data_end = file_len - 8u64
     let probe = snap_reader_new(data_end, 0u16)
-    let magic = snap_read_u32_stream(fd, mut probe, false) ?? { return 0u64 }
-    let version = snap_read_u16_stream(fd, mut probe, false) ?? { return 0u64 }
-    if magic != SNAP_MAGIC { return 0u64 }
+    let magic = snap_read_u32_stream(fd, mut probe, false) ?? { return .None }
+    let version = snap_read_u16_stream(fd, mut probe, false) ?? { return .None }
+    if magic != SNAP_MAGIC { return .None }
     let r = snap_reader_new(data_end, version)
 
     let applied: u64 = 0u64
+    let restored_pages: u64 = 0u64
     let sess = Session.new(0u64, "")
     eng.schema_ddls.clear()
 
@@ -1386,6 +1393,10 @@ priv fn apply_snapshot_file_stream_fd(mut eng: Engine, fd: std.os.Fd, file_len: 
                     }
                     if slots.len() > 0u64 {
                         eng.page_store.append_restored_page(t.page_table_id, move slots)
+                        restored_pages = restored_pages + 1u64
+                        if restored_pages >= fault_after_pages {
+                            parse_ok = false
+                        }
                     }
                 }
                 d.tables.insert(tbl_k, move t)
@@ -1399,21 +1410,58 @@ priv fn apply_snapshot_file_stream_fd(mut eng: Engine, fd: std.os.Fd, file_len: 
         }
         ti = ti + 1u64
     }
-    if !parse_ok || r.consumed != data_end { return 0u64 }
-    applied
+    if !parse_ok || r.consumed != data_end { return .None }
+    .Some(applied)
+}
+
+
+// Validate and apply one immutable snapshot inode through a single open file
+// description. Reopening by path between passes could observe a replaced file;
+// positional reads on this same fd keep both passes pinned to the validated bytes.
+// Returns (valid, checkpoint_id, applied_units, file_len).
+priv fn restore_snapshot_file_stream(mut eng: Engine, path: str) -> (bool, u64, u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    restore_snapshot_file_stream_injected(mut eng, path, u64.MAX)
+}
+
+priv fn restore_snapshot_file_stream_injected(mut eng: Engine, path: str, fault_after_pages: u64) -> (bool, u64, u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let stat_res = try std.sys.Fs.stat(path)
+    if stat_res is .Err(_) { return (false, 0u64, 0u64, 0u64) }
+    let file_len = if stat_res is .Ok(st) { st.len } else { 0u64 }
+    if file_len < 33u64 { return (false, 0u64, 0u64, 0u64) }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => { return (false, 0u64, 0u64, 0u64) } }
+    let cpid_res = validate_snapshot_file_stream_fd(fd, file_len)
+    if cpid_res is .None {
+        snap_close_fd(move fd)
+        return (false, 0u64, 0u64, 0u64)
+    }
+    let cpid = if cpid_res is .Some(c) { c } else { 0u64 }
+    let applied_res = apply_snapshot_file_stream_fd_injected(mut eng, fd, file_len, fault_after_pages)
+    snap_close_fd(move fd)
+    if applied_res is .Some(applied) {
+        return (true, cpid, applied, file_len)
+    }
+
+    // Pass 1 proved the complete structure on this same inode. A second-pass
+    // failure means an I/O error or in-place external mutation after pages may
+    // already have been installed. Discard the partial in-memory image, refuse
+    // startup through the existing fatal recovery gate, and leave has_snapshot
+    // false so no checkpointed WAL prefix is skipped as snapshot-backed state.
+    discard_partial_snapshot_engine(mut eng)
+    eng.wal_repair_failed = true
+    (false, 0u64, 0u64, 0u64)
+}
+
+priv fn discard_partial_snapshot_engine(mut eng: Engine) {
+    let fresh = Engine.new(eng.data_dir.clone(), eng.no_fsync)
+    let old = std.mem.replace(mut eng, move fresh)
+    old.release()
 }
 
 // Pass 2: replay DDL and decode rows straight into page-store pages. Input here
 // has already passed pass 1, so corrupt images are never applied.
 priv fn apply_snapshot_file_stream(mut eng: Engine, path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
-    let stat_res = try std.sys.Fs.stat(path)
-    if stat_res is .Err(_) { return 0u64 }
-    let file_len = if stat_res is .Ok(st) { st.len } else { 0u64 }
-    if file_len < 33u64 { return 0u64 }
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => { return 0u64 } }
-    let applied = apply_snapshot_file_stream_fd(mut eng, fd, file_len)
-    snap_close_fd(move fd)
-    applied
+    let res = restore_snapshot_file_stream(mut eng, path)
+    if res.0 { res.2 } else { 0u64 }
 }
 
 // ─── Streaming snapshot recovery ─────────────────────────────────────────────
@@ -1648,18 +1696,21 @@ priv fn apply_recovery_record(mut eng: Engine, mut sess: Session, r: WalRecord) 
 // directly into tables, then applies only complete WAL records after the matching
 // checkpoint marker. Returns DDL/table/WAL recovery units applied.
 pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    recover_snapshot_and_wal_injected(mut eng, u64.MAX)
+}
+
+priv fn recover_snapshot_and_wal_injected(mut eng: Engine, fault_after_pages: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
     let applied: u64 = 0u64
     let snap_cpid: u64 = 0u64
     let has_snapshot = false
     let snap_path = Engine.snapshot_path(eng)
     let exists = std.sys.Fs.exists(snap_path) catch { _ => false }
     if exists {
-        if validate_snapshot_file_stream(snap_path) is .Some(cpid) {
-            applied = applied + apply_snapshot_file_stream(mut eng, snap_path)
-            let snap_len_res = try std.sys.Fs.stat(snap_path)
-            if snap_len_res is .Ok(st) {
-                eng.last_snapshot_bytes = st.len
-            }
+        let snap_res = restore_snapshot_file_stream_injected(mut eng, snap_path, fault_after_pages)
+        if snap_res.0 {
+            let cpid = snap_res.1
+            applied = applied + snap_res.2
+            eng.last_snapshot_bytes = snap_res.3
             eng.last_snapshot_live_rows = live_row_count(eng)
             snap_cpid = cpid
             has_snapshot = true
@@ -1667,6 +1718,10 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
                 eng.next_checkpoint_id = cpid + 1u64
             }
         }
+    }
+
+    if eng.wal_repair_failed {
+        return applied
     }
 
     let raw = wal_read_raw(eng.wal_path)
@@ -2511,12 +2566,11 @@ pub fn Engine.load_snapshot(mut eng: Engine) -> u64 needs { std.sys.Fs, std.sys.
     let snap_path = Engine.snapshot_path(eng)
     let exists = std.sys.Fs.exists(snap_path) catch { _ => false }
     if !exists { return 0u64 }
-    if validate_snapshot_file_stream(snap_path) is .Some(cpid) {
-        let applied = apply_snapshot_file_stream(mut eng, snap_path)
-        let snap_len_res = try std.sys.Fs.stat(snap_path)
-        if snap_len_res is .Ok(st) {
-            eng.last_snapshot_bytes = st.len
-        }
+    let snap_res = restore_snapshot_file_stream(mut eng, snap_path)
+    if snap_res.0 {
+        let cpid = snap_res.1
+        let applied = snap_res.2
+        eng.last_snapshot_bytes = snap_res.3
         eng.last_snapshot_live_rows = live_row_count(eng)
         if eng.next_checkpoint_id <= cpid {
             eng.next_checkpoint_id = cpid + 1u64
@@ -2639,6 +2693,46 @@ test "streaming snapshot corruption and truncation fail before partial mutation"
             if r2.dbs.get_view("tdb") is .Some(d2) {
                 assert d2.tables.get_view("snap_rows") is .None
             }
+        }
+    }
+}
+
+test "second-pass snapshot failure discards partial state and fails closed" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let dir = "/pass2failsnap"
+        let eng = Engine.new(dir, true)
+        defer eng.release()
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE tdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE tdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE snap_rows (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO snap_rows VALUES (1, 10)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO snap_rows VALUES (2, 20)", []) is .Ok { .. }
+        assert Engine.checkpoint(mut eng) == 1u64
+
+        // Force a second-pass failure only after the first restored page has been
+        // installed. Recovery must not retain that partial row image, must not use
+        // the snapshot checkpoint to skip WAL, and must poison startup fail-closed.
+        let recovered = Engine.new(dir, true)
+        defer recovered.release()
+        let res = restore_snapshot_file_stream_injected(mut recovered, Engine.snapshot_path(recovered), 1u64)
+        assert res.0 == false
+        assert recovered.wal_repair_failed == true
+        if recovered.dbs.get_view("tdb") is .Some(d) {
+            assert d.tables.get_view("snap_rows") is .None
+        }
+
+        // Directly exercise the outer startup recovery path with the same fault.
+        // It does not accept the snapshot checkpoint or record its byte length;
+        // even if WAL replay applies later durable records, wal_repair_failed keeps
+        // main from opening the listener on this uncertain recovery.
+        let recovered2 = Engine.new(dir, true)
+        defer recovered2.release()
+        let _replayed = recover_snapshot_and_wal_injected(mut recovered2, 1u64)
+        assert recovered2.wal_repair_failed == true
+        assert recovered2.last_snapshot_bytes == 0u64
+        if recovered2.dbs.get_view("tdb") is .Some(d3) {
+            assert d3.tables.get_view("snap_rows") is .None
         }
     }
 }
