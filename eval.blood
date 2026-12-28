@@ -300,14 +300,46 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
             return .Text(epoch_to_datetime_str(base + n))
         }
     }
-    // MySQL DIV is integer division: both operands convert to integers first,
-    // division by zero yields NULL, and the result is always exact integer.
+    // MySQL DIV: with fractional operands the quotient is computed exactly
+    // (decimal or float arithmetic) and only the RESULT is truncated toward
+    // zero — operands are never pre-rounded (5 DIV 0.4 = 12). Division by
+    // zero yields NULL; a quotient beyond i64 is an overflow (1690).
     if op == .IntDiv {
-        let ia = Value.as_i64(lv) ?? 0
-        let ib = Value.as_i64(rv) ?? 0
-        if ib == 0 { return .Null }
-        if ib == -1 && ia == -9223372036854775807 - 1 { return .Dec(Decimal.overflow()) }
-        return .Int(ia / ib)
+        // propagate overflow sentinels BEFORE conversions would read them as 0
+        if lv is .Dec(ld) {
+            if Decimal.is_overflow(ld) { return .Dec(ld) }
+        }
+        if rv is .Dec(rd) {
+            if Decimal.is_overflow(rd) { return .Dec(rd) }
+        }
+        // fast path: both operands already integers
+        if lv is .Int(ia) {
+            if rv is .Int(ib) {
+                if ib == 0 { return .Null }
+                if ib == -1 && ia == -9223372036854775807 - 1 { return .Dec(Decimal.overflow()) }
+                return .Int(ia / ib)
+            }
+        }
+        if (lv is .Float(_)) || (rv is .Float(_)) {
+            let fa = Value.as_f64(lv) ?? 0.0
+            let fb = Value.as_f64(rv) ?? 0.0
+            if fb == 0.0 { return .Null }
+            let qf = fa / fb
+            if qf >= 9.223372036854776e18 || qf <= 0.0 - 9.223372036854776e18 { return .Dec(Decimal.overflow()) }
+            return .Int(qf.to_i64())
+        }
+        if Value.as_decimal(lv) is .Some(da) {
+            if Value.as_decimal(rv) is .Some(db) {
+                if db.val == 0 { return .Null }
+                if Decimal.div(da, db, 8u8) is .Some(qd) {
+                    if Decimal.is_overflow(qd) { return .Dec(qd) }
+                    let ff = pow10_u64(qd.scale).to_i64()
+                    return .Int(qd.val / ff)
+                }
+                return .Null
+            }
+        }
+        return .Null
     }
     // If either is Float, use f64
     let is_float = (lv is .Float(_)) || (rv is .Float(_))
@@ -697,7 +729,37 @@ pub fn eval_scalar_func(
         // Positive digits truncate after the decimal point, negative digits
         // zero out digits left of it (MySQL semantics).
         if args.len >= 2u64 && !Value.is_null(args[0]) && !Value.is_null(args[1]) {
+            // propagate overflow sentinels BEFORE conversions read them as 0
+            if args[0] is .Dec(d0) {
+                if Decimal.is_overflow(d0) { return .Dec(d0) }
+            }
+            if args[1] is .Dec(d1) {
+                if Decimal.is_overflow(d1) { return .Dec(d1) }
+            }
             let digits = Value.as_i64(args[1]) ?? 0
+            // floats truncate in f64 directly: routing through as_decimal drops
+            // every fractional digit past scale 9, zeroing TRUNCATE(1e-10, 10)
+            if args[0] is .Float(fv) {
+                if digits >= 0 {
+                    if digits > 15 { return .Float(fv) }
+                    let p: f64 = 1.0
+                    let di: u64 = 0u64
+                    while di < digits.to_u64() { p = p * 10.0; di = di + 1u64 }
+                    let scaled = fv * p
+                    let mag = if scaled < 0.0 { 0.0 - scaled } else { scaled }
+                    if mag >= 9.0e18 { return .Float(fv) }
+                    return .Float(scaled.to_i64().to_f64() / p)
+                }
+                let drop_mag = 0 - digits
+                if drop_mag > 15 { return .Float(0.0) }
+                let p2: f64 = 1.0
+                let dj: u64 = 0u64
+                while dj < drop_mag.to_u64() { p2 = p2 * 10.0; dj = dj + 1u64 }
+                let scaled2 = fv / p2
+                let mag2 = if scaled2 < 0.0 { 0.0 - scaled2 } else { scaled2 }
+                if mag2 >= 9.0e18 { return .Float(fv) }
+                return .Float(scaled2.to_i64().to_f64() * p2)
+            }
             if Value.as_decimal(args[0]) is .Some(dec) {
                 if Decimal.is_overflow(dec) { return .Dec(dec) }
                 if digits >= 0 {
