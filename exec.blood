@@ -4764,69 +4764,68 @@ priv fn try_fast_join_group_flat(
     let ords_t: Vec<u64> = []
     let nmatch = matched_ord.len()
     let win = lim_n + off_n
-    if win <= 4096u64 && win < nmatch / 4u64 && nmatch > 1u64 {
-        // bounded selection: keep only the win best keys instead of sorting all
-        let bk: Vec<i64> = []
-        let bs: Vec<u64> = []
+    if win > 0u64 && win <= 4096u64 && win < nmatch / 4u64 && nmatch > 1u64 {
+        // bounded selection: binary heap of size win instead of sorting everything.
+        // ASC keeps the win smallest keys in a max-heap (root = worst kept);
+        // DESC keeps the win largest in a min-heap. Final entries sorted exactly.
+        let hk: Vec<i64> = []
+        let hs: Vec<u64> = []
         let si2: u64 = 0u64
         while si2 < nmatch {
             let k2 = ord_key[matched_ord[si2]]
-            let insert = true
-            let pos = 0u64
-            if bk.len() >= win {
+            let use = true
+            if hk.len() >= win {
                 if desc_ord {
-                    // need the largest keys: must beat the smallest kept (front)
-                    if k2 <= bk[0] { insert = false }
+                    if k2 <= hk[0] { use = false }
                 } else {
-                    // need the smallest keys: must beat the largest kept (back)
-                    if k2 >= bk[bk.len() - 1u64] { insert = false }
+                    if k2 >= hk[0] { use = false }
                 }
             }
-            if insert {
-                bk.push(k2)
-                bs.push(si2)
-                pos = bk.len() - 1u64
-                while pos > 0u64 && bk[pos] < bk[pos - 1u64] {
-                    let tk2 = bk[pos - 1u64]
-                    bk[pos - 1u64] = bk[pos]
-                    bk[pos] = tk2
-                    let ts2 = bs[pos - 1u64]
-                    bs[pos - 1u64] = bs[pos]
-                    bs[pos] = ts2
-                    pos = pos - 1u64
-                }
-                if bk.len() > win {
-                    if desc_ord {
-                        // drop smallest (front)
-                        let di: u64 = 0u64
-                        while di + 1u64 < bk.len() {
-                            bk[di] = bk[di + 1u64]
-                            bs[di] = bs[di + 1u64]
-                            di = di + 1u64
+            if use {
+                if hk.len() >= win {
+                    // replace root with the better key, sift down
+                    hk[0] = k2
+                    hs[0] = si2
+                    let ci: u64 = 0u64
+                    while true {
+                        let lft = ci * 2u64 + 1u64
+                        let rgt = ci * 2u64 + 2u64
+                        if lft >= hk.len() { break }
+                        let best = ci
+                        if desc_ord {
+                            if hk[lft] < hk[best] { best = lft }
+                            if rgt < hk.len() && hk[rgt] < hk[best] { best = rgt }
+                        } else {
+                            if hk[lft] > hk[best] { best = lft }
+                            if rgt < hk.len() && hk[rgt] > hk[best] { best = rgt }
                         }
+                        if best == ci { break }
+                        let tk3 = hk[ci]; hk[ci] = hk[best]; hk[best] = tk3
+                        let ts3 = hs[ci]; hs[ci] = hs[best]; hs[best] = ts3
+                        ci = best
                     }
-                    let _pk = bk.pop() ?? 0
-                    let _ps = bs.pop() ?? 0u64
+                } else {
+                    hk.push(k2)
+                    hs.push(si2)
+                    let ci = hk.len() - 1u64
+                    while ci > 0u64 {
+                        let par = (ci - 1u64) / 2u64
+                        let up = if desc_ord { hk[ci] < hk[par] } else { hk[ci] > hk[par] }
+                        if !up { break }
+                        let tk3 = hk[ci]; hk[ci] = hk[par]; hk[par] = tk3
+                        let ts3 = hs[ci]; hs[ci] = hs[par]; hs[par] = ts3
+                        ci = par
+                    }
                 }
             }
             si2 = si2 + 1u64
         }
-        // buffer holds ascending best-win keys; reverse for DESC
-        if desc_ord {
-            let ri: u64 = 0u64
-            let rn = bk.len()
-            while ri < rn / 2u64 {
-                let t3 = bk[ri]
-                bk[ri] = bk[rn - 1u64 - ri]
-                bk[rn - 1u64 - ri] = t3
-                let t4 = bs[ri]
-                bs[ri] = bs[rn - 1u64 - ri]
-                bs[rn - 1u64 - ri] = t4
-                ri = ri + 1u64
-            }
+        // sort the heap contents exactly by key for output order
+        keys_t = hk
+        ords_t = hs
+        if keys_t.len() > 1u64 {
+            flat_mergesort(mut keys_t, mut ords_t, 0u64, keys_t.len(), desc_ord)
         }
-        keys_t = bk
-        ords_t = bs
     } else {
         let si3: u64 = 0u64
         while si3 < nmatch {
@@ -5766,11 +5765,25 @@ priv fn run_select_joined_scoped(
                             v_src
                         }
                     } else {
-                        let v1 = eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
-                        if Value.is_null(v1) && !has_agg && i < filtered.len() {
-                            eval_expr(eng, sess, oe, filtered[i].eval_row, params)
+                        // Qualified column references (ORDER BY r.k) name source
+                        // table columns, never projection aliases — resolve them
+                        // against the source row first so an output alias shadowing
+                        // the same bare name cannot capture the tie-break.
+                        let qual_col = oe is .Col { table, .. } && !match oe { .Col { table, .. } => table.is_empty(), _ => true }
+                        if qual_col && i < filtered.len() {
+                            let v_src = eval_expr(eng, sess, oe, filtered[i].eval_row, params)
+                            if Value.is_null(v_src) {
+                                eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
+                            } else {
+                                v_src
+                            }
                         } else {
-                            v1
+                            let v1 = eval_expr(eng, sess, oe, proj_rows[i].eval_row, params)
+                            if Value.is_null(v1) && !has_agg && i < filtered.len() {
+                                eval_expr(eng, sess, oe, filtered[i].eval_row, params)
+                            } else {
+                                v1
+                            }
                         }
                     }
                 }
