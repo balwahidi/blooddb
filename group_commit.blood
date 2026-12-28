@@ -261,6 +261,10 @@ pub fn run_group_commit_flusher(
                     let _ = w.try_send(false)
                     std.sync.Sink.release(move w)
                 }
+                while true {
+                    let cmd = rx.recv() catch { _ => return }
+                    consume_cmd_fail(move cmd)
+                }
                 return
             } }
             let sz_ok = try {
