@@ -80,6 +80,46 @@ async function run() {
     await expectEmptyResultSet(conn, 'SELECT t1.*, t2.* FROM t1 LEFT JOIN t2 ON t1.x = t2.x WHERE 1=0', ['x', 'y', 'x', 'z'], 'left join multi-wildcard empty');
     await expectEmptyResultSet(conn, 'SELECT * FROM t1 JOIN t2 ON t1.x = t2.x AND t1.x > 100', ['x', 'y', 'x', 'z'], 'join ON matches nothing');
 
+    // LEFT JOIN with nonempty left and EMPTY right: exact NULL-padded right columns.
+    {
+      const [rowsL, fieldsL] = await conn.query('SELECT r.* FROM t1 l LEFT JOIN empty_tbl r ON l.x = r.a WHERE l.x = 1');
+      assert.equal(rowsL.length, 1, 'left join r.* row count');
+      assert.deepEqual(fieldsL.map((f) => f.name), ['a', 'b'], 'left join r.* metadata');
+      assert.equal(rowsL[0].a, null, 'left join r.* a is NULL');
+      assert.equal(rowsL[0].b, null, 'left join r.* b is NULL');
+      const [rowsL2, fieldsL2] = await conn.query('SELECT * FROM t1 l LEFT JOIN empty_tbl r ON l.x = r.a WHERE l.x = 1');
+      assert.deepEqual(fieldsL2.map((f) => f.name), ['x', 'y', 'a', 'b'], 'left join * metadata');
+      assert.equal(rowsL2[0].x, 1);
+      assert.equal(rowsL2[0].y, 'a');
+      assert.equal(rowsL2[0].a, null);
+      assert.equal(rowsL2[0].b, null);
+      const [s42] = await conn.query('SELECT 42');
+      assert.equal(Number(Object.values(s42[0])[0]), 42, 'SELECT 42 after left join on same connection');
+      console.log('[PASS] LEFT JOIN empty right: exact NULL-padded columns, SELECT 42 ok on same connection');
+    }
+
+    // Aggregate with wildcard: cols=[x,y,c], row={x:null,y:null,c:0}, no column shift.
+    {
+      const [rowsA, fieldsA] = await conn.query('SELECT *, COUNT(*) AS c FROM t1 WHERE x > 100');
+      assert.deepEqual(fieldsA.map((f) => f.name), ['x', 'y', 'c'], 'aggregate wildcard metadata');
+      assert.equal(rowsA.length, 1, 'aggregate row count');
+      assert.equal(rowsA[0].x, null, 'aggregate wildcard x NULL');
+      assert.equal(rowsA[0].y, null, 'aggregate wildcard y NULL');
+      assert.equal(Number(rowsA[0].c), 0, 'COUNT(*) lands under c');
+      console.log('[PASS] aggregate wildcard: cols=[x,y,c] row={x:null,y:null,c:0}');
+    }
+
+    // Nested empty derived tables: exact metadata, no exponential re-execution hang.
+    await expectEmptyResultSet(conn, 'SELECT * FROM (SELECT * FROM (SELECT * FROM t1 WHERE x > 100) d1) d2', ['x', 'y'], 'nested empty derived tables');
+
+    // Multi-statement batch stays consistent after successful empty wildcard selects.
+    {
+      const batch = await conn.query('SELECT * FROM t1 WHERE x > 100; SELECT 42');
+      const [s42] = await conn.query('SELECT 42');
+      assert.equal(Number(Object.values(s42[0])[0]), 42, 'SELECT 42 after batch on same connection');
+      console.log('[PASS] batch after empty wildcard: connection in sync');
+    }
+
     // Non-empty wildcard results are unaffected.
     const [rows7] = await conn.query('SELECT * FROM t1 WHERE x = 1');
     assert.equal(rows7.length, 1);
