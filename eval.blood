@@ -368,8 +368,11 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
             // exactly, falling through to f64 only past decimal range
             if Value.as_decimal(lv) is .Some(fda) {
                 if Value.as_decimal(rv) is .Some(fdb) {
-                    if fdb.val == 0 { return .Null }
-                    if Decimal.div(fda, fdb, 8u8) is .Some(fqd) {
+                    // a tiny nonzero divisor (1e-10, '1e-10') rounds to val == 0
+                    // at decimal scale 9 — only a TRUE zero divisor yields NULL;
+                    // otherwise skip the decimal path and divide in f64 below
+                    if fdb.val == 0 && (Value.as_f64(rv) ?? 0.0) == 0.0 { return .Null }
+                    if fdb.val != 0 && Decimal.div(fda, fdb, 8u8) is .Some(fqd) {
                         if !Decimal.is_overflow(fqd) {
                             let ff2 = pow10_u64(fqd.scale).to_i64()
                             return .Int(fqd.val / ff2)
@@ -386,7 +389,16 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
         }
         if Value.as_decimal(lv) is .Some(da) {
             if Value.as_decimal(rv) is .Some(db) {
-                if db.val == 0 { return .Null }
+                // tiny nonzero divisors rounding to zero at scale 9 must divide
+                // in f64 rather than falsely reporting division by zero
+                if db.val == 0 {
+                    if (Value.as_f64(rv) ?? 0.0) == 0.0 { return .Null }
+                    let fz = Value.as_f64(lv) ?? 0.0
+                    let fz2 = Value.as_f64(rv) ?? 1.0
+                    let qfz = fz / fz2
+                    if qfz >= 9.223372036854776e18 || qfz <= 0.0 - 9.223372036854776e18 { return .Dec(Decimal.overflow()) }
+                    return .Int(qfz.to_i64())
+                }
                 if Decimal.div(da, db, 8u8) is .Some(qd) {
                     if Decimal.is_overflow(qd) { return .Dec(qd) }
                     let ff = pow10_u64(qd.scale).to_i64()
@@ -394,6 +406,15 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
                 }
                 return .Null
             }
+        }
+        // operands decimal conversion cannot represent at all (scientific-
+        // notation text like '1e-10', extreme magnitudes) still divide in f64
+        if Value.as_f64(rv) is .Some(tfy) {
+            if tfy == 0.0 { return .Null }
+            let tfx = Value.as_f64(lv) ?? 0.0
+            let qfz2 = tfx / tfy
+            if qfz2 != qfz2 || qfz2 >= 9.223372036854776e18 || qfz2 <= 0.0 - 9.223372036854776e18 { return .Dec(Decimal.overflow()) }
+            return .Int(qfz2.to_i64())
         }
         return .Null
     }
