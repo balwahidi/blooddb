@@ -280,6 +280,36 @@ pub fn verify_mysql_auth(cfg: AuthConfig, auth: ClientAuth, scramble: [u8]) -> b
 
 // Structured lifecycle logging: one key=value line per event on stderr so
 // production log pipelines can parse without scraping human prose.
+// Sanitize one log field: control chars, whitespace, non-printables and `=`
+// become escapes so a crafted username cannot inject log records or fields.
+pub fn log_escape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 61u8 || b == 32u8 {
+            out.push("_")
+        } else if b < 32u8 || b == 127u8 {
+            out.push("\\x")
+            let hex = "0123456789abcdef"
+            out.push(hex[(b >> 4u8).to_u64()..(b >> 4u8).to_u64() + 1u64])
+            out.push(hex[(b & 15u8).to_u64()..(b & 15u8).to_u64() + 1u64])
+        } else {
+            out.push(s[i..i + 1u64])
+        }
+        i = i + 1u64
+    }
+    out
+}
+
 pub fn log_wire_event(event: str, conn_id: u64, detail: str) needs { std.sys.Clock, std.sys.Stdio } {
     let ts = std.sys.Clock.now() / 1_000_000u64
     if detail.is_empty() {
@@ -984,7 +1014,7 @@ pub fn handle_mysql_client(
     let (auth_seq, auth_payload) = if auth_pkt is .Some(p) { p } else { return }
     let auth = parse_handshake_response(auth_payload.view_of())
     if !verify_mysql_auth(auth_cfg, auth, scramble.view_of()) {
-        log_wire_event("auth_fail", conn_id, "user=${auth.user}")
+        log_wire_event("auth_fail", conn_id, "user=${log_escape(auth.user)}")
         let pw_lbl = if auth.auth_response.len() == 0u64 { "NO" } else { "YES" }
         let err = build_err_packet(1045u16, "28000", "Access denied for user '${auth.user}'@'localhost' (using password: $pw_lbl)")
         queue_packet(mut cb, next_seq(auth_seq), err.view_of())
@@ -997,7 +1027,7 @@ pub fn handle_mysql_client(
         eng.total_connections = eng.total_connections + 1u64
         eng.active_connections = eng.active_connections + 1u64
     }
-    log_wire_event("connect", conn_id, "user=${auth.user}")
+    log_wire_event("connect", conn_id, "user=${log_escape(auth.user)}")
 
     let sess = Session.new(conn_id, ascii_to_lower(auth.db))
     sess.max_allowed_packet = max_packet
