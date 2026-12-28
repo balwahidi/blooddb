@@ -3470,16 +3470,31 @@ priv fn fast_agg_result(spec: FastAggSpec, st: FastAggState) -> Value {
 
 priv fn fast_group_key_match(a: [Value], b: [Value]) -> bool {
     if a.len != b.len { return false }
-    // Must agree with encode_all_vals_key byte-for-byte: Value.cmp compares some
-    // cross-type pairs (e.g. Int vs numeric Text) as equal, which would merge
-    // groups the type-discriminated encoding keeps separate. Compare encodings.
-    let ea = encode_all_vals_key(a)
-    let eb = encode_all_vals_key(b)
-    if ea.len() != eb.len() { return false }
+    // Must agree with the map keys byte-for-byte: group entries are registered
+    // under encode_all_vals_key of the ci-folded values, so the linear scan
+    // applies the same folding and encoding. This keeps type discrimination
+    // (Int vs numeric Text never merge) while ci text grouping stays exact.
+    let fa: Vec<Value> = []
+    let fb: Vec<Value> = []
     let i: u64 = 0u64
-    while i < ea.len() {
-        if ea[i] != eb[i] { return false }
+    while i < a.len {
+        fa.push(match a[i] {
+            .Text(s) => .Text(ascii_to_lower(s)),
+            other => other.clone(),
+        })
+        fb.push(match b[i] {
+            .Text(s) => .Text(ascii_to_lower(s)),
+            other => other.clone(),
+        })
         i = i + 1u64
+    }
+    let ea = encode_all_vals_key(fa)
+    let eb = encode_all_vals_key(fb)
+    if ea.len() != eb.len() { return false }
+    let j: u64 = 0u64
+    while j < ea.len() {
+        if ea[j] != eb[j] { return false }
+        j = j + 1u64
     }
     true
 }
