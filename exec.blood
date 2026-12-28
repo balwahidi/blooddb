@@ -4088,7 +4088,7 @@ priv fn run_select_joined_scoped(
             while ji < sel.joins.len() {
                 let jc = sel.joins[ji]
                 let right_rows = eval_table_factor(eng, sess, jc.right, cte_map, outer_row, params)
-                working = exec_join(eng, sess, working, right_rows, jc.kind, jc.on_expr, params)
+                working = exec_join_shaped(eng, sess, working, right_rows, jc.kind, jc.on_expr, params)
                 ji = ji + 1u64
             }
         }
@@ -4818,7 +4818,7 @@ priv fn eval_table_factor(
             let ji: u64 = 0u64
             while ji < joins.len() {
                 let r = eval_table_factor(eng, sess, joins[ji].right, cte_map, outer_row, params)
-                acc = exec_join(eng, sess, acc, r, joins[ji].kind, joins[ji].on_expr, params)
+                acc = exec_join_shaped(eng, sess, acc, r, joins[ji].kind, joins[ji].on_expr, params)
                 ji = ji + 1u64
             }
             acc
@@ -4888,22 +4888,89 @@ priv fn make_null_pad_from_shape(col_names: [str], col_quals: [str]) -> JoinedRo
     }
 }
 
-priv fn cross_join(left: ShapedRows, right: ShapedRows) -> ShapedRows {
+priv fn make_null_pad(sample: JoinedRow) -> JoinedRow {
+    make_null_pad_from_shape(sample.eval_row.col_names.view_of(), sample.eval_row.qual_names.view_of())
+}
+
+priv fn cross_join(left: [JoinedRow], right: [JoinedRow]) -> Vec<JoinedRow> {
     let out: Vec<JoinedRow> = []
     let li: u64 = 0u64
-    while li < left.rows.len() {
+    while li < left.len {
         let ri: u64 = 0u64
-        while ri < right.rows.len() {
-            out.push(merge_joined_rows(left.rows[li], right.rows[ri]))
+        while ri < right.len {
+            out.push(merge_joined_rows(left[li], right[ri]))
             ri = ri + 1u64
         }
         li = li + 1u64
     }
-    let (names, quals) = concat_shape(left.col_names.view_of(), left.col_quals.view_of(), right.col_names.view_of(), right.col_quals.view_of())
-    ShapedRows { rows: out, col_names: names, col_quals: quals }
+    out
 }
 
 priv fn exec_join(
+    eng: Engine,
+    sess: Session,
+    left: [JoinedRow],
+    right: [JoinedRow],
+    kind: JoinKind,
+    on_opt: Option<Expr>,
+    params: [Value],
+) -> Vec<JoinedRow> needs { std.sys.Clock } {
+    if kind == .Cross || on_opt is .None {
+        return cross_join(left, right)
+    }
+    let on_expr: Expr = if on_opt is .Some(e) { e } else { Expr.Lit(Value.Int(1)) }
+    let out: Vec<JoinedRow> = []
+
+    if kind == .Right {
+        let left_null = if left.len > 0u64 { make_null_pad(left[0]) } else { JoinedRow { eval_row: EvalRow.empty(), targets: [] } }
+        let ri: u64 = 0u64
+        while ri < right.len {
+            if (ri & 255u64) == 0u64 && eng.is_snapshot_aborted() { return [] }
+            let matched = false
+            let li: u64 = 0u64
+            while li < left.len {
+                let merged = merge_joined_rows(left[li], right[ri])
+                if Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                    out.push(move merged)
+                    matched = true
+                }
+                li = li + 1u64
+            }
+            if !matched {
+                out.push(merge_joined_rows(left_null.clone(), right[ri]))
+            }
+            ri = ri + 1u64
+        }
+        return out
+    }
+
+    let right_null = if right.len > 0u64 { make_null_pad(right[0]) } else { JoinedRow { eval_row: EvalRow.empty(), targets: [] } }
+    let li: u64 = 0u64
+    while li < left.len {
+        if (li & 255u64) == 0u64 && eng.is_snapshot_aborted() { return [] }
+        let matched = false
+        let ri: u64 = 0u64
+        while ri < right.len {
+            let merged = merge_joined_rows(left[li], right[ri])
+            if Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                out.push(move merged)
+                matched = true
+            }
+            ri = ri + 1u64
+        }
+        if !matched && kind == .Left {
+            out.push(merge_joined_rows(left[li], right_null.clone()))
+        }
+        li = li + 1u64
+    }
+    out
+}
+
+// Shape-preserving join wrapper: the merged shape is always the concatenation of
+// both sides' schema shapes, and a completely empty nullable outer-join side is
+// padded with its exact schema columns (as NULLs) instead of zero columns.
+// Non-empty joins delegate to exec_join unchanged.
+priv fn exec_join_shaped(
     eng: Engine,
     sess: Session,
     left: ShapedRows,
@@ -4912,60 +4979,38 @@ priv fn exec_join(
     on_opt: Option<Expr>,
     params: [Value],
 ) -> ShapedRows needs { std.sys.Clock } {
-    if kind == .Cross || on_opt is .None {
-        return cross_join(left, right)
-    }
-    let on_expr: Expr = if on_opt is .Some(e) { e } else { Expr.Lit(Value.Int(1)) }
-    let out: Vec<JoinedRow> = []
     let (merged_names, merged_quals) = concat_shape(left.col_names.view_of(), left.col_quals.view_of(), right.col_names.view_of(), right.col_quals.view_of())
 
-    if kind == .Right {
+    if kind == .Left && right.rows.len() == 0u64 && on_opt is .Some(_) {
+        let right_null = make_null_pad_from_shape(right.col_names.view_of(), right.col_quals.view_of())
+        let out: Vec<JoinedRow> = []
+        let li: u64 = 0u64
+        while li < left.rows.len() {
+            if (li & 255u64) == 0u64 && eng.is_snapshot_aborted() {
+                return ShapedRows { rows: [], col_names: move merged_names, col_quals: move merged_quals }
+            }
+            out.push(merge_joined_rows(left.rows[li], right_null.clone()))
+            li = li + 1u64
+        }
+        return ShapedRows { rows: out, col_names: move merged_names, col_quals: move merged_quals }
+    }
+
+    if kind == .Right && left.rows.len() == 0u64 && on_opt is .Some(_) {
         let left_null = make_null_pad_from_shape(left.col_names.view_of(), left.col_quals.view_of())
+        let out: Vec<JoinedRow> = []
         let ri: u64 = 0u64
         while ri < right.rows.len() {
             if (ri & 255u64) == 0u64 && eng.is_snapshot_aborted() {
                 return ShapedRows { rows: [], col_names: move merged_names, col_quals: move merged_quals }
             }
-            let matched = false
-            let li: u64 = 0u64
-            while li < left.rows.len() {
-                let merged = merge_joined_rows(left.rows[li], right.rows[ri])
-                if Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
-                    out.push(move merged)
-                    matched = true
-                }
-                li = li + 1u64
-            }
-            if !matched {
-                out.push(merge_joined_rows(left_null.clone(), right.rows[ri]))
-            }
+            out.push(merge_joined_rows(left_null.clone(), right.rows[ri]))
             ri = ri + 1u64
         }
         return ShapedRows { rows: out, col_names: move merged_names, col_quals: move merged_quals }
     }
 
-    let right_null = make_null_pad_from_shape(right.col_names.view_of(), right.col_quals.view_of())
-    let li: u64 = 0u64
-    while li < left.rows.len() {
-        if (li & 255u64) == 0u64 && eng.is_snapshot_aborted() {
-            return ShapedRows { rows: [], col_names: move merged_names, col_quals: move merged_quals }
-        }
-        let matched = false
-        let ri: u64 = 0u64
-        while ri < right.rows.len() {
-            let merged = merge_joined_rows(left.rows[li], right.rows[ri])
-            if Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
-                out.push(move merged)
-                matched = true
-            }
-            ri = ri + 1u64
-        }
-        if !matched && kind == .Left {
-            out.push(merge_joined_rows(left.rows[li], right_null.clone()))
-        }
-        li = li + 1u64
-    }
-    ShapedRows { rows: out, col_names: move merged_names, col_quals: move merged_quals }
+    let rows = exec_join(eng, sess, left.rows.view_of(), right.rows.view_of(), kind, on_opt, params)
+    ShapedRows { rows, col_names: move merged_names, col_quals: move merged_quals }
 }
 
 // ─── Virtual information_schema ───────────────────────────────────────────────
