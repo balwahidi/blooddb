@@ -340,6 +340,10 @@ pub enum ColType {
 // Coerce a Value into a target column type (enforcing DECIMAL scale, INT conversion, etc.)
 pub fn coerce_value(v: Value, ty: ColType) -> Value {
     if Value.is_null(v) { return .Null }
+    // an arithmetic-overflow sentinel propagates through every coercion target
+    // (including non-decimal ones like DOUBLE) so pending 1690 errors survive
+    // nested casts instead of being laundered to 0
+    if v is .Dec(d) && Decimal.is_overflow(d) { return v.clone() }
     match ty {
         .TinyInt | .SmallInt | .Int | .BigInt => {
             if v is .Dec(d) && Decimal.is_overflow(d) { return v.clone() }
