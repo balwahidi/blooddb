@@ -549,11 +549,15 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
             .Sub => fin_float(a - b),
             .Mul => fin_float(a * b),
             .Div => if b == 0.0 { .Null } else { fin_float(a / b) },
-            // quotient magnitudes past i64 range are indeterminate in f64
-            // precision — and would trap the i64 conversion — so yield 0
+            // exact float remainder at any quotient magnitude: rem_euclid is
+            // correct bit-for-bit where a/b is enormous, and SQL MOD is the
+            // truncated (sign-of-dividend) remainder — magnitude remainder
+            // re-signed by the dividend
             .Mod => if b == 0.0 { .Null } else {
-                let mq = a / b
-                if mq != mq || mq >= 9.0e18 || mq <= 0.0 - 9.0e18 { .Float(0.0) } else { .Float(a - mq.to_i64().to_f64() * b) }
+                let ax = if a < 0.0 { 0.0 - a } else { a }
+                let bx = if b < 0.0 { 0.0 - b } else { b }
+                let rem = std.f64.rem_euclid(ax, bx)
+                .Float(if a < 0.0 { 0.0 - rem } else { rem })
             },
             _ => .Null,
         }
@@ -1022,10 +1026,13 @@ pub fn eval_scalar_func(
             if args[0] is .Dec(din) {
                 if Decimal.is_overflow(din) { return .Dec(din) }
             }
-            // huge or non-finite doubles have no fractional part and cannot
-            // convert to i64 — floor/ceil is the identity for them
+            // float inputs stay .Float for every row: a prepared statement
+            // inferring LONGLONG from an early .Int row must never meet a
+            // huge .Float it cannot encode (to_i64 traps). trunc-adjust in
+            // f64 needs no integer conversion at any magnitude.
             if args[0] is .Float(f0) {
-                if f0 != f0 || f0 >= 9.223372036854776e18 || f0 <= 0.0 - 9.223372036854776e18 { return .Float(f0) }
+                let t = std.f64.trunc(f0)
+                return .Float(if f0 < t { t - 1.0 } else { t })
             }
             let f = Value.as_f64(args[0]) ?? 0.0
             let i = f.to_i64()
@@ -1039,7 +1046,8 @@ pub fn eval_scalar_func(
                 if Decimal.is_overflow(din) { return .Dec(din) }
             }
             if args[0] is .Float(f0) {
-                if f0 != f0 || f0 >= 9.223372036854776e18 || f0 <= 0.0 - 9.223372036854776e18 { return .Float(f0) }
+                let t = std.f64.trunc(f0)
+                return .Float(if f0 > t { t + 1.0 } else { t })
             }
             let f = Value.as_f64(args[0]) ?? 0.0
             let i = f.to_i64()
