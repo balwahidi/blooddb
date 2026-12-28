@@ -4088,7 +4088,7 @@ priv fn run_select_joined_scoped(
             while ji < sel.joins.len() {
                 let jc = sel.joins[ji]
                 let right_rows = eval_table_factor(eng, sess, jc.right, cte_map, outer_row, params)
-                if pad_empty_outer_join(working, right_rows, jc.kind, jc.on_expr) is .Some(padded) {
+                if pad_empty_outer_join(eng, working, right_rows, jc.kind, jc.on_expr) is .Some(padded) {
                     working = padded
                 } else {
                     let (jn, jq) = concat_shape(working.col_names.view_of(), working.col_quals.view_of(), right_rows.col_names.view_of(), right_rows.col_quals.view_of())
@@ -4829,7 +4829,7 @@ priv fn eval_table_factor(
             let ji: u64 = 0u64
             while ji < joins.len() {
                 let r = eval_table_factor(eng, sess, joins[ji].right, cte_map, outer_row, params)
-                if pad_empty_outer_join(acc, r, joins[ji].kind, joins[ji].on_expr) is .Some(padded) {
+                if pad_empty_outer_join(eng, acc, r, joins[ji].kind, joins[ji].on_expr) is .Some(padded) {
                     acc = padded
                 } else {
                     let (jn, jq) = concat_shape(acc.col_names.view_of(), acc.col_quals.view_of(), r.col_names.view_of(), r.col_quals.view_of())
@@ -4988,32 +4988,42 @@ priv fn exec_join(
 // nullable side of a LEFT/RIGHT join is completely empty (each row of the other
 // side padded with the empty side's exact schema columns as NULLs), .None otherwise.
 priv fn pad_empty_outer_join(
+    eng: Engine,
     left: ShapedRows,
     right: ShapedRows,
     kind: JoinKind,
     on_opt: Option<Expr>,
-) -> Option<ShapedRows> {
+) -> Option<ShapedRows> needs { std.sys.Clock } {
     if on_opt is .None { return .None }
     if kind == .Left && right.rows.len() == 0u64 {
         let right_null = make_null_pad_from_shape(right.col_names.view_of(), right.col_quals.view_of())
+        let (names, quals) = concat_shape(left.col_names.view_of(), left.col_quals.view_of(), right.col_names.view_of(), right.col_quals.view_of())
         let out: Vec<JoinedRow> = []
         let li: u64 = 0u64
         while li < left.rows.len() {
+            // Mirror exec_join's snapshot-abort cancellation: a snapshot read
+            // racing a checkpoint rotation must bail out promptly instead of
+            // materializing the full padded result.
+            if (li & 255u64) == 0u64 && eng.is_snapshot_aborted() {
+                return .Some(ShapedRows { rows: [], col_names: move names, col_quals: move quals })
+            }
             out.push(merge_joined_rows(left.rows[li], right_null.clone()))
             li = li + 1u64
         }
-        let (names, quals) = concat_shape(left.col_names.view_of(), left.col_quals.view_of(), right.col_names.view_of(), right.col_quals.view_of())
         return .Some(ShapedRows { rows: out, col_names: names, col_quals: quals })
     }
     if kind == .Right && left.rows.len() == 0u64 {
         let left_null = make_null_pad_from_shape(left.col_names.view_of(), left.col_quals.view_of())
+        let (names, quals) = concat_shape(left.col_names.view_of(), left.col_quals.view_of(), right.col_names.view_of(), right.col_quals.view_of())
         let out: Vec<JoinedRow> = []
         let ri: u64 = 0u64
         while ri < right.rows.len() {
+            if (ri & 255u64) == 0u64 && eng.is_snapshot_aborted() {
+                return .Some(ShapedRows { rows: [], col_names: move names, col_quals: move quals })
+            }
             out.push(merge_joined_rows(left_null.clone(), right.rows[ri]))
             ri = ri + 1u64
         }
-        let (names, quals) = concat_shape(left.col_names.view_of(), left.col_quals.view_of(), right.col_names.view_of(), right.col_quals.view_of())
         return .Some(ShapedRows { rows: out, col_names: names, col_quals: quals })
     }
     .None
