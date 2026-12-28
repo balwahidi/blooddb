@@ -298,6 +298,8 @@ pub enum Stmt {
         limit: Option<Expr>,
     },
     Begin,
+    BeginConsistent,
+    SetTxIsolation { is_global: bool, is_next_only: bool, level: str },
     Commit,
     Rollback,
     Savepoint(str),
