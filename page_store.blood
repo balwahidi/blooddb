@@ -1,0 +1,905 @@
+namespace blooddb;
+
+// ============================================================================
+// Versioned Copy-on-Write Page Store (Shared Snapshot Primitive)
+// ============================================================================
+// Provides a single canonical row-page store backed by std.sync.Shared<RowPage>
+// so read-only reports, repeatable-read transactions, and explicit durable
+// checkpoints can pin a consistent root in microseconds and read outside the
+// global Engine mutex while writers mutate unpinned pages in place (strong_count
+// == 1) and copy only touched pages when pinned (strong_count > 1).
+//
+// Because std.sync.Shared<T> is linear (?Discard), PinnedTable and PageStore are
+// linear: Blood's type system guarantees every pinned root is explicitly unpinned
+// and released.
+
+pub const DEFAULT_NARROW_PAGE_ROWS: u64 = 128u64;
+pub const DEFAULT_WIDE_PAGE_ROWS: u64 = 16u64;
+pub const DEFAULT_MAX_SNAPSHOT_AGE_MS: u64 = 30_000u64;
+pub const DEFAULT_MAX_RETAINED_BYTES: u64 = 64u64 * 1024u64 * 1024u64;
+pub const DEFAULT_MAX_ACTIVE_PINS: u64 = 256u64;
+
+pub enum PageStoreErr {
+    TableNotFound,
+    TooManyActivePins,
+    RetentionBytesExceeded { retained: u64, limit: u64 },
+    SnapshotExpired { pin_id: u64, age_ms: u64, limit_ms: u64 },
+    SnapshotCancelled { pin_id: u64 },
+}
+
+pub struct RetentionPolicy {
+    pub max_snapshot_age_ms: u64,
+    pub max_retained_bytes: u64,
+    pub max_active_pins: u64,
+}
+
+pub fn RetentionPolicy.default() -> RetentionPolicy {
+    RetentionPolicy {
+        max_snapshot_age_ms: DEFAULT_MAX_SNAPSHOT_AGE_MS,
+        max_retained_bytes: DEFAULT_MAX_RETAINED_BYTES,
+        max_active_pins: DEFAULT_MAX_ACTIVE_PINS,
+    }
+}
+
+pub fn value_approx_bytes(v: Value) -> u64 {
+    match v {
+        .Null => 16u64,
+        .Int(_) => 16u64,
+        .Float(_) => 16u64,
+        .Dec(_) => 24u64,
+        .Text(s) => 24u64 + s.len(),
+        .Blob(b) => 24u64 + b.len(),
+    }
+}
+
+pub fn row_slot_approx_bytes(slot: RowSlot) -> u64 {
+    let total: u64 = 16u64
+    if !slot.alive { return total }
+    let i: u64 = 0u64
+    while i < slot.vals.len() {
+        total = total + value_approx_bytes(slot.vals[i])
+        i = i + 1u64
+    }
+    total
+}
+
+// Choose page size (rows/page) from table schema: wide TEXT/BLOB/JSON tables
+// use smaller pages (16 rows) to bound per-update COW copy bytes under scattered
+// writes during long pins; narrow OLTP tables use 128 rows/page.
+pub fn choose_page_rows(cols: [ColDef]) -> u64 {
+    let i: u64 = 0u64
+    while i < cols.len {
+        match cols[i].ty {
+            .Text | .Blob | .Json => return DEFAULT_WIDE_PAGE_ROWS,
+            _ => (),
+        }
+        i = i + 1u64
+    }
+    DEFAULT_NARROW_PAGE_ROWS
+}
+
+pub struct RowPage {
+    pub slots: Vec<RowSlot>,
+    pub approx_bytes: u64,
+}
+
+pub struct TablePages {
+    pub table_id: u64,
+    pub alive: bool,
+    pub page_rows: u64,
+    pub row_count: u64,
+    pub pages: Vec<std.sync.Shared<RowPage>>,
+}
+
+pub struct RetiredPage {
+    pub page: std.sync.Shared<RowPage>,
+    pub approx_bytes: u64,
+}
+
+pub struct ActivePinMeta {
+    pub pin_id: u64,
+    pub created_ns: u64,
+    pub cancelled: bool,
+    pub label: str,
+}
+
+pub struct PinnedTable {
+    pub pin_id: u64,
+    pub table_id: u64,
+    pub page_rows: u64,
+    pub row_count: u64,
+    pub created_ns: u64,
+    pub pages: Vec<std.sync.Shared<RowPage>>,
+}
+
+pub struct PageStoreStats {
+    pub cow_copies: u64,
+    pub cow_bytes_copied: u64,
+    pub inplace_mutations: u64,
+    pub retained_bytes: u64,
+    pub peak_retained_bytes: u64,
+    pub retired_pages: u64,
+    pub active_pins: u64,
+}
+
+pub struct PageStore {
+    pub policy: RetentionPolicy,
+    pub tables: Vec<TablePages>,
+    pub retired: Vec<RetiredPage>,
+    pub active_pins: Vec<ActivePinMeta>,
+    pub next_pin_id: u64,
+    pub retained_bytes: u64,
+    pub peak_retained_bytes: u64,
+    pub cow_copies: u64,
+    pub cow_bytes_copied: u64,
+    pub inplace_mutations: u64,
+}
+
+priv fn replace_linear_page(
+    mut v: Vec<std.sync.Shared<RowPage>>,
+    idx: u64,
+    move item: std.sync.Shared<RowPage>,
+) -> std.sync.Shared<RowPage> {
+    v.push_linear(move item)
+    let last = v.len_linear() - 1u64
+    std.buf.swap(mut v.items, idx, last)
+    v.pop_linear() catch { _ => std.sync.Shared.new(RowPage { slots: [], approx_bytes: 0u64 }) }
+}
+
+priv fn replace_linear_table(
+    mut v: Vec<TablePages>,
+    idx: u64,
+    move item: TablePages,
+) -> TablePages {
+    v.push_linear(move item)
+    let last = v.len_linear() - 1u64
+    std.buf.swap(mut v.items, idx, last)
+    v.pop_linear() catch { _ => TablePages { table_id: 0u64, alive: false, page_rows: 1u64, row_count: 0u64, pages: Vec.new_linear() } }
+}
+
+priv fn dummy_table_pages() -> TablePages {
+    TablePages { table_id: 0u64, alive: false, page_rows: 1u64, row_count: 0u64, pages: Vec.new_linear() }
+}
+
+priv fn release_page_vec(move pages: Vec<std.sync.Shared<RowPage>>) {
+    Vec.drain_with(move pages) { move p =>
+        std.sync.Shared.release(move p)
+    }
+}
+
+pub fn PageStore.new(policy: RetentionPolicy) -> PageStore {
+    PageStore {
+        policy: policy.clone(),
+        tables: Vec.new_linear(),
+        retired: Vec.new_linear(),
+        active_pins: [],
+        next_pin_id: 1u64,
+        retained_bytes: 0u64,
+        peak_retained_bytes: 0u64,
+        cow_copies: 0u64,
+        cow_bytes_copied: 0u64,
+        inplace_mutations: 0u64,
+    }
+}
+
+pub fn PageStore.release(move store: PageStore) {
+    Vec.drain_with(move store.tables) { move tp =>
+        release_page_vec(move tp.pages)
+    }
+    Vec.drain_with(move store.retired) { move rp =>
+        std.sync.Shared.release(move rp.page)
+    }
+}
+
+pub fn PageStore.stats(store: PageStore) -> PageStoreStats {
+    PageStoreStats {
+        cow_copies: store.cow_copies,
+        cow_bytes_copied: store.cow_bytes_copied,
+        inplace_mutations: store.inplace_mutations,
+        retained_bytes: store.retained_bytes,
+        peak_retained_bytes: store.peak_retained_bytes,
+        retired_pages: store.retired.len_linear(),
+        active_pins: store.active_pins.len(),
+    }
+}
+
+pub fn PageStore.alloc_table(mut store: PageStore, page_rows: u64) -> u64 {
+    let pr = if page_rows == 0u64 { DEFAULT_NARROW_PAGE_ROWS } else { page_rows }
+    let tid = store.tables.len_linear()
+    store.tables.push_linear(TablePages {
+        table_id: tid,
+        alive: true,
+        page_rows: pr,
+        row_count: 0u64,
+        pages: Vec.new_linear(),
+    })
+    tid
+}
+
+// Sweep retired COW pages and immediately release any page whose strong_count
+// dropped to 1 (meaning zero active pins still reference it). Works accurately
+// regardless of the order in which overlapping readers unpin.
+pub fn PageStore.reap_retired(mut store: PageStore) {
+    let kept: Vec<RetiredPage> = Vec.new_linear()
+    Vec.drain_with(move store.retired) { move rp =>
+        if std.sync.Shared.strong_count(rp.page) == 1u64 {
+            if store.retained_bytes >= rp.approx_bytes {
+                store.retained_bytes = store.retained_bytes - rp.approx_bytes
+            } else {
+                store.retained_bytes = 0u64
+            }
+            std.sync.Shared.release(move rp.page)
+        } else {
+            kept.push_linear(move rp)
+        }
+    }
+    store.retired = move kept
+}
+
+// Mark any active pins older than max_snapshot_age_ms as cancelled.
+pub fn PageStore.expire_old_pins(mut store: PageStore, now_ns: u64) {
+    let max_age_ns = store.policy.max_snapshot_age_ms * 1_000_000u64
+    if max_age_ns == 0u64 { return }
+    let i: u64 = 0u64
+    while i < store.active_pins.len() {
+        if !store.active_pins[i].cancelled && now_ns > store.active_pins[i].created_ns {
+            if now_ns - store.active_pins[i].created_ns > max_age_ns {
+                store.active_pins[i].cancelled = true
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn PageStore.mark_oldest_pin_cancelled(mut store: PageStore) {
+    let i: u64 = 0u64
+    while i < store.active_pins.len() {
+        if !store.active_pins[i].cancelled {
+            store.active_pins[i].cancelled = true
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn PageStore.check_pin_valid(mut store: PageStore, pin_id: u64, now_ns: u64) -> Result<(), PageStoreErr> {
+    store.expire_old_pins(now_ns)
+    let max_age_ns = store.policy.max_snapshot_age_ms * 1_000_000u64
+    let i: u64 = 0u64
+    while i < store.active_pins.len() {
+        let m = store.active_pins[i]
+        if m.pin_id == pin_id {
+            if max_age_ns > 0u64 && now_ns > m.created_ns && (now_ns - m.created_ns) > max_age_ns {
+                let age_ms = (now_ns - m.created_ns) / 1_000_000u64
+                return .Err(.SnapshotExpired { pin_id, age_ms, limit_ms: store.policy.max_snapshot_age_ms })
+            }
+            if m.cancelled {
+                return .Err(.SnapshotCancelled { pin_id })
+            }
+            return .Ok(())
+        }
+        i = i + 1u64
+    }
+    .Err(.SnapshotCancelled { pin_id })
+}
+
+priv fn PageStore.retire_if_shared(mut store: PageStore, move old: std.sync.Shared<RowPage>, bytes: u64) {
+    if std.sync.Shared.strong_count(old) > 1u64 {
+        store.retained_bytes = store.retained_bytes + bytes
+        if store.retained_bytes > store.peak_retained_bytes {
+            store.peak_retained_bytes = store.retained_bytes
+        }
+        store.retired.push_linear(RetiredPage { page: move old, approx_bytes: bytes })
+    } else {
+        std.sync.Shared.release(move old)
+    }
+}
+
+pub fn PageStore.pin_table(
+    mut store: PageStore,
+    table_id: u64,
+    now_ns: u64,
+    label: str,
+) -> Result<PinnedTable, PageStoreErr> {
+    store.reap_retired()
+    store.expire_old_pins(now_ns)
+    if store.active_pins.len() >= store.policy.max_active_pins {
+        return .Err(.TooManyActivePins)
+    }
+    if table_id >= store.tables.len_linear() {
+        return .Err(.TableNotFound)
+    }
+    let tv = store.tables.view_linear()
+    if !tv[table_id].alive {
+        return .Err(.TableNotFound)
+    }
+    let pr = tv[table_id].page_rows
+    let rc = tv[table_id].row_count
+    let pv = tv[table_id].pages.view_linear()
+    let pinned_pages: Vec<std.sync.Shared<RowPage>> = Vec.new_linear()
+    let i: u64 = 0u64
+    while i < pv.len {
+        pinned_pages.push_linear(std.sync.Shared.share(pv[i]))
+        i = i + 1u64
+    }
+    let pid = store.next_pin_id
+    store.next_pin_id = store.next_pin_id + 1u64
+    store.active_pins.push(ActivePinMeta {
+        pin_id: pid,
+        created_ns: now_ns,
+        cancelled: false,
+        label: label.clone(),
+    })
+    .Ok(PinnedTable {
+        pin_id: pid,
+        table_id,
+        page_rows: pr,
+        row_count: rc,
+        created_ns: now_ns,
+        pages: move pinned_pages,
+    })
+}
+
+pub fn PageStore.unpin_table(mut store: PageStore, move pinned: PinnedTable) {
+    let pid = pinned.pin_id
+    release_page_vec(move pinned.pages)
+    let i: u64 = 0u64
+    while i < store.active_pins.len() {
+        if store.active_pins[i].pin_id == pid {
+            let _ = try store.active_pins.remove(i)
+            break
+        }
+        i = i + 1u64
+    }
+    store.reap_retired()
+}
+
+pub fn PinnedTable.read_slot(pinned: PinnedTable, row_id: u64) -> Option<RowSlot> {
+    if row_id >= pinned.row_count { return .None }
+    let p_idx = row_id / pinned.page_rows
+    let off = row_id % pinned.page_rows
+    let pv = pinned.pages.view_linear()
+    if p_idx >= pv.len { return .None }
+    std.sync.Shared.with(pv[p_idx]) { pg =>
+        if off < pg.slots.len() {
+            Option.Some(pg.slots[off].clone())
+        } else {
+            Option.None
+        }
+    }
+}
+
+pub fn PageStore.read_slot(store: PageStore, table_id: u64, row_id: u64) -> Option<RowSlot> {
+    if table_id >= store.tables.len_linear() { return .None }
+    let tv = store.tables.view_linear()
+    if !tv[table_id].alive || row_id >= tv[table_id].row_count { return .None }
+    let p_idx = row_id / tv[table_id].page_rows
+    let off = row_id % tv[table_id].page_rows
+    let pv = tv[table_id].pages.view_linear()
+    if p_idx >= pv.len { return .None }
+    std.sync.Shared.with(pv[p_idx]) { pg =>
+        if off < pg.slots.len() {
+            Option.Some(pg.slots[off].clone())
+        } else {
+            Option.None
+        }
+    }
+}
+
+pub fn PageStore.row_count(store: PageStore, table_id: u64) -> u64 {
+    if table_id >= store.tables.len_linear() { return 0u64 }
+    let tv = store.tables.view_linear()
+    if !tv[table_id].alive { return 0u64 }
+    tv[table_id].row_count
+}
+
+// Atomic preflight check for retention budget (used before durable WAL flush
+// so multi-op transactions and DDL never fail midway after WAL sync).
+// Reaps retired pages only on-demand if needed to fit within max_retained_bytes.
+pub fn PageStore.preflight_retention(
+    mut store: PageStore,
+    extra_bytes: u64,
+    now_ns: u64,
+) -> Result<(), PageStoreErr> {
+    store.expire_old_pins(now_ns)
+    if store.policy.max_retained_bytes == 0u64 || extra_bytes == 0u64 {
+        return .Ok(())
+    }
+    if store.retained_bytes + extra_bytes > store.policy.max_retained_bytes {
+        store.reap_retired()
+    }
+    if store.retained_bytes + extra_bytes > store.policy.max_retained_bytes {
+        store.mark_oldest_pin_cancelled()
+        return .Err(.RetentionBytesExceeded {
+            retained: store.retained_bytes + extra_bytes,
+            limit: store.policy.max_retained_bytes,
+        })
+    }
+    .Ok(())
+}
+
+// Compute the exact additional retained bytes a TRUNCATE/DROP of table_id would
+// incur (sum of approx_bytes across all pages currently pinned with strong_count > 1).
+pub fn PageStore.estimate_truncate_retained_bytes(store: PageStore, table_id: u64) -> u64 {
+    if table_id >= store.tables.len_linear() { return 0u64 }
+    let tv = store.tables.view_linear()
+    if !tv[table_id].alive { return 0u64 }
+    let pv = tv[table_id].pages.view_linear()
+    let extra: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pv.len {
+        if std.sync.Shared.strong_count(pv[i]) > 1u64 {
+            extra = extra + std.sync.Shared.with(pv[i]) { pg => pg.approx_bytes }
+        }
+        i = i + 1u64
+    }
+    extra
+}
+
+// Write a RowSlot at row_id (appending a new page/slot if row_id == row_count,
+// or mutating in-place when unpinned / COW-copying when pinned).
+// O(1) steady-state cost: does NOT scan retired pages on every write; reaping
+// happens on unpin_table and on-demand only when hitting max_retained_bytes.
+pub fn PageStore.write_slot(
+    mut store: PageStore,
+    table_id: u64,
+    row_id: u64,
+    slot: RowSlot,
+    now_ns: u64,
+) -> Result<(), PageStoreErr> {
+    if table_id >= store.tables.len_linear() {
+        return .Err(.TableNotFound)
+    }
+    let tp = replace_linear_table(mut store.tables, table_id, dummy_table_pages())
+    if !tp.alive {
+        let old_d = replace_linear_table(mut store.tables, table_id, move tp)
+        release_page_vec(move old_d.pages)
+        return .Err(.TableNotFound)
+    }
+    let pr = tp.page_rows
+    let p_idx = row_id / pr
+    let off = row_id % pr
+    let new_slot_bytes = row_slot_approx_bytes(slot)
+
+    // Ensure pages exist up to p_idx
+    while tp.pages.len_linear() <= p_idx {
+        let cap = if pr > 0u64 { pr } else { DEFAULT_NARROW_PAGE_ROWS }
+        tp.pages.push_linear(
+            std.sync.Shared.new(RowPage { slots: Vec.with_capacity(cap), approx_bytes: 0u64 })
+        )
+    }
+
+    let sc = std.sync.Shared.strong_count(tp.pages.view_linear()[p_idx])
+    if sc == 1u64 {
+        // Unpinned fast path: mutate page in place with zero copy!
+        let dummy = std.sync.Shared.new(RowPage { slots: [], approx_bytes: 0u64 })
+        let cur = replace_linear_page(mut tp.pages, p_idx, move dummy)
+        match std.sync.Shared.try_unwrap(move cur) {
+            .Ok(pg) => {
+                while pg.slots.len() < off {
+                    pg.slots.push(RowSlot { alive: false, vals: [] })
+                    pg.approx_bytes = pg.approx_bytes + 16u64
+                }
+                if off < pg.slots.len() {
+                    let old_b = row_slot_approx_bytes(pg.slots[off])
+                    if pg.approx_bytes >= old_b { pg.approx_bytes = pg.approx_bytes - old_b } else { pg.approx_bytes = 0u64 }
+                    pg.slots[off] = slot.clone()
+                    pg.approx_bytes = pg.approx_bytes + new_slot_bytes
+                } else {
+                    pg.slots.push(slot.clone())
+                    pg.approx_bytes = pg.approx_bytes + new_slot_bytes
+                }
+                let old_dummy = replace_linear_page(mut tp.pages, p_idx, std.sync.Shared.new(move pg))
+                std.sync.Shared.release(move old_dummy)
+                store.inplace_mutations = store.inplace_mutations + 1u64
+            }
+            .Err(back) => {
+                let old_dummy = replace_linear_page(mut tp.pages, p_idx, move back)
+                std.sync.Shared.release(move old_dummy)
+            }
+        }
+    } else {
+        // Pinned page: enforce bounded retention BEFORE allocating the COW copy
+        // (reaping on-demand only if needed to satisfy max_retained_bytes).
+        let old_page_bytes = std.sync.Shared.with(tp.pages.view_linear()[p_idx]) { pg => pg.approx_bytes }
+        let pref = store.preflight_retention(old_page_bytes, now_ns)
+        if pref is .Err(perr) {
+            let old_d = replace_linear_table(mut store.tables, table_id, move tp)
+            release_page_vec(move old_d.pages)
+            return .Err(perr)
+        }
+        let cloned = std.sync.Shared.with(tp.pages.view_linear()[p_idx]) { pg =>
+            RowPage { slots: pg.slots.clone(), approx_bytes: pg.approx_bytes }
+        }
+        while cloned.slots.len() < off {
+            cloned.slots.push(RowSlot { alive: false, vals: [] })
+            cloned.approx_bytes = cloned.approx_bytes + 16u64
+        }
+        if off < cloned.slots.len() {
+            let old_b = row_slot_approx_bytes(cloned.slots[off])
+            if cloned.approx_bytes >= old_b { cloned.approx_bytes = cloned.approx_bytes - old_b } else { cloned.approx_bytes = 0u64 }
+            cloned.slots[off] = slot.clone()
+            cloned.approx_bytes = cloned.approx_bytes + new_slot_bytes
+        } else {
+            cloned.slots.push(slot.clone())
+            cloned.approx_bytes = cloned.approx_bytes + new_slot_bytes
+        }
+        let old_shared = replace_linear_page(mut tp.pages, p_idx, std.sync.Shared.new(move cloned))
+        store.cow_copies = store.cow_copies + 1u64
+        store.cow_bytes_copied = store.cow_bytes_copied + old_page_bytes
+        store.retire_if_shared(move old_shared, old_page_bytes)
+    }
+
+    if row_id + 1u64 > tp.row_count {
+        tp.row_count = row_id + 1u64
+    }
+    let old_d = replace_linear_table(mut store.tables, table_id, move tp)
+    release_page_vec(move old_d.pages)
+    .Ok(())
+}
+
+// Clear all live pages of a table (TRUNCATE TABLE). Atomically preflights
+// max_retained_bytes BEFORE mutating tp.pages so pressure fails with zero
+// partial loss. Any active PinnedTable continues seeing pre-truncate pages.
+pub fn PageStore.truncate_table(mut store: PageStore, table_id: u64, now_ns: u64) -> Result<(), PageStoreErr> {
+    if table_id >= store.tables.len_linear() { return .Err(.TableNotFound) }
+    if !store.tables.view_linear()[table_id].alive { return .Err(.TableNotFound) }
+    let extra_bytes = store.estimate_truncate_retained_bytes(table_id)
+    let _ = store.preflight_retention(extra_bytes, now_ns)?
+    let tp = replace_linear_table(mut store.tables, table_id, dummy_table_pages())
+    let old_pages = std.mem.replace(mut tp.pages, Vec.new_linear())
+    tp.row_count = 0u64
+    let old_d = replace_linear_table(mut store.tables, table_id, move tp)
+    release_page_vec(move old_d.pages)
+    Vec.drain_with(move old_pages) { move p =>
+        let b = std.sync.Shared.with(p) { pg => pg.approx_bytes }
+        store.retire_if_shared(move p, b)
+    }
+    .Ok(())
+}
+
+// Drop a table (DROP TABLE). Atomically preflights max_retained_bytes via
+// truncate_table before marking alive = false so pressure leaves table intact.
+pub fn PageStore.drop_table(mut store: PageStore, table_id: u64, now_ns: u64) -> Result<(), PageStoreErr> {
+    let _ = store.truncate_table(table_id, now_ns)?
+    let tp = replace_linear_table(mut store.tables, table_id, dummy_table_pages())
+    tp.alive = false
+    let old_d = replace_linear_table(mut store.tables, table_id, move tp)
+    release_page_vec(move old_d.pages)
+    .Ok(())
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+priv fn sum_pinned_int_col(pinned: PinnedTable, col_idx: u64) -> i64 {
+    let total: i64 = 0
+    let pv = pinned.pages.view_linear()
+    let pi: u64 = 0u64
+    while pi < pv.len {
+        std.sync.Shared.with(pv[pi]) { pg =>
+            let si: u64 = 0u64
+            while si < pg.slots.len() {
+                if pg.slots[si].alive && col_idx < pg.slots[si].vals.len() {
+                    total = total + (Value.as_i64(pg.slots[si].vals[col_idx]) ?? 0)
+                }
+                si = si + 1u64
+            }
+        }
+        pi = pi + 1u64
+    }
+    total
+}
+
+test "PageStore unpinned fast path mutates in place with zero COW copies" {
+    let store = PageStore.new(RetentionPolicy.default())
+    let tid = store.alloc_table(DEFAULT_NARROW_PAGE_ROWS)
+    let i: u64 = 0u64
+    while i < 300u64 {
+        let r = store.write_slot(tid, i, RowSlot { alive: true, vals: [.Int(i.to_i64()), .Int(100)] }, 1000u64)
+        assert r is .Ok(_)
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < 300u64 {
+        let r = store.write_slot(tid, j, RowSlot { alive: true, vals: [.Int(j.to_i64()), .Int(250)] }, 2000u64)
+        assert r is .Ok(_)
+        j = j + 1u64
+    }
+    let st = store.stats()
+    assert st.cow_copies == 0u64
+    assert st.cow_bytes_copied == 0u64
+    assert st.retained_bytes == 0u64
+    assert st.inplace_mutations == 600u64
+    assert store.row_count(tid) == 300u64
+    store.release()
+}
+
+priv fn empty_pinned() -> PinnedTable {
+    PinnedTable { pin_id: 0u64, table_id: 0u64, page_rows: 1u64, row_count: 0u64, created_ns: 0u64, pages: Vec.new_linear() }
+}
+
+test "PageStore overlapping readers release out of order with exact snapshot totals and full cleanup" {
+    let store = PageStore.new(RetentionPolicy.default())
+    let tid = store.alloc_table(64u64)
+    // Seed 200 rows with value 10 each -> exact T0 total = 2000
+    let i: u64 = 0u64
+    while i < 200u64 {
+        assert store.write_slot(tid, i, RowSlot { alive: true, vals: [.Int(i.to_i64()), .Int(10)] }, 1000u64) is .Ok(_)
+        i = i + 1u64
+    }
+
+    // Reader 1 pins T0 (total = 2000)
+    let r1 = match store.pin_table(tid, 2000u64, "r1") { .Ok(p) => p, .Err(_) => { assert false; empty_pinned() } }
+
+    // Mutate rows 0..10 to value 50 (+400 -> T1 total = 2400)
+    let k: u64 = 0u64
+    while k < 10u64 {
+        assert store.write_slot(tid, k, RowSlot { alive: true, vals: [.Int(k.to_i64()), .Int(50)] }, 3000u64) is .Ok(_)
+        k = k + 1u64
+    }
+    assert store.stats().cow_copies == 1u64 // page 0 copied ONCE across 10 updates!
+    assert store.stats().retained_bytes > 0u64
+
+    // Reader 2 pins T1 (total = 2400)
+    let r2 = match store.pin_table(tid, 4000u64, "r2") { .Ok(p) => p, .Err(_) => { assert false; empty_pinned() } }
+
+    // Mutate row 150 (page 2) to 110 (+100 -> T2 total = 2500) and delete row 1 (-50 -> T2 total = 2450)
+    assert store.write_slot(tid, 150u64, RowSlot { alive: true, vals: [.Int(150), .Int(110)] }, 5000u64) is .Ok(_)
+    assert store.write_slot(tid, 1u64, RowSlot { alive: false, vals: [] }, 5000u64) is .Ok(_)
+
+    // Verify BOTH snapshots still see their EXACT totals
+    assert sum_pinned_int_col(r1, 1u64) == 2000
+    assert sum_pinned_int_col(r2, 1u64) == 2400
+
+    // Unpin Reader 2 FIRST (out of order!) -> R1's old pages must stay retained
+    store.unpin_table(move r2)
+    assert store.stats().active_pins == 1u64
+    assert store.stats().retained_bytes > 0u64
+    assert sum_pinned_int_col(r1, 1u64) == 2000
+
+    // Unpin Reader 1 LAST -> ALL retired pages immediately reaped to 0 bytes!
+    store.unpin_table(move r1)
+    let final_st = store.stats()
+    assert final_st.active_pins == 0u64
+    assert final_st.retained_bytes == 0u64
+    assert final_st.retired_pages == 0u64
+
+    // New snapshot sees exact T2 total = 2450
+    let r3 = match store.pin_table(tid, 6000u64, "r3") { .Ok(p) => p, .Err(_) => { assert false; empty_pinned() } }
+    assert sum_pinned_int_col(r3, 1u64) == 2450
+    store.unpin_table(move r3)
+    store.release()
+}
+
+test "PageStore enforces bounded retention by bytes and age with explicit errors and cancellation" {
+    let pol = RetentionPolicy {
+        max_snapshot_age_ms: 50u64,
+        max_retained_bytes: 2048u64,
+        max_active_pins: 2u64,
+    }
+    let store = PageStore.new(pol)
+    let tid = store.alloc_table(16u64)
+    let big = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" // 64B
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert store.write_slot(tid, i, RowSlot { alive: true, vals: [.Int(i.to_i64()), .Text(big.clone())] }, 1_000_000u64) is .Ok(_)
+        i = i + 1u64
+    }
+
+    let p1 = match store.pin_table(tid, 10_000_000u64, "p1") { .Ok(p) => p, .Err(_) => { assert false; empty_pinned() } }
+    let p2 = match store.pin_table(tid, 10_000_000u64, "p2") { .Ok(p) => p, .Err(_) => { assert false; empty_pinned() } }
+    // 3rd pin rejected by max_active_pins
+    let rejected_p3 = match store.pin_table(tid, 10_000_000u64, "p3") {
+        .Err(.TooManyActivePins) => true,
+        .Err(_) => false,
+        .Ok(p) => { store.unpin_table(move p); false },
+    }
+    assert rejected_p3
+
+    // Updating pages until retained_bytes exceeds 2048 triggers explicit RetentionBytesExceeded
+    // and marks the oldest pin (p1) cancelled
+    let hit_limit = false
+    let p: u64 = 0u64
+    while p < 4u64 {
+        let wr = store.write_slot(tid, p * 16u64, RowSlot { alive: true, vals: [.Int(999), .Text(big.clone())] }, 12_000_000u64)
+        if wr is .Err(.RetentionBytesExceeded { .. }) {
+            hit_limit = true
+            break
+        }
+        p = p + 1u64
+    }
+    assert hit_limit
+    assert store.check_pin_valid(p1.pin_id, 12_000_000u64) is .Err(.SnapshotCancelled { .. })
+
+    // Age expiration check on p2 at +100ms (> 50ms limit)
+    assert store.check_pin_valid(p2.pin_id, 110_000_000u64) is .Err(.SnapshotExpired { .. })
+
+    // Unpinning both frees 100% of retained bytes and unblocks writers
+    store.unpin_table(move p1)
+    store.unpin_table(move p2)
+    assert store.stats().retained_bytes == 0u64
+    assert store.stats().retired_pages == 0u64
+    assert store.write_slot(tid, 48u64, RowSlot { alive: true, vals: [.Int(777), .Text(big.clone())] }, 120_000_000u64) is .Ok(_)
+    store.release()
+}
+
+test "PageStore TRUNCATE and DROP preserve active reader snapshot and reclaim cleanly on unpin" {
+    let store = PageStore.new(RetentionPolicy.default())
+    let tid = store.alloc_table(32u64)
+    let i: u64 = 0u64
+    while i < 50u64 {
+        assert store.write_slot(tid, i, RowSlot { alive: true, vals: [.Int(i.to_i64()), .Int(7)] }, 1000u64) is .Ok(_)
+        i = i + 1u64
+    }
+    let pin = match store.pin_table(tid, 2000u64, "pre-ddl") { .Ok(p) => p, .Err(_) => { assert false; empty_pinned() } }
+    assert store.drop_table(tid, 2500u64) is .Ok(_)
+    assert store.stats().retained_bytes > 0u64
+    // Active reader still sees exact pre-drop sum = 50 * 7 = 350
+    assert sum_pinned_int_col(pin, 1u64) == 350
+    // Live store sees dropped table as TableNotFound
+    let after_drop = match store.pin_table(tid, 3000u64, "after-drop") {
+        .Err(.TableNotFound) => true,
+        .Err(_) => false,
+        .Ok(p) => { store.unpin_table(move p); false },
+    }
+    assert after_drop
+    // Unpinning reclaims 100% of dropped table pages
+    store.unpin_table(move pin)
+    assert store.stats().retained_bytes == 0u64
+    assert store.stats().retired_pages == 0u64
+    store.release()
+}
+
+test "PageStore TRUNCATE and DROP enforce max_retained_bytes atomically with zero partial loss and retry after unpin" {
+    let pol = RetentionPolicy {
+        max_snapshot_age_ms: 30_000u64,
+        max_retained_bytes: 2048u64,
+        max_active_pins: 16u64,
+    }
+    let store = PageStore.new(pol)
+    let tid = store.alloc_table(16u64)
+    let payload = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" // 64B
+    // 64 rows across 4 pages (~7 KiB total > 2048 B cap)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert store.write_slot(tid, i, RowSlot { alive: true, vals: [.Int(i.to_i64()), .Text(payload.clone())] }, 1000u64) is .Ok(_)
+        i = i + 1u64
+    }
+
+    let pin = match store.pin_table(tid, 2000u64, "pinned-multi-page") { .Ok(p) => p, .Err(_) => { assert false; empty_pinned() } }
+
+    // TRUNCATE must fail atomically with RetentionBytesExceeded and leave ALL 64 rows intact
+    assert store.truncate_table(tid, 3000u64) is .Err(.RetentionBytesExceeded { .. })
+    assert store.row_count(tid) == 64u64
+    assert store.stats().retained_bytes == 0u64
+    assert store.check_pin_valid(pin.pin_id, 3000u64) is .Err(.SnapshotCancelled { .. })
+
+    // DROP must also fail atomically and leave table alive with all 64 rows intact
+    assert store.drop_table(tid, 3500u64) is .Err(.RetentionBytesExceeded { .. })
+    assert store.row_count(tid) == 64u64
+    let r0 = store.read_slot(tid, 0u64)
+    assert r0 is .Some(_)
+    let r63 = store.read_slot(tid, 63u64)
+    assert r63 is .Some(_)
+
+    // After unpin, both TRUNCATE and DROP succeed with 0 retained bytes!
+    store.unpin_table(move pin)
+    assert store.truncate_table(tid, 4000u64) is .Ok(_)
+    assert store.row_count(tid) == 0u64
+    assert store.stats().retained_bytes == 0u64
+    assert store.drop_table(tid, 5000u64) is .Ok(_)
+    assert store.stats().retained_bytes == 0u64
+    store.release()
+}
+
+test "choose_page_rows uses smaller pages for wide TEXT/BLOB/JSON schemas" {
+    let narrow: Vec<ColDef> = [
+        ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+        ColDef { name: "amt", ty: .Decimal { prec: 12u8, scale: 3u8 }, raw_type: "DECIMAL(12,3)", nullable: false, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+    ]
+    let wide: Vec<ColDef> = [
+        ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+        ColDef { name: "notes", ty: .Text, raw_type: "TEXT", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+    ]
+    assert choose_page_rows(narrow) == DEFAULT_NARROW_PAGE_ROWS
+    assert choose_page_rows(wide) == DEFAULT_WIDE_PAGE_ROWS
+}
+
+test "PageStore concurrent transfers + outside-mutex pinned scans conserve exact money total and reap to zero" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let store = PageStore.new(RetentionPolicy.default())
+        let tid = store.alloc_table(64u64)
+        // 512 accounts x 1000 = exact constant total 512_000
+        let i: u64 = 0u64
+        while i < 512u64 {
+            assert store.write_slot(tid, i, RowSlot { alive: true, vals: [.Int(i.to_i64()), .Int(1000)] }, 1u64) is .Ok(_)
+            i = i + 1u64
+        }
+        let shared = std.sync.Shared.new_mutex(move store)
+        let s_r1 = std.sync.Shared.share(shared)
+        let s_r2 = std.sync.Shared.share(shared)
+        let s_w1 = std.sync.Shared.share(shared)
+        let s_w2 = std.sync.Shared.share(shared)
+
+        scope {
+            let t_r1 = fork {
+                let k: u64 = 0u64
+                while k < 20u64 {
+                    let now = std.sys.Clock.now()
+                    let pin = std.sync.Shared.with_mutex(s_r1) { mut st =>
+                        match st.pin_table(tid, now, "rpt1") { .Ok(p) => p, .Err(_) => { assert false; empty_pinned() } }
+                    }
+                    // Scan OUTSIDE Mutex<PageStore>: every snapshot MUST conserve exact 512_000!
+                    let total = sum_pinned_int_col(pin, 1u64)
+                    assert total == 512_000
+                    let _ = std.sync.Shared.with_mutex(s_r1) { mut st => st.unpin_table(move pin) }
+                    k = k + 1u64
+                }
+            }
+            let t_r2 = fork {
+                let k: u64 = 0u64
+                while k < 20u64 {
+                    let now = std.sys.Clock.now()
+                    let pin = std.sync.Shared.with_mutex(s_r2) { mut st =>
+                        match st.pin_table(tid, now, "rpt2") { .Ok(p) => p, .Err(_) => { assert false; empty_pinned() } }
+                    }
+                    let total = sum_pinned_int_col(pin, 1u64)
+                    assert total == 512_000
+                    let _ = std.sync.Shared.with_mutex(s_r2) { mut st => st.unpin_table(move pin) }
+                    k = k + 1u64
+                }
+            }
+            let t_w1 = fork {
+                let k: u64 = 0u64
+                while k < 200u64 {
+                    let a = (k * 7u64) % 512u64
+                    let b = (k * 13u64 + 1u64) % 512u64
+                    if a != b {
+                        let now = std.sys.Clock.now()
+                        let _ = std.sync.Shared.with_mutex(s_w1) { mut st =>
+                            let va = match st.read_slot(tid, a) { .Some(s) => Value.as_i64(s.vals[1]) ?? 0, .None => 0 }
+                            let vb = match st.read_slot(tid, b) { .Some(s) => Value.as_i64(s.vals[1]) ?? 0, .None => 0 }
+                            let _ = st.write_slot(tid, a, RowSlot { alive: true, vals: [.Int(a.to_i64()), .Int(va - 10)] }, now)
+                            let _ = st.write_slot(tid, b, RowSlot { alive: true, vals: [.Int(b.to_i64()), .Int(vb + 10)] }, now)
+                        }
+                    }
+                    k = k + 1u64
+                }
+            }
+            let t_w2 = fork {
+                let k: u64 = 0u64
+                while k < 200u64 {
+                    let a = (k * 11u64 + 3u64) % 512u64
+                    let b = (k * 17u64 + 5u64) % 512u64
+                    if a != b {
+                        let now = std.sys.Clock.now()
+                        let _ = std.sync.Shared.with_mutex(s_w2) { mut st =>
+                            let va = match st.read_slot(tid, a) { .Some(s) => Value.as_i64(s.vals[1]) ?? 0, .None => 0 }
+                            let vb = match st.read_slot(tid, b) { .Some(s) => Value.as_i64(s.vals[1]) ?? 0, .None => 0 }
+                            let _ = st.write_slot(tid, a, RowSlot { alive: true, vals: [.Int(a.to_i64()), .Int(va - 5)] }, now)
+                            let _ = st.write_slot(tid, b, RowSlot { alive: true, vals: [.Int(b.to_i64()), .Int(vb + 5)] }, now)
+                        }
+                    }
+                    k = k + 1u64
+                }
+            }
+            std.tasks.Task.join_ok(move t_r1)
+            std.tasks.Task.join_ok(move t_r2)
+            std.tasks.Task.join_ok(move t_w1)
+            std.tasks.Task.join_ok(move t_w2)
+        }
+
+        let st = std.sync.Shared.with_mutex(shared) { store => store.stats() }
+        assert st.active_pins == 0u64
+        assert st.retained_bytes == 0u64
+        assert st.retired_pages == 0u64
+
+        std.sync.Shared.release_mutex_with(move s_r1) { move s => s.release() }
+        std.sync.Shared.release_mutex_with(move s_r2) { move s => s.release() }
+        std.sync.Shared.release_mutex_with(move s_w1) { move s => s.release() }
+        std.sync.Shared.release_mutex_with(move s_w2) { move s => s.release() }
+        std.sync.Shared.release_mutex_with(move shared) { move s => s.release() }
+    }
+}
