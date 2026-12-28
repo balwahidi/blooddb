@@ -179,19 +179,35 @@ priv fn append_wal_frame(mut eng: Engine, kind: u8, payload: [u8]) -> u64 needs 
             std.sys.Fs.make_dir_all(eng.data_dir)?
         }
         let fd = std.sys.Fs.open(eng.wal_path, std.sys.OpenHow.Append)?
-        let _ = try {
-            let sz = std.sys.Fs.size(fd)?
-            if sz == 0u64 {
+        let pre_len: u64 = 0u64
+        let have_pre = false
+        let ok = try {
+            pre_len = std.sys.Fs.size(fd)?
+            have_pre = true
+            let hdr_len: u64 = 0u64
+            if pre_len == 0u64 {
                 let hdr = wal_file_header()
                 std.sys.Fs.write_all(fd, hdr.view_of())?
-                written = written + hdr.len()
+                hdr_len = hdr.len()
             }
             std.sys.Fs.write_all(fd, frame_vec.view_of())?
-            written = written + frame_vec.len()
             if !eng.no_fsync {
                 std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
             }
-        } catch { _ => () }
+            written = hdr_len + frame_vec.len()
+            true
+        } catch { _ => false }
+        if !ok && have_pre {
+            let _ = try {
+                let cur_sz = std.sys.Fs.size(fd)?
+                if cur_sz != pre_len {
+                    std.sys.Fs.truncate(fd, pre_len)?
+                }
+                if !eng.no_fsync {
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+                }
+            } catch { _ => () }
+        }
         std.sys.Fs.close(move fd)?
     } catch { _ => () }
     written
@@ -232,16 +248,27 @@ priv fn maybe_auto_checkpoint(mut eng: Engine) needs { std.sys.Fs } {
 
 priv fn ensure_wal_counters(mut eng: Engine) needs { std.sys.Fs } {
     if eng.wal_counters_initialized || eng.wal_path.is_empty() { return }
-    let exists = std.sys.Fs.exists(eng.wal_path) catch { _ => false }
-    if exists {
-        let stat_result = try std.sys.Fs.stat(eng.wal_path)
-        if stat_result is .Ok(st) {
-            eng.wal_bytes_since_checkpoint = st.len
-        }
-        let raw = wal_read_raw(eng.wal_path)
-        eng.wal_frames_since_checkpoint = raw.records.len()
+    // Read-only stat ONLY: never invoke wal_read_raw at runtime while the
+    // group-commit flusher may be concurrently appending to wal_path.
+    let stat_result = try std.sys.Fs.stat(eng.wal_path)
+    if stat_result is .Ok(st) {
+        eng.wal_bytes_since_checkpoint = st.len
     }
     eng.wal_counters_initialized = true
+}
+
+pub fn wal_encode_ddl_frame(db: str, sql: str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(sql.len() + db.len() + 16u64)
+    encode_str(mut buf, db)
+    encode_str(mut buf, sql)
+    encode_frame(WAL_KIND_DDL, buf.view_of())
+}
+
+pub fn wal_note_flushed_ddl(mut eng: Engine, db: str, sql: str, frame_len: u64) needs { std.sys.Fs } {
+    if eng.wal_path.is_empty() || frame_len == 0u64 { return }
+    ensure_wal_counters(mut eng)
+    eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
+    count_frame(mut eng, frame_len)
 }
 
 pub fn wal_log_ddl(mut eng: Engine, db: str, sql: str) needs { std.sys.Fs } {
@@ -1247,10 +1274,12 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
     }
 
     let sess = Session.new(0u64, "")
+    let wal_replayed: u64 = 0u64
     let ri: u64 = start
     while ri < raw.records.len() {
         apply_recovery_record(mut eng, mut sess, raw.records[ri])
         applied = applied + 1u64
+        wal_replayed = wal_replayed + 1u64
         ri = ri + 1u64
     }
     let highest_seen: u64 = 0u64
@@ -1264,6 +1293,14 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
         eng.next_checkpoint_id = highest_seen + 1u64
     }
     eng.checkpoint_meta_initialized = true
+    if !eng.wal_path.is_empty() {
+        let stat_result = try std.sys.Fs.stat(eng.wal_path)
+        if stat_result is .Ok(st) {
+            eng.wal_bytes_since_checkpoint = st.len
+        }
+        eng.wal_frames_since_checkpoint = wal_replayed
+        eng.wal_counters_initialized = true
+    }
     let _ = std.mem.trim_heap()
     applied
 }

@@ -1349,6 +1349,267 @@ priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResu
 // Phase 1: full ordered simulation preflight (repeated ops, same-row chains,
 // unique-key swaps, deletes, temp rows) + unique-key locking + canonical WAL frame.
 // Every explicit transaction goes through here; there is no synchronous fallback.
+pub struct PreparedDdl {
+    pub db: str,
+    pub sql: str,
+    pub frame: Vec<u8>,
+}
+
+// Evaluate and apply ONE SET assignment left-to-right (evaluating its expression
+// exactly once). Returns true if this assignment requests a session autocommit
+// 0 -> 1 transition while an active transaction has buffered ops, WITHOUT
+// committing or flipping sess.autocommit yet so the server can run write-ahead
+// group commit first and flip sess.autocommit only on durable flush success.
+pub fn apply_single_set_var(
+    mut eng: Engine,
+    mut sess: Session,
+    it: SetVarItem,
+    params: [Value],
+) -> bool needs { std.sys.Clock } {
+    let empty = EvalRow.empty()
+    let v = eval_expr(eng, sess, it.expr, empty, params)
+    let low = ascii_to_lower(it.name)
+    if it.is_user {
+        sess.user_vars.insert(low, move v)
+        return false
+    }
+    if low == "autocommit" {
+        let new_ac = match it.expr {
+            .Col { name: kw, .. } => {
+                let up = ascii_to_upper(kw)
+                if up == "ON" || up == "TRUE" { true }
+                else if up == "OFF" || up == "FALSE" { false }
+                else { Value.is_truthy(v) }
+            }
+            _ => Value.is_truthy(v),
+        }
+        if it.is_global {
+            eng.default_autocommit = new_ac
+            return false
+        }
+        if new_ac && !sess.autocommit && sess.tx.active && sess.tx.ops.len() > 0u64 {
+            return true
+        }
+        if new_ac && !sess.autocommit && sess.tx.active {
+            eng.locks.release_all(sess.tx.tx_id)
+            sess.tx.reset()
+        }
+        sess.autocommit = new_ac
+        return false
+    }
+    if low == "foreign_key_checks" { sess.fk_checks = Value.is_truthy(v) }
+    else if low == "innodb_lock_wait_timeout" {
+        let s = Value.as_i64(v) ?? 50
+        sess.lock_wait_timeout_ms = (if s < 0 { 0 } else { s }).to_u64() * 1000u64
+    } else if low == "max_statement_time" {
+        let s = Value.as_f64(v) ?? 0.0
+        sess.max_statement_time_ms = (if s < 0.0 { 0.0 } else { s * 1000.0 }).to_u64()
+    }
+    false
+}
+
+// Validate a DDL statement WITHOUT mutating Engine/Session and encode its WAL
+// frame ahead of time so DDL is never published in memory if WAL flush fails.
+// Returns .Ok(.None) when the DDL is a no-op (e.g. IF NOT EXISTS already exists)
+// or WAL is disabled.
+pub fn prepare_ddl_wal(
+    eng: Engine,
+    sess: Session,
+    stmt: Stmt,
+    raw_sql: str,
+) -> Result<Option<PreparedDdl>, ExecResult> {
+    if eng.wal_path.is_empty() { return .Ok(.None) }
+    match stmt {
+        .CreateDb { name, if_not_exists } => {
+            let k = ascii_to_lower(name)
+            if eng.dbs.contains(k) {
+                if if_not_exists { return .Ok(.None) }
+                return .Err(.Err { code: 1007u16, sqlstate: "HY000", msg: "Can't create database '$name'; database exists" })
+            }
+            let db = sess.current_db.clone()
+            let frame = wal_encode_ddl_frame(db, raw_sql)
+            .Ok(.Some(PreparedDdl { db, sql: raw_sql.clone(), frame: move frame }))
+        }
+        .DropDb { name, if_exists } => {
+            let k = ascii_to_lower(name)
+            if !eng.dbs.contains(k) {
+                if if_exists { return .Ok(.None) }
+                return .Err(.Err { code: 1008u16, sqlstate: "HY000", msg: "Can't drop database '$name'; database doesn't exist" })
+            }
+            let db = if sess.current_db == k { "" } else { sess.current_db.clone() }
+            let frame = wal_encode_ddl_frame(db, raw_sql)
+            .Ok(.Some(PreparedDdl { db, sql: raw_sql.clone(), frame: move frame }))
+        }
+        .CreateTable { db, name, if_not_exists, .. } => {
+            let target_db = resolve_db(db, sess)
+            if target_db.is_empty() {
+                return .Err(.Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" })
+            }
+            let tbl_k = ascii_to_lower(name)
+            if eng.dbs.get_view(target_db) is .Some(d) {
+                if d.tables.contains(tbl_k) {
+                    if if_not_exists { return .Ok(.None) }
+                    return .Err(.Err { code: 1050u16, sqlstate: "42S01", msg: "Table '$name' already exists" })
+                }
+            }
+            let frame = wal_encode_ddl_frame(target_db, raw_sql)
+            .Ok(.Some(PreparedDdl { db: target_db, sql: raw_sql.clone(), frame: move frame }))
+        }
+        .CreateTableLike { db, name, if_not_exists, src_db, src_table } => {
+            let sdb = resolve_db(src_db, sess)
+            let stbl = ascii_to_lower(src_table)
+            let found_src = false
+            if eng.dbs.get_view(sdb) is .Some(sd) {
+                if sd.tables.get_view(stbl) is .Some(_) { found_src = true }
+            }
+            if !found_src {
+                return .Err(.Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$sdb.$stbl' doesn't exist" })
+            }
+            let db_k = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(name)
+            if eng.dbs.get_view(db_k) is .Some(d) {
+                if d.tables.get_view(tbl_k) is .Some(_) {
+                    if if_not_exists { return .Ok(.None) }
+                    return .Err(.Err { code: 1050u16, sqlstate: "42S01", msg: "Table '$name' already exists" })
+                }
+            } else {
+                return .Err(.Err { code: 1049u16, sqlstate: "42000", msg: "Unknown database '$db_k'" })
+            }
+            let frame = wal_encode_ddl_frame(db_k, raw_sql)
+            .Ok(.Some(PreparedDdl { db: db_k, sql: raw_sql.clone(), frame: move frame }))
+        }
+        .DropTable { db, names, if_exists } => {
+            let target_db = resolve_db(db, sess)
+            let ni: u64 = 0u64
+            while ni < names.len() {
+                let tbl_k = ascii_to_lower(names[ni])
+                let exists = false
+                if eng.dbs.get_view(target_db) is .Some(d) {
+                    if d.tables.contains(tbl_k) || d.views.contains(tbl_k) { exists = true }
+                }
+                if !exists && !if_exists {
+                    return .Err(.Err { code: 1051u16, sqlstate: "42S02", msg: "Unknown table '${names[ni]}'" })
+                }
+                ni = ni + 1u64
+            }
+            let frame = wal_encode_ddl_frame(target_db, raw_sql)
+            .Ok(.Some(PreparedDdl { db: target_db, sql: raw_sql.clone(), frame: move frame }))
+        }
+        .TruncateTable { db, name } => {
+            let target_db = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(name)
+            let my_tx: u64 = if sess.tx.active { sess.tx.tx_id } else { 0u64 }
+            if eng.locks.has_other_tx_lock_on_table(target_db, tbl_k, my_tx) {
+                return .Err(.Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout exceeded; table is locked by an active transaction" })
+            }
+            let found = false
+            if eng.dbs.get_view(target_db) is .Some(d) {
+                if d.tables.contains(tbl_k) { found = true }
+            }
+            if !found {
+                return .Err(.Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$name' doesn't exist" })
+            }
+            let frame = wal_encode_ddl_frame(target_db, raw_sql)
+            .Ok(.Some(PreparedDdl { db: target_db, sql: raw_sql.clone(), frame: move frame }))
+        }
+        .CreateIndex { db, table, .. } => {
+            let target_db = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(table)
+            let found = false
+            if eng.dbs.get_view(target_db) is .Some(d) {
+                if d.tables.contains(tbl_k) { found = true }
+            }
+            if !found {
+                return .Err(.Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" })
+            }
+            let frame = wal_encode_ddl_frame(target_db, raw_sql)
+            .Ok(.Some(PreparedDdl { db: target_db, sql: raw_sql.clone(), frame: move frame }))
+        }
+        .AlterTable { db, name, .. } => {
+            let target_db = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(name)
+            let found = false
+            if eng.dbs.get_view(target_db) is .Some(d) {
+                if d.tables.contains(tbl_k) { found = true }
+            }
+            if !found {
+                return .Err(.Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$name' doesn't exist" })
+            }
+            let frame = wal_encode_ddl_frame(target_db, raw_sql)
+            .Ok(.Some(PreparedDdl { db: target_db, sql: raw_sql.clone(), frame: move frame }))
+        }
+        .CreateView { db, .. } => {
+            let target_db = resolve_db(db, sess)
+            if target_db.is_empty() {
+                return .Err(.Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" })
+            }
+            let frame = wal_encode_ddl_frame(target_db, raw_sql)
+            .Ok(.Some(PreparedDdl { db: target_db, sql: raw_sql.clone(), frame: move frame }))
+        }
+        .DropView { db, name, if_exists } => {
+            let target_db = resolve_db(db, sess)
+            let vk = ascii_to_lower(name)
+            let exists = false
+            if eng.dbs.get_view(target_db) is .Some(d) {
+                if d.views.contains(vk) { exists = true }
+            }
+            if !exists && !if_exists {
+                return .Err(.Err { code: 1051u16, sqlstate: "42S02", msg: "Unknown view '$name'" })
+            }
+            let frame = wal_encode_ddl_frame(target_db, raw_sql)
+            .Ok(.Some(PreparedDdl { db: target_db, sql: raw_sql.clone(), frame: move frame }))
+        }
+        .CreateTrigger { db, name, timing, event, table, action } => {
+            let target_db = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(table)
+            let trg_name = ascii_to_lower(name)
+            if target_db.is_empty() {
+                return .Err(.Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" })
+            }
+            let table_exists = false
+            if eng.dbs.get_view(target_db) is .Some(d) { table_exists = d.tables.contains(tbl_k) }
+            if !table_exists {
+                return .Err(.Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" })
+            }
+            if timing != .Before {
+                return .Err(.Err { code: 0u16, sqlstate: "HY000", msg: "Only BEFORE triggers are supported" })
+            }
+            if trigger_name_exists(eng, target_db, trg_name) {
+                return .Err(.Err { code: 1359u16, sqlstate: "HY000", msg: "Trigger already exists" })
+            }
+            match action {
+                .PartialNewNull { .. } => .Ok(.None),
+                .PartialIfNewNullSignal { col, negated, sqlstate, message, mysql_errno } => {
+                    let null_sql = if negated { "IS NOT NULL" } else { "IS NULL" }
+                    let canonical = "CREATE TRIGGER $trg_name BEFORE ${trigger_event_sql_name(event)} ON $tbl_k FOR EACH ROW BEGIN IF NEW.$col $null_sql THEN SIGNAL SQLSTATE ${sql_string_lit(sqlstate)} SET MYSQL_ERRNO = $mysql_errno, MESSAGE_TEXT = ${sql_string_lit(message)}; END IF; END"
+                    let db_s = sess.current_db.clone()
+                    let frame = wal_encode_ddl_frame(db_s, canonical)
+                    .Ok(.Some(PreparedDdl { db: db_s, sql: canonical, frame: move frame }))
+                }
+                _ => {
+                    let db_s = sess.current_db.clone()
+                    let frame = wal_encode_ddl_frame(db_s, raw_sql)
+                    .Ok(.Some(PreparedDdl { db: db_s, sql: raw_sql.clone(), frame: move frame }))
+                }
+            }
+        }
+        .DropTrigger { db, name, if_exists } => {
+            let target_db = resolve_db(db, sess)
+            let exists = trigger_name_exists(eng, target_db, ascii_to_lower(name))
+            if !exists {
+                if !if_exists {
+                    return .Err(.Err { code: 1360u16, sqlstate: "HY000", msg: "Trigger does not exist" })
+                }
+                return .Ok(.None)
+            }
+            let db_s = sess.current_db.clone()
+            let frame = wal_encode_ddl_frame(db_s, raw_sql)
+            .Ok(.Some(PreparedDdl { db: db_s, sql: raw_sql.clone(), frame: move frame }))
+        }
+        _ => .Ok(.None),
+    }
+}
+
 pub fn prepare_commit_wal(mut eng: Engine, sess: Session) -> Result<Vec<u8>, ExecResult> {
     if !sess.tx.active || sess.tx.ops.len() == 0u64 {
         return .Ok([])
