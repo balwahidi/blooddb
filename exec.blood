@@ -3622,15 +3622,20 @@ priv fn try_fast_topk_select(
                     let oname_l = ascii_to_lower(oname)
                     let resolved: u64 = 0u64
                     let found = false
-                    let pi2: u64 = 0u64
-                    while pi2 < out_names.len() {
-                        if out_names[pi2] == oname_l {
-                            resolved = proj_idxs[pi2]
-                            found = true
-                            break
+                    if otab.is_empty() {
+                        // unqualified names resolve against projection output
+                        // names first, mirroring the generic layered lookup
+                        let pi2: u64 = 0u64
+                        while pi2 < out_names.len() {
+                            if out_names[pi2] == oname_l {
+                                resolved = proj_idxs[pi2]
+                                found = true
+                                break
+                            }
+                            pi2 = pi2 + 1u64
                         }
-                        pi2 = pi2 + 1u64
                     }
+                    // qualified names always mean the referenced table's column
                     if !found {
                         if t.col_index(oname_l) is .Some(oc) {
                             resolved = oc
