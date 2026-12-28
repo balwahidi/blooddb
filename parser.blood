@@ -190,6 +190,11 @@ priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
         return .Commit
     }
+    if kw == "CHECKPOINT" {
+        p.advance()
+        while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+        return .Checkpoint
+    }
     if kw == "ROLLBACK" {
         p.advance()
         let _ = p.eat_kw("WORK")
