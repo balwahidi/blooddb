@@ -138,6 +138,30 @@ pub fn Decimal.parse(s: str) -> Option<Decimal> {
     .Some(Decimal { val: signed, scale })
 }
 
+// Is the text syntactically a valid decimal number (independent of range)?
+pub fn Decimal.syntax_valid(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0u64 { return false }
+    let idx: u64 = 0u64
+    if b[0] == 45u8 || b[0] == 43u8 { idx = 1u64 }
+    if idx >= b.len { return false }
+    let seen_dot: bool = false
+    let seen_digit: bool = false
+    while idx < b.len {
+        let ch = b[idx]
+        if ch == 46u8 {
+            if seen_dot { return false }
+            seen_dot = true
+        } else if ch >= 48u8 && ch <= 57u8 {
+            seen_digit = true
+        } else {
+            return false
+        }
+        idx = idx + 1u64
+    }
+    seen_digit
+}
+
 // Rescale with HALF_UP rounding (standard financial / MySQL DECIMAL rounding).
 // Returns the overflow sentinel when the result cannot be represented exactly.
 pub fn Decimal.rescale(d: Decimal, target_scale: u8) -> Decimal {
