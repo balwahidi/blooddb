@@ -129,6 +129,7 @@ pub fn run_group_commit_flusher(
     while true {
         let first = rx.recv() catch { _ => break }
         let waiters: Vec<std.sync.Sink<bool>> = []
+        let reopen_waiters: Vec<std.sync.Sink<bool>> = []
         let need_reopen = false
         batch_buf.clear()
 
@@ -139,7 +140,7 @@ pub fn run_group_commit_flusher(
             }
             .Reopen { done } => {
                 need_reopen = true
-                waiters.push(move done)
+                reopen_waiters.push(move done)
             }
         }
 
@@ -156,7 +157,7 @@ pub fn run_group_commit_flusher(
                         }
                         .Reopen { done } => {
                             need_reopen = true
-                            waiters.push(move done)
+                            reopen_waiters.push(move done)
                         }
                     }
                 }
@@ -166,6 +167,10 @@ pub fn run_group_commit_flusher(
 
         if wal_faulted {
             for w in move waiters {
+                let _ = w.try_send(false)
+                std.sync.Sink.release(move w)
+            }
+            for w in move reopen_waiters {
                 let _ = w.try_send(false)
                 std.sync.Sink.release(move w)
             }
@@ -241,10 +246,18 @@ pub fn run_group_commit_flusher(
             }
         }
 
-        if need_reopen && batch_ok && !wal_faulted {
+        // Reply to append waiters immediately after their WAL batch fsync settles so
+        // a subsequent Reopen failure in the same drain never rejects durable commits.
+        for w in move waiters {
+            let _ = w.try_send(batch_ok)
+            std.sync.Sink.release(move w)
+        }
+
+        let reopen_ok = batch_ok && !wal_faulted
+        if need_reopen && reopen_ok {
             let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
             fd = std.sys.Fs.open(wal_path, std.sys.OpenHow.Append) catch { _ => {
-                for w in move waiters {
+                for w in move reopen_waiters {
                     let _ = w.try_send(false)
                     std.sync.Sink.release(move w)
                 }
@@ -256,21 +269,21 @@ pub fn run_group_commit_flusher(
             } catch { _ => false }
             if !sz_ok {
                 wal_faulted = true
-                batch_ok = false
+                reopen_ok = false
             } else {
                 hdr_pending = valid_len == 0u64
                 wal_dir_synced = no_fsync
                 if !no_fsync {
                     wal_dir_synced = wal_sync_parent_dir_checked(wal_path)
                     if !wal_dir_synced {
-                        batch_ok = false
+                        reopen_ok = false
                     }
                 }
             }
         }
 
-        for w in move waiters {
-            let _ = w.try_send(batch_ok)
+        for w in move reopen_waiters {
+            let _ = w.try_send(reopen_ok)
             std.sync.Sink.release(move w)
         }
     }

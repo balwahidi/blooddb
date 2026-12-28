@@ -1665,7 +1665,8 @@ priv fn run_decoupled_checkpoint(
                         wal_tail_offset,
                         image_len,
                     )
-                    if pub_cp > 0u64 && gc_sink.reopen_and_wait() {
+                    let reopened = gc_sink.reopen_and_wait()
+                    if pub_cp > 0u64 && reopened {
                         pub_cp
                     } else {
                         0u64
