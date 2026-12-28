@@ -814,12 +814,30 @@ pub fn LockManager.wait_turn(lm: LockManager, tx_id: u64) -> u64 {
 }
 
 
+// A wait-for edge waiter -> holder only represents a genuine dependency while
+// the holder still holds the exact lock the waiter is blocked on. Retry-driven
+// waits (checkpoint draining, FIFO queue positions) go stale the moment the
+// blocker releases or never held the row: following those edges fabricates
+// deadlock cycles that cannot exist (e.g. two autocommit writers trading the
+// same hot row across checkpoint-drain retries). True hold-and-wait deadlock
+// cycles consist purely of held-lock edges, so validating each hop against the
+// live lock table preserves every real detection while killing false ones.
+priv fn lock_edge_valid(lm: LockManager, waiter: u64, holder: u64) -> bool {
+    if lm.last_wait_key.lookup(waiter) is .Some(k) {
+        if lm.row_locks.lookup(k) is .Some(h) {
+            return h == holder
+        }
+    }
+    false
+}
+
 priv fn lock_would_deadlock(lm: LockManager, tx_id: u64, blocker: u64) -> bool {
     let cur = blocker
     let hops: u64 = 0u64
     while hops < 64u64 {
         if cur == tx_id { return true }
         if lm.wait_for.lookup(cur) is .Some(nxt) {
+            if !lock_edge_valid(lm, cur, nxt) { break }
             cur = nxt
             hops = hops + 1u64
         } else {
