@@ -285,6 +285,119 @@ pub fn int_or_overflow(r: Option<i64>) -> Value {
     .Dec(Decimal.overflow())
 }
 
+// Exact decimal parser for numeric text including scientific notation:
+// fractional leading zeros extend scale without consuming coefficient
+// precision, only trailing zeros are dropped, and significant nonzero
+// digits past 18 decline (never round). Returns None when not exactly
+// representable so callers can fall back to f64.
+priv fn parse_exact_text_decimal(s: str) -> Option<Decimal> {
+    let t = s.trim()
+    let b: [u8] = t
+    if b.len == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg = false
+    if b[0] == 45u8 { neg = true; i = 1u64 } else if b[0] == 43u8 { i = 1u64 }
+    let int_digits = ""
+    let frac_digits = ""
+    let seen_dot = false
+    let seen_digit = false
+    let in_exp = false
+    let exp_neg = false
+    let exp_val: u64 = 0u64
+    let exp_digits = false
+    while i < b.len {
+        let ch = b[i]
+        if ch >= 48u8 && ch <= 57u8 {
+            if in_exp {
+                exp_digits = true
+                if exp_val > 100000u64 { return .None }
+                exp_val = exp_val * 10u64 + (ch - 48u8).to_u64()
+            } else {
+                seen_digit = true
+                if seen_dot { frac_digits.push(t[i..i + 1u64]) } else { int_digits.push(t[i..i + 1u64]) }
+            }
+        } else if ch == 46u8 && !seen_dot && !in_exp {
+            seen_dot = true
+        } else if (ch == 101u8 || ch == 69u8) && !in_exp && seen_digit {
+            in_exp = true
+            if i + 1u64 < b.len && b[i + 1u64] == 45u8 { exp_neg = true; i = i + 1u64 }
+            else if i + 1u64 < b.len && b[i + 1u64] == 43u8 { i = i + 1u64 }
+        } else {
+            return .None
+        }
+        i = i + 1u64
+    }
+    if !seen_digit { return .None }
+    if in_exp && !exp_digits { return .None }
+    // coefficient = concatenated digits as an integer; scale = fractional
+    // digit count. Leading zeros cost nothing (they do not change the
+    // coefficient value); only significant digits count against capacity.
+    let digits = int_digits.clone()
+    digits.push(frac_digits)
+    let scale0: u64 = frac_digits.len()
+    // strip leading zeros
+    let lead: u64 = 0u64
+    while lead < digits.len() && digits.byte(lead) == 48u8 { lead = lead + 1u64 }
+    let sig = digits[lead..]
+    if sig.is_empty() {
+        // all zero: exactly zero at any scale — preserve scale0 in the value
+        return .Some(Decimal { val: 0, scale: scale0.to_u8() })
+    }
+    // drop trailing zeros (they cost precision capacity without value)
+    let end: u64 = sig.len()
+    while end > 1u64 && sig.byte(end - 1u64) == 48u8 { end = end - 1u64 }
+    let core = sig[0..end]
+    let dropped: u64 = sig.len() - end
+    if dropped > scale0 {
+        // zeros dropped left of the decimal point multiply the coefficient
+    }
+    // effective scale after removing fractional trailing zeros
+    let scale1: u64 = if dropped <= scale0 { scale0 - dropped } else { 0u64 }
+    let extra_zeros: u64 = if dropped > scale0 { dropped - scale0 } else { 0u64 }
+    if core.len() + extra_zeros > 18u64 { return .None }
+    let coeff: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < core.len() {
+        coeff = coeff * 10u64 + (core.byte(ci) - 48u8).to_u64()
+        ci = ci + 1u64
+    }
+    let zi: u64 = 0u64
+    while zi < extra_zeros { coeff = coeff * 10u64; zi = zi + 1u64 }
+    // apply exponent: positive reduces scale (or extends coefficient),
+    // negative increases scale
+    let scale_i: i64 = scale1.to_i64()
+    if in_exp {
+        if exp_neg {
+            scale_i = scale_i + exp_val.to_i64()
+        } else {
+            scale_i = scale_i - exp_val.to_i64()
+        }
+    }
+    if scale_i < 0 {
+        let need: u64 = (0 - scale_i).to_u64()
+        if core.len() + extra_zeros + need > 18u64 { return .None }
+        let ki: u64 = 0u64
+        while ki < need { coeff = coeff * 10u64; ki = ki + 1u64 }
+        scale_i = 0
+    }
+    if scale_i > 40 { return .None }
+    let sc: u8 = scale_i.to_u8()
+    if neg {
+        if coeff > 9223372036854775808u64 { return .None }
+        let nv: i64 = if coeff == 9223372036854775808u64 { -9223372036854775807 - 1 } else { 0 - coeff.to_i64() }
+        return .Some(Decimal { val: nv, scale: sc })
+    }
+    if coeff > 9223372036854775807u64 { return .None }
+    .Some(Decimal { val: coeff.to_i64(), scale: sc })
+}
+
+// decimal conversion for a DIV operand: exact text parsing for strings,
+// standard conversion otherwise
+priv fn div_operand_decimal(v: Value) -> Option<Decimal> {
+    if v is .Text(s) { return parse_exact_text_decimal(s) }
+    Value.as_decimal(v)
+}
+
 // exact i64 value of a DIV operand: ints directly, floats only when they are
 // integral and inside i64 range (round-trip check), anything else declines
 priv fn div_exact_i64(v: Value) -> Option<i64> {
@@ -294,6 +407,17 @@ priv fn div_exact_i64(v: Value) -> Option<i64> {
             if f > -9.223372036854776e18 && f < 9.223372036854776e18 {
                 let fi = f.to_i64()
                 if fi.to_f64() == f { return .Some(fi) }
+            }
+            .None
+        },
+        // numeric text parses exactly — scientific notation included
+        .Text(s) => {
+            if parse_exact_text_decimal(s) is .Some(td) {
+                if td.scale == 0u8 { return .Some(td.val) }
+                if td.scale <= 18u8 {
+                    let tf = pow10_u64(td.scale).to_i64()
+                    if td.val % tf == 0 { return .Some(td.val / tf) }
+                }
             }
             .None
         },
@@ -337,34 +461,29 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
         if rv is .Dec(rd) {
             if Decimal.is_overflow(rd) { return .Dec(rd) }
         }
-        // fast path: both operands already integers
-        if lv is .Int(ia) {
-            if rv is .Int(ib) {
-                if ib == 0 { return .Null }
-                if ib == -1 && ia == -9223372036854775807 - 1 { return .Dec(Decimal.overflow()) }
-                return .Int(ia / ib)
+        // exact-integer fast path (any operand type incl. numeric text):
+        // converting a large i64 dividend to f64 rounds it away
+        // (9007199254740993 -> 9007199254740992), so exact integer operands
+        // always divide in exact i64 arithmetic
+        if div_exact_i64(lv) is .Some(ea) {
+            if div_exact_i64(rv) is .Some(eb) {
+                if eb == 0 { return .Null }
+                if eb == -1 && ea == -9223372036854775807 - 1 { return .Dec(Decimal.overflow()) }
+                return .Int(ea / eb)
             }
         }
         if (lv is .Float(_)) || (rv is .Float(_)) {
-            // exact-integer fast path: converting a large i64 dividend to f64
-            // rounds it away (9007199254740993 -> 9007199254740992), so when
-            // both operands are exact integers in i64 range divide in i64
-            if div_exact_i64(lv) is .Some(ea) {
-                if div_exact_i64(rv) is .Some(eb) {
-                    if eb == 0 { return .Null }
-                    if eb == -1 && ea == -9223372036854775807 - 1 { return .Dec(Decimal.overflow()) }
-                    return .Int(ea / eb)
-                }
-            }
             // decimal path: convert only the fractional operand via as_decimal
             // (text round-trip preserves the f64 significant digits) and divide
             // exactly, falling through to f64 only past decimal range
-            if Value.as_decimal(lv) is .Some(fda) {
-                if Value.as_decimal(rv) is .Some(fdb) {
-                    // a tiny nonzero divisor (1e-10, '1e-10') rounds to val == 0
-                    // at decimal scale 9 — only a TRUE zero divisor yields NULL;
-                    // otherwise skip the decimal path and divide in f64 below
-                    if fdb.val == 0 && (Value.as_f64(rv) ?? 0.0) == 0.0 { return .Null }
+            if div_operand_decimal(lv) is .Some(fda) {
+                if div_operand_decimal(rv) is .Some(fdb) {
+                    if fdb.val == 0 {
+                        // exact parse: zero coefficient means a true zero for
+                        // text/decimals — but float operands can still carry
+                        // magnitude decimal dropped, so confirm in f64
+                        if (Value.as_f64(rv) ?? 0.0) == 0.0 { return .Null }
+                    }
                     if fdb.val != 0 && Decimal.div(fda, fdb, 8u8) is .Some(fqd) {
                         if !Decimal.is_overflow(fqd) {
                             let ff2 = pow10_u64(fqd.scale).to_i64()
@@ -380,18 +499,11 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
             if qf >= 9.223372036854776e18 || qf <= 0.0 - 9.223372036854776e18 { return .Dec(Decimal.overflow()) }
             return .Int(qf.to_i64())
         }
-        if Value.as_decimal(lv) is .Some(da) {
-            if Value.as_decimal(rv) is .Some(db) {
-                // tiny nonzero divisors rounding to zero at scale 9 must divide
-                // in f64 rather than falsely reporting division by zero
-                if db.val == 0 {
-                    if (Value.as_f64(rv) ?? 0.0) == 0.0 { return .Null }
-                    let fz = Value.as_f64(lv) ?? 0.0
-                    let fz2 = Value.as_f64(rv) ?? 1.0
-                    let qfz = fz / fz2
-                    if qfz >= 9.223372036854776e18 || qfz <= 0.0 - 9.223372036854776e18 { return .Dec(Decimal.overflow()) }
-                    return .Int(qfz.to_i64())
-                }
+        if div_operand_decimal(lv) is .Some(da) {
+            if div_operand_decimal(rv) is .Some(db) {
+                // exact parsing never rounds nonzero digits away, so a zero
+                // coefficient IS a true zero divisor
+                if db.val == 0 { return .Null }
                 if Decimal.div(da, db, 8u8) is .Some(qd) {
                     if Decimal.is_overflow(qd) { return .Dec(qd) }
                     let ff = pow10_u64(qd.scale).to_i64()
