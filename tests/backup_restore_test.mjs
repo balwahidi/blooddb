@@ -5,7 +5,7 @@ import { createRequire } from 'module'; const require=createRequire(import.meta.
 import { spawn } from 'child_process'; import fs from 'fs'; import net from 'net';
 const BIN=process.env.BLOODDB_BIN||'./blooddb';
 const port=21300+Math.floor(Math.random()*200);
-const DATA='/tmp/bktest-data', BK='/tmp/bktest-backup', RES='/tmp/bktest-restore';
+const DATA='/tmp/bktest-data', BK='/tmp/bktest-backup', BK2='/tmp/bktest-backup2', RES='/tmp/bktest-restore';
 function portOpen(p){return new Promise(res=>{const s=net.connect(p,'127.0.0.1');s.on('connect',()=>{s.end();res(true)});s.on('error',()=>res(false))})}
 async function start(dir){
   const p=spawn(BIN,['--port',String(port),'--data',dir,'--db','bkdb'],{env:{...process.env,BLOODDB_USER:'root',BLOODDB_PASSWORD:'pw'},stdio:['ignore','pipe','pipe']});
@@ -19,7 +19,7 @@ let pass=0,fail=0;
 function check(name,ok,extra=''){if(ok){pass++;console.log(`[PASS] ${name}`)}else{fail++;console.log(`[FAIL] ${name} ${extra}`)}}
 async function stop(p){if(p.exitCode===null)p.kill('SIGTERM');await new Promise(r=>p.once('exit',r)).catch(()=>{})}
 
-reset(DATA);reset(BK);reset(RES);
+reset(DATA);reset(BK);reset(BK2);reset(RES);
 
 // ── 1. setup + backup ──
 let {p,up,err}=await start(DATA);
@@ -112,15 +112,16 @@ for(let w=0;w<4;w++){
   })());
 }
 await new Promise(r=>setTimeout(r,80));
-const [br2]=await c.query(`BACKUP TO '${BK}'`);
+reset(BK2);
+const [br2]=await c.query(`BACKUP TO '${BK2}'`);
 stopW=true;await Promise.all(writers);
 check('concurrent BACKUP succeeds',br2.info&&String(br2.info).includes('backup checkpoint='));
 check('zero writer errors during backup',writeErrs===0,`errs=${writeErrs}`);
 await c.end();await stop(p);
 // restore the concurrent backup: every row either fully in or out, totals consistent with manifest cpid
 reset(RES);fs.mkdirSync(RES,{recursive:true});
-fs.copyFileSync(BK+'/snapshot.bdbs',RES+'/snapshot.bdbs');
-fs.copyFileSync(BK+'/wal.bdb',RES+'/wal.bdb');
+fs.copyFileSync(BK2+'/snapshot.bdbs',RES+'/snapshot.bdbs');
+fs.copyFileSync(BK2+'/wal.bdb',RES+'/wal.bdb');
 ({p,up,err}=await start(RES));
 check('concurrent-backup restore starts',up,err);
 c=await conn();
@@ -130,6 +131,51 @@ check('concurrent restore row count in plausible range (>=4000 preloaded)',nrows
 // exactness: rows 1..4000 (preloaded) must ALL be present with exact values
 const [[q4]]=await c.query('SELECT COUNT(*) c, SUM(v) s FROM w WHERE id<=4000');
 check('preloaded rows exact in concurrent restore (4000 rows)',Number(q4.c)===4000&&Number(q4.s)===16004000,`c=${q4.c} s=${q4.s}`);
+await c.end();await stop(p);
+
+// ── 6. post-backup writes survive SIGKILL+restart (flusher WAL-reopen handshake) ──
+reset(DATA);reset(BK2);
+({p,up,err}=await start(DATA));
+check('post-backup durability server starts',up,err);
+c=await conn();
+await c.query('CREATE TABLE d (id INT PRIMARY KEY, v INT)');
+await c.query('INSERT INTO d VALUES (1,10)');
+const BK3='/tmp/bktest-backup3';fs.rmSync(BK3,{recursive:true,force:true});
+await c.query(`BACKUP TO '${BK3}'`);
+for(let i=2;i<=200;i++) await c.query(`INSERT INTO d VALUES (${i},${i*10})`);
+p.kill('SIGKILL');
+await new Promise(r=>p.once('exit',r)).catch(()=>{});
+({p,up,err}=await start(DATA));
+check('server restarts after SIGKILL post-backup',up,err);
+c=await conn();
+const [[q5]]=await c.query('SELECT COUNT(*) c, SUM(v) s FROM d');
+check('all 200 post-backup rows survive SIGKILL+restart',Number(q5.c)===200&&Number(q5.s)===201000,`c=${q5.c} s=${q5.s}`);
+await c.end();await stop(p);
+
+// ── 7. empty-database checkpoint is valid: restart + backup succeed ──
+reset(DATA);
+({p,up,err}=await start(DATA));
+check('empty-db server starts',up,err);
+c=await conn();
+await c.query('CHECKPOINT');
+await c.end();await stop(p);
+({p,up,err}=await start(DATA));
+check('empty-db checkpoint restart succeeds',up,err);
+c=await conn();
+const BK4='/tmp/bktest-backup4';fs.rmSync(BK4,{recursive:true,force:true});
+const [br4]=await c.query(`BACKUP TO '${BK4}'`);
+check('empty-db BACKUP succeeds',br4.info&&String(br4.info).includes('backup checkpoint='),JSON.stringify(br4.info||{}));
+
+// ── 8. destination safety: existing backup dir refused (files intact), '..' refused ──
+const snapBefore=fs.readFileSync(BK4+'/snapshot.bdbs');
+let reuseErr=null;
+try{await c.query(`BACKUP TO '${BK4}'`)}catch(e){reuseErr=e}
+check('BACKUP into existing backup dir rejected',!!reuseErr);
+check('existing backup files intact after rejected refresh',fs.readFileSync(BK4+'/snapshot.bdbs').equals(snapBefore)&&fs.existsSync(BK4+'/backup_manifest.txt'));
+let travErr=null;
+try{await c.query("BACKUP TO '/tmp/bktest-evil/../trav'")}catch(e){travErr=e}
+check("BACKUP with '..' component rejected",!!travErr);
+check("traversal target never created",!fs.existsSync('/tmp/bktest-trav')&&!fs.existsSync('/tmp/bktest-evil'));
 await c.end();await stop(p);
 
 console.log(`\n${fail===0?'ALL':''} BACKUP/RESTORE CHECKS: pass=${pass} fail=${fail}`);
