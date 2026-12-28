@@ -3457,9 +3457,15 @@ priv fn fast_agg_result(spec: FastAggSpec, st: FastAggState) -> Value {
 
 priv fn fast_group_key_match(a: [Value], b: [Value]) -> bool {
     if a.len != b.len { return false }
+    // Must agree with encode_all_vals_key byte-for-byte: Value.cmp compares some
+    // cross-type pairs (e.g. Int vs numeric Text) as equal, which would merge
+    // groups the type-discriminated encoding keeps separate. Compare encodings.
+    let ea = encode_all_vals_key(a)
+    let eb = encode_all_vals_key(b)
+    if ea.len() != eb.len() { return false }
     let i: u64 = 0u64
-    while i < a.len {
-        if Value.cmp(a[i], b[i]) != Ordering.Equal { return false }
+    while i < ea.len() {
+        if ea[i] != eb[i] { return false }
         i = i + 1u64
     }
     true
@@ -3855,11 +3861,17 @@ priv fn join_agg_col_side(
             if in_r is .Some(ri) && in_l is .None { return .Some((2u64, ri)) }
             return .None
         }
-        if tl == ltbl || tl == lalias {
+        // strict effective-alias matching: once a side is aliased, its original
+        // table name no longer resolves (SQL semantics), and a qualifier naming
+        // both effective aliases is ambiguous rather than left-biased
+        let hit_l = tl == lalias
+        let hit_r = tl == ralias
+        if hit_l && hit_r { return .None }
+        if hit_l {
             if lt.col_index(nl) is .Some(li) { return .Some((1u64, li)) }
             return .None
         }
-        if tl == rtbl || tl == ralias {
+        if hit_r {
             if rt.col_index(nl) is .Some(ri) { return .Some((2u64, ri)) }
             return .None
         }
@@ -3906,6 +3918,8 @@ priv fn try_fast_equi_join_agg(
 
     if !(eng.dbs.get_view(ldb_k) is .Some(_)) { return .None }
     let dd = if eng.dbs.get_view(ldb_k) is .Some(d0) { d0 } else { return .None }
+    // a name shadowed by a view must never be read as the base table here
+    if dd.views.contains(ltbl) || dd.views.contains(rtbl) { return .None }
     if !(dd.tables.get_view(ltbl) is .Some(_)) || !(dd.tables.get_view(rtbl) is .Some(_)) { return .None }
     let lt = if dd.tables.get_view(ltbl) is .Some(t0) { t0 } else { return .None }
     let rt = if dd.tables.get_view(rtbl) is .Some(t1) { t1 } else { return .None }
@@ -4006,10 +4020,21 @@ priv fn try_fast_equi_join_agg(
     }
     if agg_count == 0u64 { return .None }
 
-    // choose build side = smaller row count; side 1 = left, 2 = right
+    // choose build side = smaller row count; side 1 = left, 2 = right.
+    // Exception: SUM/AVG accumulation order affects float rounding and decimal
+    // overflow boundaries, so when either is present the probe must scan in
+    // left-table order (build = right) to reproduce the generic pipeline's
+    // accumulation order exactly.
     let lrc = eng.page_store.row_count(lt.page_table_id)
     let rrc = eng.page_store.row_count(rt.page_table_id)
-    let build_side: u64 = if lrc <= rrc { 1u64 } else { 2u64 }
+    let order_sensitive = false
+    let osi: u64 = 0u64
+    while osi < jaggs.len() {
+        let (okind, _, _) = jaggs[osi]
+        if okind == .Sum || okind == .Avg { order_sensitive = true; break }
+        osi = osi + 1u64
+    }
+    let build_side: u64 = if order_sensitive { 2u64 } else if lrc <= rrc { 1u64 } else { 2u64 }
     let bt = if build_side == 1u64 { lt } else { rt }
     let pt = if build_side == 1u64 { rt } else { lt }
     let brc = if build_side == 1u64 { lrc } else { rrc }
@@ -4886,6 +4911,15 @@ priv fn run_select_joined_scoped(
             if inherited_ctes.contains(ascii_to_lower(name)) {
                 cte_shadows_from = true
             }
+        }
+        let sj: u64 = 0u64
+        while sj < sel.joins.len() {
+            if sel.joins[sj].right is .Base { name, .. } {
+                if inherited_ctes.contains(ascii_to_lower(name)) {
+                    cte_shadows_from = true
+                }
+            }
+            sj = sj + 1u64
         }
     }
     if !cte_shadows_from && outer_row.col_names.len() == 0u64 {
