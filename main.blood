@@ -70,6 +70,7 @@ pub fn main() fails { std.sys.IoError } {
         let replayed = recover_from_wal(mut eng)
         if eng.wal_repair_failed {
             std.sys.Stdio.eprintln("BloodDB refused to start: torn WAL tail repair failed; fix filesystem permissions/space before accepting new writes.")
+            eng.release()
             fail std.sys.io_of(std.os.EIO, "WAL torn-tail repair failed")
         }
         if !default_db.is_empty() {
@@ -79,7 +80,7 @@ pub fn main() fails { std.sys.IoError } {
         eng.defer_wal_flush = true
 
         let eng_shared = std.sync.Shared.new_mutex(move eng)
-        defer std.sync.Shared.release_mutex(move eng_shared)
+        defer std.sync.Shared.release_mutex_with(move eng_shared) { move e => e.release() }
         let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), port)
         let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 256, v6_only: .None }
         let listener = std.sys.Net.listen(addr, opts)?
@@ -125,7 +126,7 @@ pub fn main() fails { std.sys.IoError } {
                     handle_mysql_client(move cfd, cid, shared_w, gc_w, cfg_w)
                 }
                 GroupCommitSink.release(move gc_w)
-                std.sync.Shared.release_mutex(move shared_w)
+                std.sync.Shared.release_mutex_with(move shared_w) { move e => e.release() }
             }
             std.tasks.Task.join_ok(move acceptor)
             GroupCommitSink.release(move gc_sink)

@@ -103,6 +103,11 @@ pub struct ActivePinMeta {
     pub label: str,
 }
 
+pub struct PinCancelSlot {
+    pub pin_id: u64,
+    pub flag: std.sync.Shared<std.sync.Mutex<bool>>,
+}
+
 pub struct PinnedTable {
     pub pin_id: u64,
     pub table_id: u64,
@@ -110,6 +115,7 @@ pub struct PinnedTable {
     pub row_count: u64,
     pub created_ns: u64,
     pub pages: Vec<std.sync.Shared<RowPage>>,
+    pub cancel_flag: std.sync.Shared<std.sync.Mutex<bool>>,
 }
 
 pub struct PageStoreStats {
@@ -127,8 +133,13 @@ pub struct PageStore {
     pub tables: Vec<TablePages>,
     pub retired: Vec<RetiredPage>,
     pub active_pins: Vec<ActivePinMeta>,
+    pub pin_cancel_flags: Vec<PinCancelSlot>,
+    pub pin_gate_count: u64,
     pub next_pin_id: u64,
     pub retained_bytes: u64,
+    pub reserved_bytes: u64,
+    pub queued_growth_bytes: u64,
+    pub queued_growth_by_table: Map<u64, u64>,
     pub peak_retained_bytes: u64,
     pub cow_copies: u64,
     pub cow_bytes_copied: u64,
@@ -173,8 +184,13 @@ pub fn PageStore.new(policy: RetentionPolicy) -> PageStore {
         tables: Vec.new_linear(),
         retired: Vec.new_linear(),
         active_pins: [],
+        pin_cancel_flags: Vec.new_linear(),
+        pin_gate_count: 0u64,
         next_pin_id: 1u64,
         retained_bytes: 0u64,
+        reserved_bytes: 0u64,
+        queued_growth_bytes: 0u64,
+        queued_growth_by_table: Map.new(),
         peak_retained_bytes: 0u64,
         cow_copies: 0u64,
         cow_bytes_copied: 0u64,
@@ -188,6 +204,9 @@ pub fn PageStore.release(move store: PageStore) {
     }
     Vec.drain_with(move store.retired) { move rp =>
         std.sync.Shared.release(move rp.page)
+    }
+    Vec.drain_with(move store.pin_cancel_flags) { move cs =>
+        std.sync.Shared.release_mutex(move cs.flag)
     }
 }
 
@@ -236,6 +255,18 @@ pub fn PageStore.reap_retired(mut store: PageStore) {
     store.retired = move kept
 }
 
+priv fn PageStore.signal_pin_cancelled(store: PageStore, pid: u64) {
+    let cv = store.pin_cancel_flags.view_linear()
+    let ci: u64 = 0u64
+    while ci < cv.len {
+        if cv[ci].pin_id == pid {
+            let _ = std.sync.Shared.with_mutex(cv[ci].flag) { mut fl => fl = true }
+            return
+        }
+        ci = ci + 1u64
+    }
+}
+
 // Mark any active pins older than max_snapshot_age_ms as cancelled.
 pub fn PageStore.expire_old_pins(mut store: PageStore, now_ns: u64) {
     let max_age_ns = store.policy.max_snapshot_age_ms * 1_000_000u64
@@ -245,6 +276,7 @@ pub fn PageStore.expire_old_pins(mut store: PageStore, now_ns: u64) {
         if !store.active_pins[i].cancelled && now_ns > store.active_pins[i].created_ns {
             if now_ns - store.active_pins[i].created_ns > max_age_ns {
                 store.active_pins[i].cancelled = true
+                store.signal_pin_cancelled(store.active_pins[i].pin_id)
             }
         }
         i = i + 1u64
@@ -256,6 +288,7 @@ pub fn PageStore.mark_oldest_pin_cancelled(mut store: PageStore) {
     while i < store.active_pins.len() {
         if !store.active_pins[i].cancelled {
             store.active_pins[i].cancelled = true
+            store.signal_pin_cancelled(store.active_pins[i].pin_id)
             return
         }
         i = i + 1u64
@@ -324,6 +357,9 @@ pub fn PageStore.pin_table(
     }
     let pid = store.next_pin_id
     store.next_pin_id = store.next_pin_id + 1u64
+    let flag = std.sync.Shared.new_mutex(false)
+    let flag_clone = std.sync.Shared.share(flag)
+    store.pin_cancel_flags.push_linear(PinCancelSlot { pin_id: pid, flag: move flag })
     store.active_pins.push(ActivePinMeta {
         pin_id: pid,
         created_ns: now_ns,
@@ -337,12 +373,14 @@ pub fn PageStore.pin_table(
         row_count: rc,
         created_ns: now_ns,
         pages: move pinned_pages,
+        cancel_flag: move flag_clone,
     })
 }
 
 pub fn PageStore.unpin_table(mut store: PageStore, move pinned: PinnedTable) {
     let pid = pinned.pin_id
     release_page_vec(move pinned.pages)
+    std.sync.Shared.release_mutex(move pinned.cancel_flag)
     let i: u64 = 0u64
     while i < store.active_pins.len() {
         if store.active_pins[i].pin_id == pid {
@@ -351,6 +389,15 @@ pub fn PageStore.unpin_table(mut store: PageStore, move pinned: PinnedTable) {
         }
         i = i + 1u64
     }
+    let kept_flags: Vec<PinCancelSlot> = Vec.new_linear()
+    Vec.drain_with(move store.pin_cancel_flags) { move cs =>
+        if cs.pin_id == pid {
+            std.sync.Shared.release_mutex(move cs.flag)
+        } else {
+            kept_flags.push_linear(move cs)
+        }
+    }
+    store.pin_cancel_flags = move kept_flags
     store.reap_retired()
 }
 
@@ -393,9 +440,165 @@ pub fn PageStore.row_count(store: PageStore, table_id: u64) -> u64 {
     tv[table_id].row_count
 }
 
-// Atomic preflight check for retention budget (used before durable WAL flush
-// so multi-op transactions and DDL never fail midway after WAL sync).
-// Reaps retired pages only on-demand if needed to fit within max_retained_bytes.
+pub fn PageStore.is_slot_alive(store: PageStore, table_id: u64, row_id: u64) -> bool {
+    if table_id >= store.tables.len_linear() { return false }
+    let tv = store.tables.view_linear()
+    if !tv[table_id].alive || row_id >= tv[table_id].row_count { return false }
+    let p_idx = row_id / tv[table_id].page_rows
+    let off = row_id % tv[table_id].page_rows
+    let pv = tv[table_id].pages.view_linear()
+    if p_idx >= pv.len { return false }
+    std.sync.Shared.with(pv[p_idx]) { pg =>
+        off < pg.slots.len() && pg.slots[off].alive
+    }
+}
+
+// Attach a PinnedTable's Shared<RowPage> handles into a read-only snapshot
+// PageStore with ZERO row data copying.
+pub fn PageStore.attach_pinned_pages(mut store: PageStore, pinned: PinnedTable) -> u64 {
+    let tid = store.tables.len_linear()
+    let pv = pinned.pages.view_linear()
+    let pages: Vec<std.sync.Shared<RowPage>> = Vec.new_linear()
+    let i: u64 = 0u64
+    while i < pv.len {
+        pages.push_linear(std.sync.Shared.share(pv[i]))
+        i = i + 1u64
+    }
+    store.tables.push_linear(TablePages {
+        table_id: tid,
+        alive: true,
+        page_rows: pinned.page_rows,
+        row_count: pinned.row_count,
+        pages: move pages,
+    })
+    tid
+}
+
+// Trim trailing dead slots when unpinned (mirrors Table.compact_trailing_dead).
+pub fn PageStore.compact_trailing_dead(mut store: PageStore, table_id: u64) -> u64 {
+    if table_id >= store.tables.len_linear() { return 0u64 }
+    let tp = replace_linear_table(mut store.tables, table_id, dummy_table_pages())
+    if !tp.alive {
+        let old_d = replace_linear_table(mut store.tables, table_id, move tp)
+        release_page_vec(move old_d.pages)
+        return 0u64
+    }
+    let before = tp.row_count
+    let new_len = tp.row_count
+    let pr = tp.page_rows
+    while new_len > 0u64 {
+        let rid = new_len - 1u64
+        let p_idx = rid / pr
+        let off = rid % pr
+        let alive = if p_idx < tp.pages.len_linear() {
+            std.sync.Shared.with(tp.pages.view_linear()[p_idx]) { pg =>
+                off < pg.slots.len() && pg.slots[off].alive
+            }
+        } else { false }
+        if alive { break }
+        new_len = new_len - 1u64
+    }
+    if new_len < tp.row_count {
+        tp.row_count = new_len
+        // Drop any completely empty trailing pages if unpinned
+        let needed_pages = if new_len == 0u64 { 0u64 } else { ((new_len - 1u64) / pr) + 1u64 }
+        while tp.pages.len_linear() > needed_pages {
+            let popped = tp.pages.pop_linear() catch { _ => break }
+            let b = std.sync.Shared.with(popped) { pg => pg.approx_bytes }
+            store.retire_if_shared(move popped, b)
+        }
+    }
+    let removed = before - tp.row_count
+    let old_d = replace_linear_table(mut store.tables, table_id, move tp)
+    release_page_vec(move old_d.pages)
+    removed
+}
+
+// Reserve retention budget atomically BEFORE unlocked WAL sync so competing
+// preflights or newly arriving pins cannot cause post-durability apply failure.
+pub fn PageStore.reserve_retention(
+    mut store: PageStore,
+    extra_bytes: u64,
+    now_ns: u64,
+) -> Result<u64, PageStoreErr> {
+    store.expire_old_pins(now_ns)
+    if store.policy.max_retained_bytes == 0u64 || extra_bytes == 0u64 {
+        return .Ok(0u64)
+    }
+    if store.retained_bytes + store.reserved_bytes + extra_bytes > store.policy.max_retained_bytes {
+        store.reap_retired()
+    }
+    if store.retained_bytes + store.reserved_bytes + extra_bytes > store.policy.max_retained_bytes {
+        store.mark_oldest_pin_cancelled()
+        return .Err(.RetentionBytesExceeded {
+            retained: store.retained_bytes + store.reserved_bytes + extra_bytes,
+            limit: store.policy.max_retained_bytes,
+        })
+    }
+    store.reserved_bytes = store.reserved_bytes + extra_bytes
+    .Ok(extra_bytes)
+}
+
+pub fn PageStore.release_reservation(mut store: PageStore, reserved: u64) {
+    if store.reserved_bytes >= reserved {
+        store.reserved_bytes = store.reserved_bytes - reserved
+    } else {
+        store.reserved_bytes = 0u64
+    }
+}
+
+pub fn PageStore.add_table_queued_growth(mut store: PageStore, table_id: u64, bytes: u64) {
+    if bytes == 0u64 { return }
+    store.queued_growth_bytes = store.queued_growth_bytes + bytes
+    let cur = store.queued_growth_by_table.lookup(table_id) ?? 0u64
+    store.queued_growth_by_table.insert(table_id, cur + bytes)
+}
+
+pub fn PageStore.release_table_queued_growth(mut store: PageStore, table_id: u64, bytes: u64) {
+    if bytes == 0u64 { return }
+    if store.queued_growth_bytes >= bytes {
+        store.queued_growth_bytes = store.queued_growth_bytes - bytes
+    } else {
+        store.queued_growth_bytes = 0u64
+    }
+    let cur = store.queued_growth_by_table.lookup(table_id) ?? 0u64
+    if cur > bytes {
+        store.queued_growth_by_table.insert(table_id, cur - bytes)
+    } else {
+        let _ = store.queued_growth_by_table.remove(table_id)
+    }
+}
+
+pub fn PageStore.table_queued_growth(store: PageStore, table_id: u64) -> u64 {
+    store.queued_growth_by_table.lookup(table_id) ?? 0u64
+}
+
+pub fn PageStore.add_queued_growth(mut store: PageStore, bytes: u64) {
+    store.queued_growth_bytes = store.queued_growth_bytes + bytes
+}
+
+pub fn PageStore.release_queued_growth(mut store: PageStore, bytes: u64) {
+    if store.queued_growth_bytes >= bytes {
+        store.queued_growth_bytes = store.queued_growth_bytes - bytes
+    } else {
+        store.queued_growth_bytes = 0u64
+    }
+}
+
+pub fn PageStore.pin_deadline_ns(store: PageStore, pin_id: u64) -> u64 {
+    let max_age_ns = store.policy.max_snapshot_age_ms * 1_000_000u64
+    if max_age_ns == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while i < store.active_pins.len() {
+        if store.active_pins[i].pin_id == pin_id {
+            return store.active_pins[i].created_ns + max_age_ns
+        }
+        i = i + 1u64
+    }
+    0u64
+}
+
+// Atomic preflight check for retention budget (reaps on-demand only if needed).
 pub fn PageStore.preflight_retention(
     mut store: PageStore,
     extra_bytes: u64,
@@ -405,13 +608,13 @@ pub fn PageStore.preflight_retention(
     if store.policy.max_retained_bytes == 0u64 || extra_bytes == 0u64 {
         return .Ok(())
     }
-    if store.retained_bytes + extra_bytes > store.policy.max_retained_bytes {
+    if store.retained_bytes + store.reserved_bytes + extra_bytes > store.policy.max_retained_bytes {
         store.reap_retired()
     }
-    if store.retained_bytes + extra_bytes > store.policy.max_retained_bytes {
+    if store.retained_bytes + store.reserved_bytes + extra_bytes > store.policy.max_retained_bytes {
         store.mark_oldest_pin_cancelled()
         return .Err(.RetentionBytesExceeded {
-            retained: store.retained_bytes + extra_bytes,
+            retained: store.retained_bytes + store.reserved_bytes + extra_bytes,
             limit: store.policy.max_retained_bytes,
         })
     }
@@ -434,6 +637,58 @@ pub fn PageStore.estimate_truncate_retained_bytes(store: PageStore, table_id: u6
         i = i + 1u64
     }
     extra
+}
+
+// Worst-case retained bytes if a new pin arrives before this table is truncated
+// or dropped (counts ALL live pages regardless of current strong_count).
+pub fn PageStore.estimate_table_all_pages_bytes(store: PageStore, table_id: u64) -> u64 {
+    if table_id >= store.tables.len_linear() { return 0u64 }
+    let tv = store.tables.view_linear()
+    if !tv[table_id].alive { return 0u64 }
+    let pv = tv[table_id].pages.view_linear()
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pv.len {
+        total = total + std.sync.Shared.with(pv[i]) { pg => pg.approx_bytes }
+        i = i + 1u64
+    }
+    total
+}
+
+// Worst-case retained bytes for modifying a specific existing row_id, assuming
+// a new pin may arrive during an unlocked WAL sync window.
+pub fn PageStore.estimate_row_page_bytes(store: PageStore, table_id: u64, row_id: u64) -> (u64, u64) {
+    if table_id >= store.tables.len_linear() { return (0u64, 0u64) }
+    let tv = store.tables.view_linear()
+    if !tv[table_id].alive { return (0u64, 0u64) }
+    let pr = tv[table_id].page_rows
+    if pr == 0u64 { return (0u64, 0u64) }
+    let p_idx = row_id / pr
+    let pv = tv[table_id].pages.view_linear()
+    if p_idx >= pv.len { return (p_idx, 0u64) }
+    let b = std.sync.Shared.with(pv[p_idx]) { pg => pg.approx_bytes }
+    (p_idx, b)
+}
+
+// Retained bytes for modifying row_id ONLY when its page is already pinned
+// (strong_count > 1). Returns 0 for unpinned pages that mutate in place.
+pub fn PageStore.estimate_row_page_shared_bytes(store: PageStore, table_id: u64, row_id: u64) -> (u64, u64) {
+    if table_id >= store.tables.len_linear() { return (0u64, 0u64) }
+    let tv = store.tables.view_linear()
+    if !tv[table_id].alive { return (0u64, 0u64) }
+    let pr = tv[table_id].page_rows
+    if pr == 0u64 { return (0u64, 0u64) }
+    let p_idx = row_id / pr
+    let pv = tv[table_id].pages.view_linear()
+    if p_idx >= pv.len { return (p_idx, 0u64) }
+    if std.sync.Shared.strong_count(pv[p_idx]) <= 1u64 { return (p_idx, 0u64) }
+    let b = std.sync.Shared.with(pv[p_idx]) { pg => pg.approx_bytes }
+    (p_idx, b)
+}
+
+pub fn PageStore.page_rows_of(store: PageStore, table_id: u64) -> u64 {
+    if table_id >= store.tables.len_linear() { return DEFAULT_NARROW_PAGE_ROWS }
+    store.tables.view_linear()[table_id].page_rows
 }
 
 // Write a RowSlot at row_id (appending a new page/slot if row_id == row_count,
@@ -538,6 +793,135 @@ pub fn PageStore.write_slot(
     .Ok(())
 }
 
+// Infallible post-WAL apply variant of write_slot: once a commit's WAL frame
+// is durable, apply MUST succeed so rows, indexes, and WAL recovery can never
+// diverge. If retention pressure is hit, reaps retired pages and cancels the
+// oldest active pin rather than dropping the durable mutation.
+pub fn PageStore.write_slot_committed(
+    mut store: PageStore,
+    table_id: u64,
+    row_id: u64,
+    slot: RowSlot,
+    now_ns: u64,
+) {
+    if table_id >= store.tables.len_linear() { return }
+    let tp = replace_linear_table(mut store.tables, table_id, dummy_table_pages())
+    if !tp.alive {
+        let old_d = replace_linear_table(mut store.tables, table_id, move tp)
+        release_page_vec(move old_d.pages)
+        return
+    }
+    let pr = tp.page_rows
+    let p_idx = row_id / pr
+    let off = row_id % pr
+    let new_slot_bytes = row_slot_approx_bytes(slot)
+
+    while tp.pages.len_linear() <= p_idx {
+        let cap = if pr > 0u64 { pr } else { DEFAULT_NARROW_PAGE_ROWS }
+        tp.pages.push_linear(
+            std.sync.Shared.new(RowPage { slots: Vec.with_capacity(cap), approx_bytes: 0u64 })
+        )
+    }
+
+    let sc = std.sync.Shared.strong_count(tp.pages.view_linear()[p_idx])
+    if sc == 1u64 {
+        let dummy = std.sync.Shared.new(RowPage { slots: [], approx_bytes: 0u64 })
+        let cur = replace_linear_page(mut tp.pages, p_idx, move dummy)
+        match std.sync.Shared.try_unwrap(move cur) {
+            .Ok(pg) => {
+                while pg.slots.len() < off {
+                    pg.slots.push(RowSlot { alive: false, vals: [] })
+                    pg.approx_bytes = pg.approx_bytes + 16u64
+                }
+                if off < pg.slots.len() {
+                    let old_b = row_slot_approx_bytes(pg.slots[off])
+                    if pg.approx_bytes >= old_b { pg.approx_bytes = pg.approx_bytes - old_b } else { pg.approx_bytes = 0u64 }
+                    pg.slots[off] = slot.clone()
+                    pg.approx_bytes = pg.approx_bytes + new_slot_bytes
+                } else {
+                    pg.slots.push(slot.clone())
+                    pg.approx_bytes = pg.approx_bytes + new_slot_bytes
+                }
+                let old_dummy = replace_linear_page(mut tp.pages, p_idx, std.sync.Shared.new(move pg))
+                std.sync.Shared.release(move old_dummy)
+                store.inplace_mutations = store.inplace_mutations + 1u64
+            }
+            .Err(back) => {
+                let old_dummy = replace_linear_page(mut tp.pages, p_idx, move back)
+                std.sync.Shared.release(move old_dummy)
+            }
+        }
+    } else {
+        let old_page_bytes = std.sync.Shared.with(tp.pages.view_linear()[p_idx]) { pg => pg.approx_bytes }
+        store.expire_old_pins(now_ns)
+        if store.retained_bytes + store.reserved_bytes + old_page_bytes > store.policy.max_retained_bytes {
+            store.reap_retired()
+        }
+        if store.retained_bytes + store.reserved_bytes + old_page_bytes > store.policy.max_retained_bytes {
+            store.mark_oldest_pin_cancelled()
+        }
+        let cloned = std.sync.Shared.with(tp.pages.view_linear()[p_idx]) { pg =>
+            RowPage { slots: pg.slots.clone(), approx_bytes: pg.approx_bytes }
+        }
+        while cloned.slots.len() < off {
+            cloned.slots.push(RowSlot { alive: false, vals: [] })
+            cloned.approx_bytes = cloned.approx_bytes + 16u64
+        }
+        if off < cloned.slots.len() {
+            let old_b = row_slot_approx_bytes(cloned.slots[off])
+            if cloned.approx_bytes >= old_b { cloned.approx_bytes = cloned.approx_bytes - old_b } else { cloned.approx_bytes = 0u64 }
+            cloned.slots[off] = slot.clone()
+            cloned.approx_bytes = cloned.approx_bytes + new_slot_bytes
+        } else {
+            cloned.slots.push(slot.clone())
+            cloned.approx_bytes = cloned.approx_bytes + new_slot_bytes
+        }
+        let old_shared = replace_linear_page(mut tp.pages, p_idx, std.sync.Shared.new(move cloned))
+        store.cow_copies = store.cow_copies + 1u64
+        store.cow_bytes_copied = store.cow_bytes_copied + old_page_bytes
+        store.retire_if_shared(move old_shared, old_page_bytes)
+    }
+
+    if row_id + 1u64 > tp.row_count {
+        tp.row_count = row_id + 1u64
+    }
+    let old_d = replace_linear_table(mut store.tables, table_id, move tp)
+    release_page_vec(move old_d.pages)
+}
+
+// Infallible post-WAL apply variant of truncate_table.
+pub fn PageStore.truncate_table_committed(mut store: PageStore, table_id: u64, now_ns: u64) {
+    if table_id >= store.tables.len_linear() { return }
+    if !store.tables.view_linear()[table_id].alive { return }
+    let extra_bytes = store.estimate_truncate_retained_bytes(table_id)
+    store.expire_old_pins(now_ns)
+    if store.retained_bytes + store.reserved_bytes + extra_bytes > store.policy.max_retained_bytes {
+        store.reap_retired()
+    }
+    if store.retained_bytes + store.reserved_bytes + extra_bytes > store.policy.max_retained_bytes {
+        store.mark_oldest_pin_cancelled()
+    }
+    let tp = replace_linear_table(mut store.tables, table_id, dummy_table_pages())
+    let old_pages = std.mem.replace(mut tp.pages, Vec.new_linear())
+    tp.row_count = 0u64
+    let old_d = replace_linear_table(mut store.tables, table_id, move tp)
+    release_page_vec(move old_d.pages)
+    Vec.drain_with(move old_pages) { move p =>
+        let b = std.sync.Shared.with(p) { pg => pg.approx_bytes }
+        store.retire_if_shared(move p, b)
+    }
+}
+
+// Infallible post-WAL apply variant of drop_table.
+pub fn PageStore.drop_table_committed(mut store: PageStore, table_id: u64, now_ns: u64) {
+    store.truncate_table_committed(table_id, now_ns)
+    if table_id >= store.tables.len_linear() { return }
+    let tp = replace_linear_table(mut store.tables, table_id, dummy_table_pages())
+    tp.alive = false
+    let old_d = replace_linear_table(mut store.tables, table_id, move tp)
+    release_page_vec(move old_d.pages)
+}
+
 // Clear all live pages of a table (TRUNCATE TABLE). Atomically preflights
 // max_retained_bytes BEFORE mutating tp.pages so pressure fails with zero
 // partial loss. Any active PinnedTable continues seeing pre-truncate pages.
@@ -617,7 +1001,7 @@ test "PageStore unpinned fast path mutates in place with zero COW copies" {
 }
 
 priv fn empty_pinned() -> PinnedTable {
-    PinnedTable { pin_id: 0u64, table_id: 0u64, page_rows: 1u64, row_count: 0u64, created_ns: 0u64, pages: Vec.new_linear() }
+    PinnedTable { pin_id: 0u64, table_id: 0u64, page_rows: 1u64, row_count: 0u64, created_ns: 0u64, pages: Vec.new_linear(), cancel_flag: std.sync.Shared.new_mutex(false) }
 }
 
 test "PageStore overlapping readers release out of order with exact snapshot totals and full cleanup" {

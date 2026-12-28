@@ -43,7 +43,7 @@ pub struct Table {
     pub name: str,
     pub cols: Vec<ColDef>,
     pub col_map: Map<str, u64>,
-    pub rows: Vec<RowSlot>,
+    pub page_table_id: u64,
     pub free_slots: Vec<u64>,
     pub live_count: u64,
     pub auto_inc: i64,
@@ -289,7 +289,7 @@ pub fn Table.new(name: str, cols: Vec<ColDef>, indexes: Vec<IndexDef>, fks: Vec<
         name: name.clone(),
         cols: cols.clone(),
         col_map,
-        rows: [],
+        page_table_id: 0u64,
         free_slots: [],
         live_count: 0u64,
         auto_inc: 1,
@@ -535,7 +535,7 @@ pub fn Table.index_row_remove(mut t: Table, row_id: u64, vals: [Value]) {
     }
 }
 
-pub fn Table.insert_row_direct(mut t: Table, move vals: Vec<Value>) -> u64 {
+pub fn Table.insert_row_direct(mut t: Table, mut ps: PageStore, move vals: Vec<Value>) -> u64 {
     let vals = repack_values_exact(move vals)
     // Update auto_inc if any auto_increment column has a value >= auto_inc
     let ci: u64 = 0u64
@@ -547,38 +547,38 @@ pub fn Table.insert_row_direct(mut t: Table, move vals: Vec<Value>) -> u64 {
         }
         ci = ci + 1u64
     }
+    let cur_len = ps.row_count(t.page_table_id)
     let row_id: u64 = if t.free_slots.len() > 0u64 {
-        t.free_slots.pop() ?? t.rows.len()
+        t.free_slots.pop() ?? cur_len
     } else {
-        t.rows.len()
+        cur_len
     }
-    // Index first while the decoded/constructed vector is independently owned,
-    // then move that same vector into the row slot. This avoids the historical
-    // extra full-row clone on every inserted row.
     t.index_row_add(row_id, vals.view_of())
-    if row_id < t.rows.len() {
-        t.rows[row_id] = RowSlot { alive: true, vals }
-    } else {
-        t.rows.push(RowSlot { alive: true, vals })
-    }
+    ps.write_slot_committed(t.page_table_id, row_id, RowSlot { alive: true, vals }, 0u64)
     t.live_count = t.live_count + 1u64
     row_id
 }
 
-pub fn Table.update_row_direct(mut t: Table, row_id: u64, move new_vals: Vec<Value>) {
-    if row_id >= t.rows.len() || !t.rows[row_id].alive { return }
+pub fn Table.update_row_direct(mut t: Table, mut ps: PageStore, row_id: u64, move new_vals: Vec<Value>) {
+    let old_slot = match ps.read_slot(t.page_table_id, row_id) {
+        .Some(s) => s,
+        .None => return,
+    }
+    if !old_slot.alive { return }
     let new_vals = repack_values_exact(move new_vals)
-    let old_vals = std.mem.replace(mut t.rows[row_id].vals, [])
-    t.index_row_remove(row_id, old_vals.view_of())
+    t.index_row_remove(row_id, old_slot.vals.view_of())
     t.index_row_add(row_id, new_vals.view_of())
-    t.rows[row_id].vals = new_vals
+    ps.write_slot_committed(t.page_table_id, row_id, RowSlot { alive: true, vals: move new_vals }, 0u64)
 }
 
-pub fn Table.delete_row_direct(mut t: Table, row_id: u64) {
-    if row_id >= t.rows.len() || !t.rows[row_id].alive { return }
-    let old_vals = std.mem.replace(mut t.rows[row_id].vals, [])
-    t.index_row_remove(row_id, old_vals.view_of())
-    t.rows[row_id] = RowSlot { alive: false, vals: [] }
+pub fn Table.delete_row_direct(mut t: Table, mut ps: PageStore, row_id: u64) {
+    let old_slot = match ps.read_slot(t.page_table_id, row_id) {
+        .Some(s) => s,
+        .None => return,
+    }
+    if !old_slot.alive { return }
+    t.index_row_remove(row_id, old_slot.vals.view_of())
+    ps.write_slot_committed(t.page_table_id, row_id, RowSlot { alive: false, vals: [] }, 0u64)
     t.free_slots.push(row_id)
     if t.live_count > 0u64 { t.live_count = t.live_count - 1u64 }
 }
@@ -586,13 +586,10 @@ pub fn Table.delete_row_direct(mut t: Table, row_id: u64) {
 // Removes trailing tombstones and stale freelist entries after bulk churn. Interior
 // tombstones stay on the freelist for O(1) reuse; this bounds the high-water tail
 // without changing the ids of any live row.
-pub fn Table.compact_slots(mut t: Table) {
-    let new_len = t.rows.len()
-    while new_len > 0u64 && !t.rows[new_len - 1u64].alive {
-        new_len = new_len - 1u64
-    }
-    if new_len == t.rows.len() { return }
-    t.rows.truncate(new_len)
+pub fn Table.compact_slots(mut t: Table, mut ps: PageStore) {
+    let removed = ps.compact_trailing_dead(t.page_table_id)
+    if removed == 0u64 { return }
+    let new_len = ps.row_count(t.page_table_id)
     let kept: Vec<u64> = []
     let i: u64 = 0u64
     while i < t.free_slots.len() {
@@ -603,8 +600,8 @@ pub fn Table.compact_slots(mut t: Table) {
     t.free_slots = move kept
 }
 
-pub fn Table.truncate(mut t: Table) {
-    t.rows.clear()
+pub fn Table.truncate(mut t: Table, mut ps: PageStore) {
+    ps.truncate_table_committed(t.page_table_id, 0u64)
     t.free_slots.clear()
     t.live_count = 0u64
     t.auto_inc = 1
@@ -850,6 +847,10 @@ pub struct Session {
     pub tx: TxOverlay,
     pub prepared: Map<u32, PreparedStmt>,
     pub next_stmt_id: u32,
+    pub pending_retention_bytes: u64,
+    pub pending_growth_bytes: u64,
+    pub pending_table_growth: Vec<(u64, u64)>,
+    pub pending_pin_gate: bool,
 }
 
 pub fn Session.new(conn_id: u64, default_db: str) -> Session {
@@ -867,6 +868,10 @@ pub fn Session.new(conn_id: u64, default_db: str) -> Session {
         tx: TxOverlay.new(),
         prepared: Map.new(),
         next_stmt_id: 1u32,
+        pending_retention_bytes: 0u64,
+        pending_growth_bytes: 0u64,
+        pending_table_growth: [],
+        pending_pin_gate: false,
     }
 }
 
@@ -900,6 +905,30 @@ pub struct Engine {
     pub last_snapshot_live_rows: u64,
     pub default_autocommit: bool,
     pub wal_repair_failed: bool,
+    pub page_store: PageStore,
+    pub snap_deadline_ns: u64,
+    pub snap_cancel_flags: Vec<std.sync.Shared<std.sync.Mutex<bool>>>,
+}
+
+pub fn Engine.release(move eng: Engine) {
+    Vec.drain_with(move eng.snap_cancel_flags) { move fl =>
+        std.sync.Shared.release_mutex(move fl)
+    }
+    eng.page_store.release()
+}
+
+pub fn Engine.is_snapshot_aborted(eng: Engine) -> bool needs { std.sys.Clock } {
+    if eng.snap_deadline_ns > 0u64 && std.sys.Clock.now() > eng.snap_deadline_ns {
+        return true
+    }
+    let fv = eng.snap_cancel_flags.view_linear()
+    let i: u64 = 0u64
+    while i < fv.len {
+        let c = std.sync.Shared.with_mutex(fv[i]) { fl => fl }
+        if c { return true }
+        i = i + 1u64
+    }
+    false
 }
 
 pub fn Engine.snapshot_path(eng: Engine) -> str {
@@ -937,6 +966,9 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         last_snapshot_live_rows: 0u64,
         default_autocommit: true,
         wal_repair_failed: false,
+        page_store: PageStore.new(RetentionPolicy.default()),
+        snap_deadline_ns: 0u64,
+        snap_cancel_flags: Vec.new_linear(),
     }
 }
 
@@ -976,9 +1008,9 @@ pub fn Engine.compact_storage(mut eng: Engine) -> u64 {
             while ti < table_names.len() {
                 let table_name = table_names[ti]
                 if d.tables.remove(table_name) is .Some(t) {
-                    let before_rows = t.rows.len()
-                    t.compact_slots()
-                    removed = removed + (before_rows - t.rows.len())
+                    let before_rows = eng.page_store.row_count(t.page_table_id)
+                    t.compact_slots(mut eng.page_store)
+                    removed = removed + (before_rows - eng.page_store.row_count(t.page_table_id))
                     d.tables.insert(table_name.clone(), move t)
                 }
                 ti = ti + 1u64
@@ -999,26 +1031,30 @@ test "storage row update delete and slot reuse preserve indexes" {
         ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(64)", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
     ]
     let idxs: Vec<IndexDef> = [IndexDef { name: "grp_idx", kind: .Normal, cols: ["grp"] }]
+    let ps = PageStore.new(RetentionPolicy.default())
     let tbl = Table.new("items", cols, idxs, [])
-    let r0 = tbl.insert_row_direct([.Int(1), .Int(7), .Text("alpha")])
-    let r1 = tbl.insert_row_direct([.Int(2), .Int(7), .Text("beta")])
+    tbl.page_table_id = ps.alloc_table(choose_page_rows(tbl.cols.view_of()))
+    let r0 = tbl.insert_row_direct(mut ps, [.Int(1), .Int(7), .Text("alpha")])
+    let r1 = tbl.insert_row_direct(mut ps, [.Int(2), .Int(7), .Text("beta")])
     assert tbl.lookup_by_col(1u64, .Int(7)) is .Some(ids) && ids.len() == 2u64
 
-    tbl.update_row_direct(r0, [.Int(1), .Int(8), .Text("alpha2")])
+    tbl.update_row_direct(mut ps, r0, [.Int(1), .Int(8), .Text("alpha2")])
     assert tbl.lookup_by_col(1u64, .Int(7)) is .Some(ids7) && ids7.len() == 1u64 && ids7[0] == r1
     assert tbl.lookup_by_col(1u64, .Int(8)) is .Some(ids8) && ids8.len() == 1u64 && ids8[0] == r0
-    assert tbl.rows[r0].vals[2] == .Text("alpha2")
+    let s0 = ps.read_slot(tbl.page_table_id, r0)
+    assert s0 is .Some(rs0) && rs0.vals[2] == .Text("alpha2")
 
-    tbl.delete_row_direct(r1)
-    assert !tbl.rows[r1].alive
+    tbl.delete_row_direct(mut ps, r1)
+    assert !ps.is_slot_alive(tbl.page_table_id, r1)
     assert tbl.free_slots.len() == 1u64
     assert tbl.lookup_by_col(1u64, .Int(7)) is .Some(empty7) && empty7.len() == 0u64
 
-    let r2 = tbl.insert_row_direct([.Int(3), .Int(9), .Text("gamma")])
+    let r2 = tbl.insert_row_direct(mut ps, [.Int(3), .Int(9), .Text("gamma")])
     assert r2 == r1
-    assert tbl.rows[r2].alive
+    assert ps.is_slot_alive(tbl.page_table_id, r2)
     assert tbl.live_count == 2u64
     assert tbl.lookup_by_col(1u64, .Int(9)) is .Some(ids9) && ids9.len() == 1u64 && ids9[0] == r2
+    ps.release()
 }
 
 test "storage table indexes fulltext and deadlock detection" {
@@ -1027,16 +1063,19 @@ test "storage table indexes fulltext and deadlock detection" {
         ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(255)", nullable: false, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
     ]
     let idxs: Vec<IndexDef> = [IndexDef { name: "ft_name", kind: .Fulltext, cols: ["name"] }]
+    let ps = PageStore.new(RetentionPolicy.default())
     let tbl = Table.new("products", cols, idxs, [])
+    tbl.page_table_id = ps.alloc_table(choose_page_rows(tbl.cols.view_of()))
     let r0_vals: Vec<Value> = [.Int(1), .Text("Grilled Chicken Burger")]
     let r1_vals: Vec<Value> = [.Int(2), .Text("Fresh Orange Juice")]
-    let r0 = tbl.insert_row_direct(move r0_vals)
-    let r1 = tbl.insert_row_direct(move r1_vals)
+    let r0 = tbl.insert_row_direct(mut ps, move r0_vals)
+    let r1 = tbl.insert_row_direct(mut ps, move r1_vals)
     assert r0 == 0u64 && r1 == 1u64
     let found = tbl.lookup_by_col(0u64, .Int(2)) ?? []
     assert found.len() == 1u64 && found[0] == 1u64
     assert ft_score_text("Grilled Chicken Burger", "chicken burger", false) > 0.0
     assert ft_score_text("Fresh Orange Juice", "chicken burger", false) == 0.0
+    ps.release()
 
     // Deadlock detection: tx1 holds A, tx2 holds B, tx1 waits on B, tx2 asks for A -> Deadlock!
     let lm = LockManager.new()

@@ -272,6 +272,7 @@ test "group_commit batches concurrent appends durably" {
 test "write-ahead group commit hides uncommitted-to-disk rows and aborts cleanly on fsync failure" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let eng = Engine.new("/memwa", true)
+        defer eng.release()
         let s1 = Session.new(1u64, "")
         let s2 = Session.new(2u64, "")
         assert execute_sql(mut eng, mut s1, "CREATE DATABASE d1", []) is .Ok { .. }
@@ -286,7 +287,7 @@ test "write-ahead group commit hides uncommitted-to-disk rows and aborts cleanly
         assert execute_sql(mut eng, mut s1, "UPDATE t SET v = 99 WHERE id = 1", []) is .Ok { .. }
 
         // Phase 1: prepare WAL frame (before fsync) -> s2 MUST STILL SEE 10, NOT 99!
-        let prep = prepare_commit_wal(mut eng, s1)
+        let prep = prepare_commit_wal(mut eng, mut s1)
         assert prep is .Ok(_)
         let r_during = execute_sql(mut eng, mut s2, "SELECT v FROM t WHERE id = 1", [])
         assert r_during is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(10)
@@ -317,7 +318,7 @@ test "write-ahead group commit hides uncommitted-to-disk rows and aborts cleanly
         eng.wal_frames_since_checkpoint = 1u64
         assert execute_sql(mut eng, mut s1, "BEGIN", []) is .Ok { .. }
         assert execute_sql(mut eng, mut s1, "UPDATE t SET v = 555 WHERE id = 1", []) is .Ok { .. }
-        let prep2 = prepare_commit_wal(mut eng, s1)
+        let prep2 = prepare_commit_wal(mut eng, mut s1)
         assert prep2 is .Ok(_)
         assert eng.in_flight_wal_commits == 1u64
         // MUST NOT checkpoint while an in-flight WAL commit is mid-fsync!
@@ -329,6 +330,7 @@ test "write-ahead group commit hides uncommitted-to-disk rows and aborts cleanly
         assert Engine.should_auto_checkpoint(eng)
         assert Engine.checkpoint(mut eng) > 0u64
         let eng2 = Engine.new("/memwa", true)
+        defer eng2.release()
         let _ = recover_from_wal(mut eng2)
         let s3 = Session.new(3u64, "d1")
         let rec = execute_sql(mut eng2, mut s3, "SELECT v FROM t WHERE id = 1", [])
@@ -340,18 +342,19 @@ test "prepare_ddl_wal validates without mutating Engine and flusher fails closed
     provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
         // 1. prepare_ddl_wal never mutates Engine on valid, invalid, or no-op DDL
         let eng = Engine.new("/memddlwa", true)
+        defer eng.release()
         let s = Session.new(1u64, "")
         let create_db = parse_sql("CREATE DATABASE d1") catch { _ => Stmt.Noop }
-        let p1 = prepare_ddl_wal(eng, s, create_db, "CREATE DATABASE d1")
+        let p1 = prepare_ddl_wal(mut eng, s, create_db, "CREATE DATABASE d1")
         assert p1 is .Ok(.Some(_))
         // Engine MUST NOT have d1 yet because WAL has not been flushed/applied
         assert !eng.dbs.contains("d1")
 
         // Apply d1 now; duplicate CREATE DATABASE must fail, IF NOT EXISTS is no-op (.None)
         assert execute_sql(mut eng, mut s, "CREATE DATABASE d1", []) is .Ok { .. }
-        assert prepare_ddl_wal(eng, s, create_db, "CREATE DATABASE d1") is .Err(.Err { code: 1007u16, .. })
+        assert prepare_ddl_wal(mut eng, s, create_db, "CREATE DATABASE d1") is .Err(.Err { code: 1007u16, .. })
         let create_db_ine = parse_sql("CREATE DATABASE IF NOT EXISTS d1") catch { _ => Stmt.Noop }
-        assert prepare_ddl_wal(eng, s, create_db_ine, "CREATE DATABASE IF NOT EXISTS d1") is .Ok(.None)
+        assert prepare_ddl_wal(mut eng, s, create_db_ine, "CREATE DATABASE IF NOT EXISTS d1") is .Ok(.None)
 
         // 2. Group-commit flusher fails closed when WAL path cannot be opened/written
         let ch: std.sync.Channel<WalFlusherCmd> = std.sync.Channel.new(16u64)
