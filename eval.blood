@@ -300,6 +300,15 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
             return .Text(epoch_to_datetime_str(base + n))
         }
     }
+    // MySQL DIV is integer division: both operands convert to integers first,
+    // division by zero yields NULL, and the result is always exact integer.
+    if op == .IntDiv {
+        let ia = Value.as_i64(lv) ?? 0
+        let ib = Value.as_i64(rv) ?? 0
+        if ib == 0 { return .Null }
+        if ib == -1 && ia == -9223372036854775807 - 1 { return .Dec(Decimal.overflow()) }
+        return .Int(ia / ib)
+    }
     // If either is Float, use f64
     let is_float = (lv is .Float(_)) || (rv is .Float(_))
     if is_float {
@@ -679,6 +688,39 @@ pub fn eval_scalar_func(
             } else { 0u8 }
             if Value.as_decimal(args[0]) is .Some(dec) {
                 return .Dec(Decimal.rescale(dec, digits))
+            }
+        }
+        return .Null
+    }
+    if name == "TRUNCATE" {
+        // TRUNCATE(x, digits): discard fractional digits without rounding.
+        // Positive digits truncate after the decimal point, negative digits
+        // zero out digits left of it (MySQL semantics).
+        if args.len >= 2u64 && !Value.is_null(args[0]) && !Value.is_null(args[1]) {
+            let digits = Value.as_i64(args[1]) ?? 0
+            if Value.as_decimal(args[0]) is .Some(dec) {
+                if Decimal.is_overflow(dec) { return .Dec(dec) }
+                if digits >= 0 {
+                    let du = digits.to_u8()
+                    if dec.scale <= du {
+                        return .Dec(dec)
+                    }
+                    let diff = dec.scale - du
+                    let f = pow10_u64(diff).to_i64()
+                    return .Dec(Decimal { val: dec.val / f, scale: du })
+                }
+                // negative digits: zero out digits left of the decimal point
+                let drop_mag = 0 - digits
+                if drop_mag > 18 { return .Dec(Decimal { val: 0, scale: dec.scale }) }
+                let total = dec.scale.to_i64() + drop_mag
+                if total > 18 { return .Dec(Decimal { val: 0, scale: dec.scale }) }
+                let f = pow10_u64(total.to_u8()).to_i64()
+                let q = dec.val / f
+                let mag: u64 = if q < 0 { (0 - q).to_u64() } else { q.to_u64() }
+                let w = mul_u64_wide(mag, f.to_u64())
+                if w.0 != 0u64 { return .Dec(Decimal.overflow()) }
+                let res: i64 = if q < 0 { 0 - w.1.to_i64() } else { w.1.to_i64() }
+                return .Dec(Decimal { val: res, scale: dec.scale })
             }
         }
         return .Null

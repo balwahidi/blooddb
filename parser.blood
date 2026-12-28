@@ -1573,8 +1573,10 @@ priv fn Parser.parse_mul_expr(mut p: Parser) -> Expr fails { ParseError } {
     loop {
         if p.eat_kind(.Star) {
             left = .Binary { op: .Mul, left, right: p.parse_unary_expr()? }
-        } else if p.eat_kind(.Slash) || p.eat_kw("DIV") {
+        } else if p.eat_kind(.Slash) {
             left = .Binary { op: .Div, left, right: p.parse_unary_expr()? }
+        } else if p.eat_kw("DIV") {
+            left = .Binary { op: .IntDiv, left, right: p.parse_unary_expr()? }
         } else if p.eat_kind(.Percent) || p.eat_kw("MOD") {
             left = .Binary { op: .Mod, left, right: p.parse_unary_expr()? }
         } else {
