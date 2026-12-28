@@ -3794,9 +3794,9 @@ priv fn try_fast_topk_select(
                 while pi < pv.len && seen < rc_fast && !bail {
                     std.sync.Shared.with(pv[pi]) { pg =>
                         let si: u64 = 0u64
-                        while si < pg.slots.len() && seen < rc_fast && !bail {
-                            if pg.slots[si].alive {
-                                let vals = pg.slots[si].vals.view_of()
+                        while si < pg.lens.len() && seen < rc_fast && !bail {
+                            if pg.alive[si] == 1u8 {
+                                let vals = pg.flat.view_of()[si * pg.ncols..si * pg.ncols + pg.lens[si].to_u64()]
                                 let row_ok = true
                                 if sel.where_expr is .Some(w) {
                                     if fast_eval_simple_expr(w, t, tbl_k, alias, vals, sess, params) is .Some(wv) {
@@ -4208,9 +4208,9 @@ priv fn try_fast_equi_join_agg(
         while bpi < bpv.len && bseen < brc && !bail {
             std.sync.Shared.with(bpv[bpi]) { pg =>
                 let si: u64 = 0u64
-                while si < pg.slots.len() && bseen < brc && !bail {
-                    if pg.slots[si].alive {
-                        let vals = pg.slots[si].vals.view_of()
+                while si < pg.lens.len() && bseen < brc && !bail {
+                    if pg.alive[si] == 1u8 {
+                        let vals = pg.flat.view_of()[si * pg.ncols..si * pg.ncols + pg.lens[si].to_u64()]
                         let (key, kkind, has_null) = build_join_key(vals, bkey_idxs.view_of())
                         if kkind < 0 { bail = true }
                         if kkind > 0 { kind_mask = kind_mask | kkind.to_u64() }
@@ -4254,9 +4254,9 @@ priv fn try_fast_equi_join_agg(
         while ppi < ppv.len && pseen < prc && !bail {
             std.sync.Shared.with(ppv[ppi]) { pg =>
                 let si: u64 = 0u64
-                while si < pg.slots.len() && pseen < prc && !bail {
-                    if pg.slots[si].alive {
-                        let vals = pg.slots[si].vals.view_of()
+                while si < pg.lens.len() && pseen < prc && !bail {
+                    if pg.alive[si] == 1u8 {
+                        let vals = pg.flat.view_of()[si * pg.ncols..si * pg.ncols + pg.lens[si].to_u64()]
                         let (key, kkind, has_null) = build_join_key(vals, pkey_idxs.view_of())
                         if kkind < 0 { bail = true }
                         if kkind > 0 { kind_mask = kind_mask | kkind.to_u64() }
@@ -4675,11 +4675,11 @@ priv fn try_fast_join_group_flat(
     while pi < bp.len && seen_b < rrc && !bail {
         std.sync.Shared.with(bp[pi]) { pg =>
             let si: u64 = 0u64
-            while si < pg.slots.len() && seen_b < rrc && !bail {
-                if pg.slots[si].alive {
+            while si < pg.lens.len() && seen_b < rrc && !bail {
+                if pg.alive[si] == 1u8 {
                     seen_b = seen_b + 1u64
-                    if rkci < pg.slots[si].vals.len() {
-                        let kv = pg.slots[si].vals[rkci].clone()
+                    if rkci < pg.lens[si].to_u64() {
+                        let kv = pg.flat[si * pg.ncols + rkci].clone()
                         if kv is .Int(kn) {
                             if key_to_ord.lookup(kn) is .Some(existing) {
                                 ord_mult[existing] = ord_mult[existing] + 1u64
@@ -4721,11 +4721,11 @@ priv fn try_fast_join_group_flat(
         if (pj2 & 31u64) == 0u64 && eng.is_snapshot_aborted() { bail = true }
         std.sync.Shared.with(lp[pj2]) { pg =>
             let si: u64 = 0u64
-            while si < pg.slots.len() && seen_l < lrc {
-                if pg.slots[si].alive {
+            while si < pg.lens.len() && seen_l < lrc {
+                if pg.alive[si] == 1u8 {
                     seen_l = seen_l + 1u64
-                    if lkci < pg.slots[si].vals.len() {
-                        let pkv = pg.slots[si].vals[lkci].clone()
+                    if lkci < pg.lens[si].to_u64() {
+                        let pkv = pg.flat[si * pg.ncols + lkci].clone()
                         if pkv is .Int(kn) {
                             if key_to_ord.lookup(kn) is .Some(ord) {
                                 let slot = group_slot[ord]
@@ -4748,8 +4748,8 @@ priv fn try_fast_join_group_flat(
                                         let (akind, acol) = jaggs[ai]
                                         let av: Value = if akind == .CountStar {
                                             .Int(1)
-                                        } else if acol < pg.slots[si].vals.len() {
-                                            pg.slots[si].vals[acol].clone()
+                                        } else if acol < pg.lens[si].to_u64() {
+                                            pg.flat[si * pg.ncols + acol].clone()
                                         } else { .Null }
                                         let six = slot * naggs + ai
                                         flat_states[six] = fast_update_agg_direct(flat_states[six].clone(), akind, av)
