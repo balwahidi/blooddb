@@ -345,6 +345,7 @@ pub fn coerce_value(v: Value, ty: ColType) -> Value {
             if v is .Dec(d) && Decimal.is_overflow(d) { return v.clone() }
             if Value.as_i64(v) is .Some(n) { return .Int(n) }
             if v is .Text(s) && Decimal.syntax_valid(s.trim()) {
+                if Decimal.parse_rounded(s, 0u8) is .Some(rd) { return .Int(rd.val) }
                 return .Dec(Decimal.overflow())
             }
             .Int(0)
@@ -353,9 +354,10 @@ pub fn coerce_value(v: Value, ty: ColType) -> Value {
             if Value.as_decimal(v) is .Some(d) {
                 return .Dec(Decimal.rescale(d, scale))
             }
-            // syntactically numeric text that overflows the coefficient is a
-            // range error (1264 via the row validators), never a silent zero
+            // numeric text rounds to the column scale first; only a genuine
+            // magnitude overflow becomes a range error (1264), never zero
             if v is .Text(s) && Decimal.syntax_valid(s.trim()) {
+                if Decimal.parse_rounded(s, scale) is .Some(rd) { return .Dec(rd) }
                 return .Dec(Decimal.overflow())
             }
             .Dec(Decimal.zero(scale))

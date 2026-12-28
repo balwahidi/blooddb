@@ -3284,6 +3284,32 @@ priv fn fast_eval_simple_expr(
             } else { .None }
         }
         .Binary { op, left, right } => {
+            // short-circuit AND/OR exactly like eval_expr: the right side is
+            // only evaluated when the left side does not decide the result
+            if op == .And || op == .Or {
+                if fast_eval_simple_expr(left, t, tbl_k, alias, vals, sess, params) is .Some(lv) {
+                    if lv is .Dec(ld) && Decimal.is_overflow(ld) { return .Some(lv) }
+                    let l_null = Value.is_null(lv)
+                    let l_truth = Value.is_truthy(lv)
+                    if op == .And && !l_null && !l_truth { return .Some(.Int(0)) }
+                    if op == .Or && !l_null && l_truth { return .Some(.Int(1)) }
+                    if fast_eval_simple_expr(right, t, tbl_k, alias, vals, sess, params) is .Some(rv) {
+                        if rv is .Dec(rd) && Decimal.is_overflow(rd) { return .Some(rv) }
+                        let r_null = Value.is_null(rv)
+                        let r_truth = Value.is_truthy(rv)
+                        if op == .And {
+                            if !r_null && !r_truth { return .Some(.Int(0)) }
+                            if l_null || r_null { return .Some(.Null) }
+                            return .Some(.Int(1))
+                        }
+                        if !r_null && r_truth { return .Some(.Int(1)) }
+                        if l_null || r_null { return .Some(.Null) }
+                        return .Some(.Int(0))
+                    }
+                    return .None
+                }
+                return .None
+            }
             if fast_eval_simple_expr(left, t, tbl_k, alias, vals, sess, params) is .Some(lv) {
                 if fast_eval_simple_expr(right, t, tbl_k, alias, vals, sess, params) is .Some(rv) {
                     match op {
@@ -3294,32 +3320,6 @@ priv fn fast_eval_simple_expr(
                         .Le => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) }) },
                         .Gt => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) }) },
                         .Ge => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) }) },
-                        .And => {
-                            if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else {
-                                let l_null = Value.is_null(lv)
-                                let r_null = Value.is_null(rv)
-                                if (!l_null && !Value.is_truthy(lv)) || (!r_null && !Value.is_truthy(rv)) {
-                                    .Some(.Int(0))
-                                } else if l_null || r_null {
-                                    .Some(.Null)
-                                } else {
-                                    .Some(.Int(1))
-                                }
-                            }
-                        }
-                        .Or => {
-                            if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else {
-                                let l_null = Value.is_null(lv)
-                                let r_null = Value.is_null(rv)
-                                if (!l_null && Value.is_truthy(lv)) || (!r_null && Value.is_truthy(rv)) {
-                                    .Some(.Int(1))
-                                } else if l_null || r_null {
-                                    .Some(.Null)
-                                } else {
-                                    .Some(.Int(0))
-                                }
-                            }
-                        }
                         .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor => .Some(eval_arith(op, lv, rv)),
                         _ => .None,
                     }
@@ -5305,7 +5305,13 @@ priv fn exec_insert(
             if on_dup.len > 0u64 {
                 // Evaluate ON DUPLICATE KEY UPDATE assignments
                 let cur_vals = get_visible_row_vals(eng, sess, db_k, tbl_k, existing_rid) ?? full_vals.clone()
-                let updated = apply_assignments_with_new(eng, sess, tcols, cur_vals, full_vals, on_dup, params)
+                let updated_opt = apply_assignments_with_new(eng, sess, tcols, cur_vals, full_vals, on_dup, params)
+                if updated_opt is .None {
+                    while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                    if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                    return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+                }
+                let updated = updated_opt ?? []
                 if validate_decimal_row_vals(updated, tcols) is .Some((dec_code, dec_msg)) {
                     while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
                     if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
@@ -5649,7 +5655,7 @@ priv fn apply_assignments_with_new(
     new_vals: [Value],
     assigns: [Assignment],
     params: [Value],
-) -> Vec<Value> needs { std.sys.Clock } {
+) -> Option<Vec<Value>> needs { std.sys.Clock } {
     let out = cur_vals.to_vec()
     let cnames: Vec<str> = []
     let qnames: Vec<str> = []
@@ -5673,6 +5679,10 @@ priv fn apply_assignments_with_new(
         while j < tcols.len {
             if ascii_to_lower(tcols[j].name) == tk {
                 let v = eval_expr(eng, sess, assigns[ai].expr, er, params)
+                // arithmetic overflow in the raw assignment expression is 1690
+                // (like regular UPDATE), distinct from post-coercion column
+                // range overflow which the validators report as 1264
+                if v is .Dec(dv) && Decimal.is_overflow(dv) { return .None }
                 out[j] = coerce_value(v, tcols[j].ty)
                 break
             }
@@ -5681,7 +5691,7 @@ priv fn apply_assignments_with_new(
         ai = ai + 1u64
     }
     recompute_generated_cols(eng, sess, tcols, mut out, params)
-    out
+    .Some(out)
 }
 
 priv fn check_fk_parents(
