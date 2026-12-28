@@ -1021,6 +1021,11 @@ pub fn PageStore.write_slot(
                 while pg.gens.len() < pg.lens.len() { pg.gens.push(0u64) }
                 if off < pg.lens.len() {
                     let prev_alive = pg.alive[off] == 1u8
+                    // Restride BEFORE measuring old_b so subtraction and addition share
+                    // the same stride basis and the accounting is algebraically exact
+                    // (write_flat_slot's internal restride then no-ops).
+                    let wvl = if slot.alive { slot.vals.len() } else { 0u64 }
+                    if wvl > pg.ncols { restride_page(mut pg, wvl) }
                     let old_b = pg.flat_slot_approx_bytes(off)
                     if pg.approx_bytes >= old_b { pg.approx_bytes = pg.approx_bytes - old_b } else { pg.approx_bytes = 0u64 }
                     pg.write_flat_slot(off, slot)
@@ -1075,6 +1080,11 @@ pub fn PageStore.write_slot(
         while cloned.gens.len() < cloned.lens.len() { cloned.gens.push(0u64) }
         if off < cloned.lens.len() {
             let prev_alive = cloned.alive[off] == 1u8
+            // Restride BEFORE measuring old_b so subtraction and addition share
+            // the same stride basis and the accounting is algebraically exact
+            // (write_flat_slot's internal restride then no-ops).
+            let wvl = if slot.alive { slot.vals.len() } else { 0u64 }
+            if wvl > cloned.ncols { restride_page(mut cloned, wvl) }
             let old_b = cloned.flat_slot_approx_bytes(off)
             if cloned.approx_bytes >= old_b { cloned.approx_bytes = cloned.approx_bytes - old_b } else { cloned.approx_bytes = 0u64 }
             cloned.write_flat_slot(off, slot)
@@ -1191,6 +1201,11 @@ pub fn PageStore.write_slot_committed(
                 while pg.gens.len() < pg.lens.len() { pg.gens.push(0u64) }
                 if off < pg.lens.len() {
                     let prev_alive = pg.alive[off] == 1u8
+                    // Restride BEFORE measuring old_b so subtraction and addition share
+                    // the same stride basis and the accounting is algebraically exact
+                    // (write_flat_slot's internal restride then no-ops).
+                    let wvl = if slot.alive { slot.vals.len() } else { 0u64 }
+                    if wvl > pg.ncols { restride_page(mut pg, wvl) }
                     let old_b = pg.flat_slot_approx_bytes(off)
                     if pg.approx_bytes >= old_b { pg.approx_bytes = pg.approx_bytes - old_b } else { pg.approx_bytes = 0u64 }
                     pg.write_flat_slot(off, slot)
@@ -1244,6 +1259,11 @@ pub fn PageStore.write_slot_committed(
         while cloned.gens.len() < cloned.lens.len() { cloned.gens.push(0u64) }
         if off < cloned.lens.len() {
             let prev_alive = cloned.alive[off] == 1u8
+            // Restride BEFORE measuring old_b so subtraction and addition share
+            // the same stride basis and the accounting is algebraically exact
+            // (write_flat_slot's internal restride then no-ops).
+            let wvl = if slot.alive { slot.vals.len() } else { 0u64 }
+            if wvl > cloned.ncols { restride_page(mut cloned, wvl) }
             let old_b = cloned.flat_slot_approx_bytes(off)
             if cloned.approx_bytes >= old_b { cloned.approx_bytes = cloned.approx_bytes - old_b } else { cloned.approx_bytes = 0u64 }
             cloned.write_flat_slot(off, slot)
@@ -1586,6 +1606,44 @@ test "RowPage dead-slot-first restride keeps slot alignment exact" {
     assert RowPage.slot_len(pg) == 3u64
     assert RowPage.slot_vlen(pg, 0u64) == 0u64
     assert RowPage.slot_vlen(pg, 2u64) == 2u64
+}
+
+
+test "RowPage widen overwrite keeps approx_bytes algebraically exact" {
+    let pg = RowPage.empty()
+    pg.push_flat_slot(RowSlot { alive: true, vals: [.Int(1)] })
+    pg.push_flat_slot(RowSlot { alive: true, vals: [.Int(2)] })
+    pg.write_flat_slot(0u64, RowSlot { alive: true, vals: [.Int(1), .Int(11), .Int(111)] })
+    let expect: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pg.lens.len() {
+        expect = expect + pg.flat_slot_approx_bytes(i)
+        i = i + 1u64
+    }
+    // Direct write_flat_slot does not track approx_bytes; emulate the
+    // write_slot ordering: restride-first then subtract-old/add-new.
+    let pg2 = RowPage.empty()
+    pg2.push_flat_slot(RowSlot { alive: true, vals: [.Int(1)] })
+    pg2.push_flat_slot(RowSlot { alive: true, vals: [.Int(2)] })
+    pg2.approx_bytes = 0u64
+    let s0: u64 = 0u64
+    while s0 < pg2.lens.len() {
+        pg2.approx_bytes = pg2.approx_bytes + pg2.flat_slot_approx_bytes(s0)
+        s0 = s0 + 1u64
+    }
+    let wvl = 3u64
+    if wvl > pg2.ncols { restride_page(mut pg2, wvl) }
+    let old_b = pg2.flat_slot_approx_bytes(0u64)
+    pg2.approx_bytes = pg2.approx_bytes - old_b
+    pg2.write_flat_slot(0u64, RowSlot { alive: true, vals: [.Int(1), .Int(11), .Int(111)] })
+    pg2.approx_bytes = pg2.approx_bytes + pg2.flat_slot_approx_bytes(0u64)
+    let expect2: u64 = 0u64
+    let j: u64 = 0u64
+    while j < pg2.lens.len() {
+        expect2 = expect2 + pg2.flat_slot_approx_bytes(j)
+        j = j + 1u64
+    }
+    assert pg2.approx_bytes == expect2
 }
 
 test "choose_page_rows uses smaller pages for wide TEXT/BLOB/JSON schemas" {

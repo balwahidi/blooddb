@@ -2060,7 +2060,18 @@ priv fn estimate_tx_table_growth(eng: Engine, canon: [TxOp]) -> Vec<(u64, u64)> 
             if eng.dbs.get_view(op.db) is .Some(d) {
                 if d.tables.get_view(op.table) is .Some(t) {
                     let ptid = t.page_table_id
-                    let row_b = row_slot_approx_bytes(RowSlot { alive: true, vals: op.vals.clone() })
+                    // Match flat_slot_approx_bytes: full allocated stride
+                    // (32 bytes per Value cell) plus text/blob payloads.
+                    let row_b: u64 = 16u64 + op.vals.len() * 32u64
+                    let vc: u64 = 0u64
+                    while vc < op.vals.len() {
+                        match op.vals[vc] {
+                            .Text(s) => { row_b = row_b + s.len() }
+                            .Blob(b) => { row_b = row_b + b.len() }
+                            _ => {}
+                        }
+                        vc = vc + 1u64
+                    }
                     if by_tbl.lookup(ptid) is .Some(prev) {
                         by_tbl.insert(ptid, prev + row_b)
                     } else {
