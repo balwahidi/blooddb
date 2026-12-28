@@ -1420,25 +1420,66 @@ priv fn apply_snapshot_file_stream_fd_injected(mut eng: Engine, fd: std.os.Fd, f
                 t.free_slots = move free_slots
                 t.auto_inc = auto_inc
                 let page_rows = eng.page_store.tables.view_linear()[t.page_table_id].page_rows
+                let ncols_hint = t.cols.len()
+                // Direct-to-flat restore: each row is decoded once straight into
+                // the target page's contiguous flat buffer (values MOVE, zero
+                // clones), with one reusable scratch vector for indexing. This
+                // eliminates the per-row RowSlot vector allocation and the
+                // second copy pass that bulk append used to do.
+                let scratch: Vec<Value> = Vec.with_capacity(ncols_hint)
                 while parse_ok && ri < row_count {
-                    let slots: Vec<RowSlot> = Vec.with_capacity(page_rows)
-                    while slots.len() < page_rows && ri < row_count {
-                        let row = snap_decode_row_stream(fd, mut r) ?? { parse_ok = false; RowSlot { alive: false, vals: [] } }
+                    let remaining = row_count - ri
+                    let page_cap = if remaining < page_rows { remaining } else { page_rows }
+                    let flat_pg = RowPage.with_capacity(page_cap, ncols_hint)
+                    let pi: u64 = 0u64
+                    while pi < page_cap && parse_ok {
+                        let alive_b = snap_read_u8_stream(fd, mut r, false) ?? { parse_ok = false; 0u8 }
                         if !parse_ok { break }
-                        if row.alive {
-                            t.index_row_add(ri, row.vals.view_of())
-                            if auto_col != SNAP_NO_AUTO_COL && auto_col.to_u64() < row.vals.len() {
-                                if Value.as_i64(row.vals[auto_col.to_u64()]) is .Some(v) {
+                        if alive_b != 1u8 {
+                            let ci: u64 = 0u64
+                            while ci < flat_pg.ncols {
+                                flat_pg.flat.push(.Null)
+                                ci = ci + 1u64
+                            }
+                            flat_pg.lens.push(0u32)
+                            flat_pg.alive.push(0u8)
+                        } else {
+                            let vcnt = (snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 }).to_u64()
+                            if !parse_ok { break }
+                            scratch.clear()
+                            let vi: u64 = 0u64
+                            while vi < vcnt {
+                                let dv = snap_read_value_stream(fd, mut r) ?? { parse_ok = false; .Null }
+                                if !parse_ok { break }
+                                scratch.push(move dv)
+                                vi = vi + 1u64
+                            }
+                            if !parse_ok { break }
+                            t.index_row_add(ri, scratch.view_of())
+                            if auto_col != SNAP_NO_AUTO_COL && auto_col.to_u64() < vcnt {
+                                if Value.as_i64(scratch[auto_col.to_u64()]) is .Some(v) {
                                     if v >= t.auto_inc { t.auto_inc = v + 1 }
                                 }
                             }
                             t.live_count = t.live_count + 1u64
+                            if vcnt > flat_pg.ncols { restride_page(mut flat_pg, vcnt) }
+                            let ci: u64 = 0u64
+                            while ci < flat_pg.ncols {
+                                if ci < vcnt {
+                                    flat_pg.flat.push(std.mem.replace(mut scratch[ci], .Null))
+                                } else {
+                                    flat_pg.flat.push(.Null)
+                                }
+                                ci = ci + 1u64
+                            }
+                            flat_pg.lens.push(vcnt.to_u32())
+                            flat_pg.alive.push(1u8)
                         }
-                        slots.push(move row)
                         ri = ri + 1u64
+                        pi = pi + 1u64
                     }
-                    if slots.len() > 0u64 {
-                        eng.page_store.append_restored_page(t.page_table_id, move slots)
+                    if flat_pg.lens.len() > 0u64 {
+                        eng.page_store.install_restored_flat_page(t.page_table_id, move flat_pg)
                         restored_pages = restored_pages + 1u64
                         if restored_pages >= fault_after_pages {
                             parse_ok = false

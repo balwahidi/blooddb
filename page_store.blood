@@ -123,7 +123,7 @@ pub fn RowPage.slot_vlen(pg: RowPage, i: u64) -> u64 {
 
 // Grow the stride when a row with more values than any previously stored row
 // arrives (ALTER TABLE ADD COLUMN). Rare by construction.
-priv fn restride_page(mut pg: RowPage, need: u64) {
+pub fn restride_page(mut pg: RowPage, need: u64) {
     if need <= pg.ncols { return }
     let ns = pg.lens.len()
     if ns == 0u64 {
@@ -160,6 +160,25 @@ pub fn RowPage.push_flat_slot(mut pg: RowPage, slot: RowSlot) {
     while ci < pg.ncols {
         if ci < vl {
             pg.flat.push(slot.vals[ci].clone())
+        } else {
+            pg.flat.push(.Null)
+        }
+        ci = ci + 1u64
+    }
+    pg.lens.push(vl.to_u32())
+    pg.alive.push(if slot.alive { 1u8 } else { 0u8 })
+}
+
+// Consuming variant for restore bulk loading: values MOVE out of the slot
+// (zero clones, zero per-value reallocations for text/blob) since the caller
+// discards the slot immediately after.
+pub fn RowPage.push_flat_slot_move(mut pg: RowPage, move slot: RowSlot) {
+    let vl = if slot.alive { slot.vals.len() } else { 0u64 }
+    if vl > pg.ncols { restride_page(mut pg, vl) }
+    let ci: u64 = 0u64
+    while ci < pg.ncols {
+        if ci < vl {
+            pg.flat.push(std.mem.replace(mut slot.vals[ci], .Null))
         } else {
             pg.flat.push(.Null)
         }
@@ -1138,10 +1157,20 @@ pub fn PageStore.append_restored_page(mut store: PageStore, table_id: u64, move 
         }
         i = i + 1u64
     }
-    let flat_pg = RowPage.with_capacity(tp.page_rows, 0u64)
+    // Pre-stride the page at the widest row in this batch so the flat buffer
+    // is allocated exactly once (no doubling reallocs per page), then move
+    // values out of the decoded slots with zero clones.
+    let maxv: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < slots.len() {
+        if slots[mi].alive && slots[mi].vals.len() > maxv { maxv = slots[mi].vals.len() }
+        mi = mi + 1u64
+    }
+    let flat_pg = RowPage.with_capacity(slots.len(), maxv)
     let ai: u64 = 0u64
     while ai < slots.len() {
-        flat_pg.push_flat_slot(slots[ai])
+        let owned = std.mem.replace(mut slots[ai], RowSlot { alive: false, vals: [] })
+        flat_pg.push_flat_slot_move(move owned)
         ai = ai + 1u64
     }
     flat_pg.gens = move gens
@@ -1162,6 +1191,37 @@ pub fn PageStore.append_restored_page(mut store: PageStore, table_id: u64, move 
 // is durable, apply MUST succeed so rows, indexes, and WAL recovery can never
 // diverge. If retention pressure is hit, reaps retired pages and cancels the
 // oldest active pin rather than dropping the durable mutation.
+// Direct-restore install: takes a fully built flat page (values already moved
+// into place during streaming decode), assigns generations, computes the
+// retention accounting, and pushes it onto the table.
+pub fn PageStore.install_restored_flat_page(mut store: PageStore, table_id: u64, move flat_pg: RowPage) {
+    let tp = replace_linear_table(mut store.tables, table_id, dummy_table_pages())
+    let gens: Vec<u64> = Vec.with_capacity(flat_pg.lens.len())
+    let i: u64 = 0u64
+    while i < flat_pg.lens.len() {
+        if flat_pg.alive[i] == 1u8 {
+            gens.push(store.next_row_gen)
+            store.next_row_gen = store.next_row_gen + 1u64
+        } else {
+            gens.push(0u64)
+        }
+        i = i + 1u64
+    }
+    let cnt = flat_pg.lens.len()
+    flat_pg.gens = move gens
+    let acc: u64 = 0u64
+    let rb: u64 = 0u64
+    while rb < flat_pg.lens.len() {
+        acc = acc + flat_pg.flat_slot_approx_bytes(rb)
+        rb = rb + 1u64
+    }
+    flat_pg.approx_bytes = acc
+    tp.row_count = tp.row_count + cnt
+    tp.pages.push_linear(std.sync.Shared.new(move flat_pg))
+    let dummy = replace_linear_table(mut store.tables, table_id, move tp)
+    release_page_vec(move dummy.pages)
+}
+
 pub fn PageStore.write_slot_committed(
     mut store: PageStore,
     table_id: u64,
