@@ -5047,7 +5047,7 @@ priv fn run_select_joined_scoped(
             while ji < sel.joins.len() {
                 let jc = sel.joins[ji]
                 let right_rows = eval_table_factor(eng, mut sess, jc.right, cte_map, outer_row, params)
-                working = exec_join(eng, sess, working, right_rows, jc.kind, jc.on_expr, params)
+                working = exec_join(eng, mut sess, working, right_rows, jc.kind, jc.on_expr, params)
                 ji = ji + 1u64
             }
         }
@@ -5096,7 +5096,12 @@ priv fn run_select_joined_scoped(
             let gvals: Vec<Value> = []
             let gi: u64 = 0u64
             while gi < sel.group_by.len() {
-                gvals.push(eval_group_key(eng, sess, sel.group_by[gi], filtered[ri].eval_row, params, bin_cols.view_of()))
+                let gk = eval_group_key(eng, sess, sel.group_by[gi], filtered[ri].eval_row, params, bin_cols.view_of())
+                // a group key decides membership before HAVING: if it overflowed,
+                // grouping on it would merge everything into one phantom group —
+                // this is predicate overflow and must surface as 1690
+                if gk is .Dec(gkd) && Decimal.is_overflow(gkd) { sess.where_overflow = true }
+                gvals.push(gk)
                 gi = gi + 1u64
             }
             let gkey = encode_all_vals_key(gvals)
@@ -5946,7 +5951,7 @@ priv fn eval_table_factor(
             let ji: u64 = 0u64
             while ji < joins.len() {
                 let r = eval_table_factor(eng, mut sess, joins[ji].right, cte_map, outer_row, params)
-                acc = exec_join(eng, sess, acc, r, joins[ji].kind, joins[ji].on_expr, params)
+                acc = exec_join(eng, mut sess, acc, r, joins[ji].kind, joins[ji].on_expr, params)
                 ji = ji + 1u64
             }
             acc
@@ -6324,7 +6329,7 @@ priv fn try_hash_join(
 
 priv fn exec_join(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     left: [JoinedRow],
     right: [JoinedRow],
     kind: JoinKind,
@@ -6349,7 +6354,7 @@ priv fn exec_join(
             let li: u64 = 0u64
             while li < left.len {
                 let merged = merge_joined_rows(left[li], right[ri])
-                if Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                if where_truthy(mut sess, eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
                     out.push(move merged)
                     matched = true
                 }
@@ -6371,7 +6376,7 @@ priv fn exec_join(
         let ri: u64 = 0u64
         while ri < right.len {
             let merged = merge_joined_rows(left[li], right[ri])
-            if Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+            if where_truthy(mut sess, eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
                 out.push(move merged)
                 matched = true
             }
