@@ -7360,7 +7360,7 @@ priv fn exec_insert(
             }
             if on_dup.len > 0u64 {
                 // Evaluate ON DUPLICATE KEY UPDATE assignments using O(1) row lookup
-                let cur_vals = get_visible_row_vals_indexed(eng, sess, tbl_page_id, existing_rid, dup_idx) ?? full_vals.clone()
+                let cur_vals = get_visible_row_vals_indexed(eng, sess, tbl_page_id, existing_rid, tcols.len(), dup_idx) ?? full_vals.clone()
                 let updated_opt = apply_assignments_with_new(eng, sess, tcols, cur_vals, full_vals, on_dup, params)
                 if updated_opt is .None {
                     while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
@@ -7594,6 +7594,12 @@ priv struct InsertDupIndex {
     row_uks: Map<u64, Vec<str>>,
 }
 
+priv fn table_uses_int_pk(t: Table, pk_ci: u64) -> bool {
+    if pk_ci >= t.cols.len() { return false }
+    let cty = t.cols[pk_ci].ty
+    cty == .Int || cty == .BigInt || cty == .SmallInt || cty == .TinyInt
+}
+
 priv fn insert_dup_index_put(mut idx: InsertDupIndex, t: Table, row_id: u64, vals: [Value], op_idx: u64) {
     if idx.row_pk.remove(row_id) is .Some(old_pk) {
         if idx.pk_int.lookup(old_pk) is .Some(cur_rid) {
@@ -7614,11 +7620,13 @@ priv fn insert_dup_index_put(mut idx: InsertDupIndex, t: Table, row_id: u64, val
         }
     }
     idx.latest_op.insert(row_id, op_idx)
+    let int_pk_active = false
     if t.pk_int_col is .Some(pk_ci) {
-        if pk_ci < vals.len {
-            if Value.as_i64(vals[pk_ci]) is .Some(pkv) {
+        if table_uses_int_pk(t, pk_ci) && pk_ci < vals.len {
+            if vals[pk_ci] is .Int(pkv) {
                 idx.pk_int.insert(pkv, row_id)
                 idx.row_pk.insert(row_id, pkv)
+                int_pk_active = true
             }
         }
     }
@@ -7628,10 +7636,10 @@ priv fn insert_dup_index_put(mut idx: InsertDupIndex, t: Table, row_id: u64, val
         let idx_kind = t.indexes[ui].def.kind
         if idx_kind == .Unique || idx_kind == .Primary {
             let covered_pk = false
-            if idx_kind == .Primary && t.indexes[ui].col_idxs.len() == 1u64 {
+            if int_pk_active && idx_kind == .Primary && t.indexes[ui].col_idxs.len() == 1u64 {
                 if t.pk_int_col is .Some(pk_ci) {
-                    if t.indexes[ui].col_idxs[0] == pk_ci && pk_ci < vals.len {
-                        if Value.as_i64(vals[pk_ci]).is_some() { covered_pk = true }
+                    if t.indexes[ui].col_idxs[0] == pk_ci {
+                        covered_pk = true
                     }
                 }
             }
@@ -7718,31 +7726,40 @@ priv fn find_duplicate_row_indexed(
 ) -> Option<u64> {
     if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
-            // Fast check via PK int index (base table + uncommitted overlay)
+            let int_pk_val: Option<i64> = .None
             if t.pk_int_col is .Some(pk_ci) {
-                if pk_ci < vals.len {
-                    if Value.as_i64(vals[pk_ci]) is .Some(pkv) {
-                        if t.pk_int_idx.lookup(pkv) is .Some(rid) {
-                            if base_hit_still_conflicts_indexed(sess, t, rid, vals, dup_idx) {
-                                return .Some(rid)
-                            }
-                        }
-                        if dup_idx.pk_int.lookup(pkv) is .Some(rid) {
-                            return .Some(rid)
-                        }
+                if table_uses_int_pk(t, pk_ci) && pk_ci < vals.len {
+                    if vals[pk_ci] is .Int(pkv) {
+                        int_pk_val = .Some(pkv)
                     }
                 }
             }
-            // Check unique indexes (base table + uncommitted overlay)
+            // Pass 1: check all committed base-table indexes before buffered overlay rows.
+            if int_pk_val is .Some(pkv) {
+                if t.pk_int_idx.lookup(pkv) is .Some(rid) {
+                    if base_hit_still_conflicts_indexed(sess, t, rid, vals, dup_idx) {
+                        return .Some(rid)
+                    }
+                }
+            }
+            let buf_best_rid: Option<u64> = .None
+            let buf_best_op: u64 = 0u64
+            if int_pk_val is .Some(pkv) {
+                if dup_idx.pk_int.lookup(pkv) is .Some(rid) {
+                    let op_i = dup_idx.latest_op.lookup(rid) ?? 0u64
+                    buf_best_rid = .Some(rid)
+                    buf_best_op = op_i
+                }
+            }
             let ii: u64 = 0u64
             while ii < t.indexes.len() {
                 let idx_kind = t.indexes[ii].def.kind
                 if idx_kind == .Unique || idx_kind == .Primary {
                     let covered_pk = false
-                    if idx_kind == .Primary && t.indexes[ii].col_idxs.len() == 1u64 {
+                    if int_pk_val.is_some() && idx_kind == .Primary && t.indexes[ii].col_idxs.len() == 1u64 {
                         if t.pk_int_col is .Some(pk_ci) {
-                            if t.indexes[ii].col_idxs[0] == pk_ci && pk_ci < vals.len {
-                                if Value.as_i64(vals[pk_ci]).is_some() { covered_pk = true }
+                            if t.indexes[ii].col_idxs[0] == pk_ci {
+                                covered_pk = true
                             }
                         }
                     }
@@ -7761,24 +7778,44 @@ priv fn find_duplicate_row_indexed(
                             }
                             let uk = "${ii}:${key}"
                             if dup_idx.uk_map.lookup(uk) is .Some(rid) {
-                                return .Some(rid)
+                                let op_i = dup_idx.latest_op.lookup(rid) ?? 0u64
+                                if buf_best_rid.is_none() || op_i < buf_best_op {
+                                    buf_best_rid = .Some(rid)
+                                    buf_best_op = op_i
+                                }
                             }
                         }
                     }
                 }
                 ii = ii + 1u64
             }
+            // Pass 2: if no committed row matched, return the earliest buffered candidate.
+            if buf_best_rid is .Some(rid) {
+                return .Some(rid)
+            }
         }
     }
     .None
 }
 
-priv fn get_visible_row_vals_indexed(eng: Engine, sess: Session, tbl_page_id: u64, target_rid: u64, dup_idx: InsertDupIndex) -> Option<Vec<Value>> {
+priv fn get_visible_row_vals_indexed(eng: Engine, sess: Session, tbl_page_id: u64, target_rid: u64, col_count: u64, dup_idx: InsertDupIndex) -> Option<Vec<Value>> {
     if sess.tx.active {
         if dup_idx.latest_op.lookup(target_rid) is .Some(op_i) {
             let op = sess.tx.ops[op_i]
             if op.kind == .Insert || op.kind == .Update {
-                return .Some(op.vals.clone())
+                let aligned: Vec<Value> = if op.vals.len() == col_count {
+                    op.vals.clone()
+                } else if op.vals.len() > col_count {
+                    let av: Vec<Value> = Vec.with_capacity(col_count)
+                    let ai: u64 = 0u64
+                    while ai < col_count { av.push(op.vals[ai].clone()); ai = ai + 1u64 }
+                    av
+                } else {
+                    let av = op.vals.clone()
+                    while av.len() < col_count { av.push(.Null) }
+                    av
+                }
+                return .Some(aligned)
             }
             return .None
         }
@@ -10267,5 +10304,50 @@ test "bulk multi-row insert indexed duplicate overlay, ODKU key move, REPLACE, I
         assert execute_sql(mut eng, mut sa, "COMMIT", []) is .Ok { .. }
         let r_re = execute_sql(mut eng, mut sa, "SELECT SUM(amt) FROM bi WHERE id IN (1, 2, 3)", [])
         assert r_re is .Rows { rows, .. } && Value.to_text(rows[0][0]) == "60.00"
+    }
+}
+
+test "upsert committed-before-buffered duplicate precedence, mid-tx ADD COLUMN padding, and MODIFY PK to VARCHAR" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_upsert_review_fixes", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        let sb = Session.new(2u64, "default")
+
+        // 1. Committed-before-buffered duplicate precedence on competing PK + UNIQUE matches
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE up_prec (id INT PRIMARY KEY, code VARCHAR(32) UNIQUE, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO up_prec VALUES (1, 'base', 10)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO up_prec VALUES (2, 'fresh', 20), (2, 'base', 99) ON DUPLICATE KEY UPDATE v = VALUES(v)", []) is .Ok { .. }
+        let r_prec = execute_sql(mut eng, mut sa, "SELECT id, code, v FROM up_prec ORDER BY id", [])
+        assert r_prec is .Rows { rows, .. } && rows.len() == 2u64
+        if r_prec is .Rows { rows, .. } {
+            assert rows[0][0] == .Int(1) && rows[0][1] == .Text("base") && rows[0][2] == .Int(99)
+            assert rows[1][0] == .Int(2) && rows[1][1] == .Text("fresh") && rows[1][2] == .Int(20)
+        }
+
+        // 2. Mid-transaction ALTER TABLE ADD COLUMN from another session before ODKU on buffered row
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE up_pad (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO up_pad (id, v) VALUES (1, 10)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sb, "ALTER TABLE up_pad ADD COLUMN extra INT", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO up_pad (id, v) VALUES (1, 20) ON DUPLICATE KEY UPDATE v = VALUES(v)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "COMMIT", []) is .Ok { .. }
+        let r_pad = execute_sql(mut eng, mut sa, "SELECT id, v, extra FROM up_pad WHERE id = 1", [])
+        assert r_pad is .Rows { rows, .. } && rows.len() == 1u64
+        if r_pad is .Rows { rows, .. } {
+            assert rows[0][0] == .Int(1) && rows[0][1] == .Int(20) && rows[0][2] == .Null
+        }
+
+        // 3. ALTER TABLE MODIFY COLUMN INT PK -> VARCHAR(8): distinct text keys '1' and '01' must both insert
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE pk_txt (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "ALTER TABLE pk_txt MODIFY COLUMN id VARCHAR(8) PRIMARY KEY", []) is .Ok { .. }
+        let r_ins = execute_sql(mut eng, mut sa, "INSERT IGNORE INTO pk_txt VALUES ('1', 10), ('01', 20)", [])
+        assert r_ins is .Ok { affected_rows, .. } && affected_rows == 2u64
+        let r_txt = execute_sql(mut eng, mut sa, "SELECT id, v FROM pk_txt ORDER BY id", [])
+        assert r_txt is .Rows { rows, .. } && rows.len() == 2u64
+        if r_txt is .Rows { rows, .. } {
+            assert rows[0][0] == .Text("01") && rows[0][1] == .Int(20)
+            assert rows[1][0] == .Text("1") && rows[1][1] == .Int(10)
+        }
     }
 }

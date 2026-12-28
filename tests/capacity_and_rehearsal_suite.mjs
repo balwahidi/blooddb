@@ -4,6 +4,7 @@
 // verifies exact row counts and exact fixed-point DECIMAL sums (via BigInt).
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { createRequire } from 'node:module';
@@ -15,9 +16,7 @@ const mysql = require('mysql2/promise');
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const BIN = process.env.BLOODDB_BIN || path.resolve(THIS_DIR, '..', 'blooddb');
 const PORT = Number(process.env.BLOODDB_PORT || 3351);
-const WORK_DIR = process.env.BLOODDB_REHEARSAL_DIR || '/tmp/blooddb-capacity-rehearsal';
-const DATA_DIR = path.join(WORK_DIR, 'data');
-const BACKUP_DIR = path.join(WORK_DIR, 'pre-deploy-backup');
+const BASE_DIR = process.env.BLOODDB_REHEARSAL_DIR || os.tmpdir();
 const DB_NAME = 'rehearsal_db';
 const USER = process.env.BLOODDB_USER || 'root';
 const PASSWORD = process.env.BLOODDB_PASSWORD || 'blooddb-rehearsal-secret';
@@ -155,13 +154,18 @@ async function querySnapshotTotals(conn) {
 
 async function run() {
   const suiteStart = performance.now();
-  fs.rmSync(WORK_DIR, { recursive: true, force: true });
+  fs.mkdirSync(BASE_DIR, { recursive: true });
+  const RUN_DIR = fs.mkdtempSync(path.join(BASE_DIR, 'blooddb-capacity-rehearsal-'));
+  const DATA_DIR = path.join(RUN_DIR, 'data');
+  const BACKUP_DIR = path.join(RUN_DIR, 'pre-deploy-backup');
   fs.mkdirSync(DATA_DIR, { recursive: true });
 
-  let srv = await startServer(DATA_DIR);
-  let pool = makePool(12);
+  let srv = null;
+  let pool = null;
 
   try {
+    srv = await startServer(DATA_DIR);
+    pool = makePool(12);
     // ─────────────────────────────────────────────────────────────────────────
     // CHECK 8A: Schema + Single-Statement 20k-Row Bulk INSERT Regression Gate
     // ─────────────────────────────────────────────────────────────────────────
@@ -649,10 +653,14 @@ async function run() {
     };
 
     console.log(JSON.stringify(report, null, 2));
-    await pool.end();
   } finally {
-    await stopServer(srv.proc, 'SIGTERM');
-    fs.rmSync(WORK_DIR, { recursive: true, force: true });
+    if (pool) {
+      await pool.end().catch(() => {});
+    }
+    if (srv) {
+      await stopServer(srv.proc, 'SIGTERM');
+    }
+    fs.rmSync(RUN_DIR, { recursive: true, force: true });
   }
 }
 
