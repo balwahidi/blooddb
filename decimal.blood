@@ -120,6 +120,16 @@ pub fn Decimal.parse(s: str) -> Option<Decimal> {
         idx = idx + 1u64
     }
     if !seen_digit { return .None }
+    // Range-check the coefficient before narrowing to i64: magnitudes above the
+    // sign-specific bound cannot be represented and must fail rather than wrap.
+    if neg {
+        if acc > 9223372036854775808u64 { return .None }
+        if acc == 9223372036854775808u64 {
+            return .Some(Decimal { val: -9223372036854775807 - 1, scale })
+        }
+    } else if acc > 9223372036854775807u64 {
+        return .None
+    }
     let signed: i64 = if neg {
         0 - acc.to_i64()
     } else {

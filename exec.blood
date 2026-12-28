@@ -2645,7 +2645,9 @@ pub fn eval_expr(
             let v = eval_expr(eng, sess, expr, row, params)
             match op {
                 .Not => {
-                    if Value.is_null(v) { .Null } else { .Int(if Value.is_truthy(v) { 0 } else { 1 }) }
+                    if Value.is_null(v) { .Null }
+                    else if v is .Dec(nd) && Decimal.is_overflow(nd) { v }
+                    else { .Int(if Value.is_truthy(v) { 0 } else { 1 }) }
                 }
                 .Neg => {
                     match v {
@@ -2667,16 +2669,20 @@ pub fn eval_expr(
         .Binary { op, left, right } => {
             if op == .And {
                 let lv = eval_expr(eng, sess, left, row, params)
+                if lv is .Dec(ad) && Decimal.is_overflow(ad) { return lv }
                 if !Value.is_null(lv) && !Value.is_truthy(lv) { return .Int(0) }
                 let rv = eval_expr(eng, sess, right, row, params)
+                if rv is .Dec(bd) && Decimal.is_overflow(bd) { return rv }
                 if !Value.is_null(rv) && !Value.is_truthy(rv) { return .Int(0) }
                 if Value.is_null(lv) || Value.is_null(rv) { return .Null }
                 return .Int(1)
             }
             if op == .Or {
                 let lv = eval_expr(eng, sess, left, row, params)
+                if lv is .Dec(ad) && Decimal.is_overflow(ad) { return lv }
                 if !Value.is_null(lv) && Value.is_truthy(lv) { return .Int(1) }
                 let rv = eval_expr(eng, sess, right, row, params)
+                if rv is .Dec(bd) && Decimal.is_overflow(bd) { return rv }
                 if !Value.is_null(rv) && Value.is_truthy(rv) { return .Int(1) }
                 if Value.is_null(lv) || Value.is_null(rv) { return .Null }
                 return .Int(0)
@@ -5198,6 +5204,13 @@ priv fn exec_insert(
 
     let ri: u64 = 0u64
     while ri < raw_rows.len() {
+        // Reject arithmetic-overflow expressions BEFORE any coercion or auto-id
+        // allocation: coercion can launder the sentinel into ordinary data.
+        if row_has_decimal_overflow(raw_rows[ri]) {
+            while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+            if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+            return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+        }
         let full_vals = build_full_insert_row(eng, sess, tcols, cols, raw_rows[ri], mut next_ai, params)
         if validate_decimal_row_vals(full_vals, tcols) is .Some((dec_code, dec_msg)) {
             while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
@@ -5765,7 +5778,15 @@ priv fn exec_update(
         if lim_opt is .Some(lim) { if affected >= lim { break } }
         let er = EvalRow { col_names: cnames.clone(), qual_names: qnames.clone(), vals: lrows[ri].vals.clone() }
         let matched = if where_clause is .Some(w) {
-            Value.is_truthy(eval_expr(eng, sess, w, er, params))
+            let wv = eval_expr(eng, sess, w, er, params)
+            // Overflow in the predicate is an error, never a truth value:
+            // filtering on it would mutate the wrong rows.
+            if wv is .Dec(wd) && Decimal.is_overflow(wd) {
+                while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+            }
+            Value.is_truthy(wv)
         } else { true }
 
         if matched {
@@ -5792,6 +5813,13 @@ priv fn exec_update(
                 while j < tcols.len() {
                     if ascii_to_lower(tcols[j].name) == tk {
                         let v = eval_expr(eng, sess, sets[ai].expr, er, params)
+                        // Reject arithmetic overflow BEFORE coercion launders the
+                        // sentinel into ordinary data for float/text/blob columns.
+                        if v is .Dec(dv) && Decimal.is_overflow(dv) {
+                            while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                            if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                            return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+                        }
                         if sets[ai].expr is .Func { name, args, .. } {
                             if ascii_to_upper(name) == "LAST_INSERT_ID" && args.len() == 1u64 {
                                 let lid_i = Value.as_i64(v) ?? 0
@@ -5898,7 +5926,13 @@ priv fn exec_delete(
         if lim_opt is .Some(lim) { if affected >= lim { break } }
         let er = EvalRow { col_names: cnames.clone(), qual_names: qnames.clone(), vals: lrows[ri].vals.clone() }
         let matched = if where_clause is .Some(w) {
-            Value.is_truthy(eval_expr(eng, sess, w, er, params))
+            let wv = eval_expr(eng, sess, w, er, params)
+            if wv is .Dec(wd) && Decimal.is_overflow(wd) {
+                while sess.tx.ops.len() > del_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+            }
+            Value.is_truthy(wv)
         } else { true }
 
         if matched {
@@ -7798,5 +7832,41 @@ test "checked integer arithmetic overflow and oversized literals" {
         assert r12 is .Rows { rows, .. } && rows[0][0] == .Int(0)
         let r13 = execute_sql(mut eng, mut sa, "SELECT 7 % -1", [])
         assert r13 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+
+        // boundary magnitudes just above signed max must error, never wrap negative
+        let r14 = execute_sql(mut eng, mut sa, "SELECT 9223372036854775808", [])
+        assert r14 is .Err { code: 1690u16, .. }
+        let r15 = execute_sql(mut eng, mut sa, "SELECT 9223372036854775809", [])
+        assert r15 is .Err { code: 1690u16, .. }
+
+        // overflow inside a DML predicate is an error, never a truth value:
+        // filtering on it would mutate the wrong rows
+        assert execute_sql(mut eng, mut sa, "DELETE FROM nums", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO nums VALUES (1, 9223372036854775807), (2, 5)", []) is .Ok { .. }
+        let r16 = execute_sql(mut eng, mut sa, "DELETE FROM nums WHERE NOT (v + 1 < 0)", [])
+        assert r16 is .Err { code: 1690u16, .. }
+        let c16 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM nums", [])
+        assert c16 is .Rows { rows, .. } && rows[0][0] == .Int(2)
+        let r17 = execute_sql(mut eng, mut sa, "UPDATE nums SET v = 0 WHERE v + 1 > 0", [])
+        assert r17 is .Err { code: 1690u16, .. }
+        let c17 = execute_sql(mut eng, mut sa, "SELECT v FROM nums WHERE id = 2", [])
+        assert c17 is .Rows { rows, .. } && rows[0][0] == .Int(5)
+
+        // coercion must not launder overflow into ordinary float/text data
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ftab (id INT PRIMARY KEY, amount DOUBLE)", []) is .Ok { .. }
+        let r18 = execute_sql(mut eng, mut sa, "INSERT INTO ftab VALUES (1, 9223372036854775807 + 1)", [])
+        assert r18 is .Err { code: 1690u16, .. }
+        let c18 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM ftab", [])
+        assert c18 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ftab VALUES (7, 1.5)", []) is .Ok { .. }
+        let r19 = execute_sql(mut eng, mut sa, "UPDATE ftab SET amount = 9223372036854775807 + 1 WHERE id = 7", [])
+        assert r19 is .Err { code: 1690u16, .. }
+
+        // overflow into an AUTO_INCREMENT column must not allocate an id
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE aitab (id BIGINT AUTO_INCREMENT PRIMARY KEY, x INT)", []) is .Ok { .. }
+        let r20 = execute_sql(mut eng, mut sa, "INSERT INTO aitab VALUES (9223372036854775807 + 1, 5)", [])
+        assert r20 is .Err { code: 1690u16, .. }
+        let c20 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM aitab", [])
+        assert c20 is .Rows { rows, .. } && rows[0][0] == .Int(0)
     }
 }
