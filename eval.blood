@@ -320,6 +320,15 @@ priv fn div_exact_i64(v: Value) -> Option<i64> {
 // Arithmetic helper preserving exact Decimal whenever either side is Decimal!
 pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
     if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+    // propagate overflow unconditionally BEFORE any branch: a nested overflow
+    // sentinel (e.g. (1e308 + 1e308) + 0e0) must surface as 1690, never read
+    // as 0 by the float/decimal/int conversions below
+    if lv is .Dec(ld) {
+        if Decimal.is_overflow(ld) { return lv.clone() }
+    }
+    if rv is .Dec(rd) {
+        if Decimal.is_overflow(rd) { return rv.clone() }
+    }
     if (op == .Add || op == .Sub) && lv is .Text(_) && rv is .Int(_) {
         if parse_datetime_epoch(Value.to_text(lv)) is .Some(base) {
             let n = Value.as_i64(rv) ?? 0
