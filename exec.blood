@@ -3069,7 +3069,7 @@ priv fn resolve_fast_order_col(
     projects: [FastProj],
 ) -> Option<u64> {
     if oe is .Lit(lv) {
-        if Value.as_i64(lv) is .Some(ord) {
+        if lv is .Int(ord) {
             if ord >= 1 && ord.to_u64() <= projects.len {
                 return .Some(ord.to_u64() - 1u64)
             }
