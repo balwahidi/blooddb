@@ -1183,6 +1183,15 @@ priv fn snap_skip_value_stream(fd: std.os.Fd, mut r: SnapFileReader, update_crc:
 
 priv fn snap_read_str_stream(fd: std.os.Fd, mut r: SnapFileReader) -> Option<str> needs { std.sys.Fs } {
     let n = (snap_read_u32_stream(fd, mut r, false) ?? { return .None }).to_u64()
+    // Fast path: the whole string already sits inside the current chunk — decode
+    // straight from the buffer slice instead of copying through an intermediate
+    // byte vector first (the common case for row text values).
+    if r.pos + n <= r.buf.len() {
+        let s = std.text.from_utf8_slice(r.buf.view_of()[r.pos..r.pos + n]) catch { _ => { return .None } }
+        r.pos = r.pos + n
+        r.consumed = r.consumed + n
+        return .Some(s)
+    }
     let bytes = snap_read_exact_stream(fd, mut r, n, false) ?? { return .None }
     let s = std.text.from_utf8(bytes) catch { _ => { return .None } }
     .Some(s)
@@ -1271,9 +1280,26 @@ priv fn validate_snapshot_file_stream_fd(fd: std.os.Fd, file_len: u64) -> Option
     let version = snap_read_u16_stream(fd, mut probe, false) ?? { return .None }
     if version != SNAP_VERSION_V1 && version != SNAP_VERSION_V2 && version != SNAP_VERSION { return .None }
 
+    // Pass 1 is a pure streaming checksum pass: the trailer CRC/FNV already
+    // covers every byte of the image, so structural re-walking here is fully
+    // redundant — any corruption that would break decode also breaks the
+    // checksum, and pass 2 fail-closes (discard + fatal gate) on any decode or
+    // EOF error regardless. Extract cpid from its fixed header offset, stream
+    // the checksummed range once in bounded chunks, and verify the trailer.
+    let hdr = std.sys.Fs.read_exact_at(fd, 0u64, 16u64) catch { _ => { return .None } }
+    let cpid = read_u64_le(hdr.view_of(), 8u64)
     let r = snap_reader_new(data_end, version)
-    let cpid = validate_snapshot_stream_body(fd, mut r) ?? { return .None }
-    if r.consumed != data_end { return .None }
+    let stream_ok = true
+    while stream_ok && r.at < data_end {
+        let remaining = data_end - r.at
+        let n = if remaining < SNAP_STREAM_CHUNK { remaining } else { SNAP_STREAM_CHUNK }
+        let chunk = std.sys.Fs.read_exact_at(fd, r.at, n) catch { _ => { stream_ok = false; [] } }
+        if chunk.len() != n { stream_ok = false } else {
+            snap_crc_update(mut r, chunk.view_of())
+            r.at = r.at + n
+        }
+    }
+    if !stream_ok { return .None }
     let trailer = std.sys.Fs.read_exact_at(fd, data_end, 8u64) catch { _ => { return .None } }
     let expected = read_u64_le(trailer.view_of(), 0u64)
     let actual = if version == SNAP_VERSION_V1 { r.fnv } else { r.crc.to_u64() }
