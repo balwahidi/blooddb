@@ -2247,11 +2247,11 @@ priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) ->
                                 while pi < pv.len && seen < rc {
                                     std.sync.Shared.with(pv[pi]) { pg =>
                                         let si: u64 = 0u64
-                                        while si < pg.slots.len() && seen < rc {
-                                            if pg.slots[si].alive {
+                                        while si < pg.lens.len() && seen < rc {
+                                            if pg.alive[si] == 1u8 {
                                                 let rg = if si < pg.gens.len() { pg.gens[si] } else { 0u64 }
                                                 rid_to_idx.insert("${seen}:${rg}", out.len())
-                                                out.push(LiveRow { row_id: seen, row_gen: rg, vals: pg.slots[si].vals.clone() })
+                                                out.push(LiveRow { row_id: seen, row_gen: rg, vals: pg.slot_vals_clone(si) })
                                             }
                                             seen = seen + 1u64
                                             si = si + 1u64
@@ -2291,11 +2291,11 @@ priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) ->
                             }
                             std.sync.Shared.with(pv[pi]) { pg =>
                                 let si: u64 = 0u64
-                                while si < pg.slots.len() && seen < rc {
-                                    if pg.slots[si].alive {
+                                while si < pg.lens.len() && seen < rc {
+                                    if pg.alive[si] == 1u8 {
                                         let rg = if si < pg.gens.len() { pg.gens[si] } else { 0u64 }
                                         rid_to_idx.insert("${seen}:${rg}", out.len())
-                                        out.push(LiveRow { row_id: seen, row_gen: rg, vals: pg.slots[si].vals.clone() })
+                                        out.push(LiveRow { row_id: seen, row_gen: rg, vals: pg.slot_vals_clone(si) })
                                     }
                                     seen = seen + 1u64
                                     si = si + 1u64
@@ -3509,9 +3509,9 @@ priv fn try_fast_group_select(
                     while pi < pv.len && seen < rc_fast && !bail {
                         std.sync.Shared.with(pv[pi]) { pg =>
                             let si: u64 = 0u64
-                            while si < pg.slots.len() && seen < rc_fast && !bail {
-                                if pg.slots[si].alive {
-                                    let vals = pg.slots[si].vals.view_of()
+                            while si < pg.lens.len() && seen < rc_fast && !bail {
+                                if pg.alive[si] == 1u8 {
+                                    let vals = pg.flat.view_of()[si * pg.ncols..si * pg.ncols + pg.lens[si].to_u64()]
                                     let row_ok = true
                                     if sel.where_expr is .Some(w) {
                                         if fast_eval_simple_expr(w, t, tbl_k, alias, vals, sess, params) is .Some(wv) {
