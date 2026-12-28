@@ -285,6 +285,13 @@ pub fn int_or_overflow(r: Option<i64>) -> Value {
     .Dec(Decimal.overflow())
 }
 
+// float arithmetic that overflows to non-finite must surface as overflow
+// (MySQL error 1690), not as a corrupt wire rendering of inf/NaN
+priv fn fin_float(r: f64) -> Value {
+    if r != r || r > 1.7976931348623157e308 || r < 0.0 - 1.7976931348623157e308 { return .Dec(Decimal.overflow()) }
+    .Float(r)
+}
+
 // exact i64 value of a DIV operand: ints directly, floats only when they are
 // integral and inside i64 range (round-trip check), anything else declines
 priv fn div_exact_i64(v: Value) -> Option<i64> {
@@ -396,11 +403,16 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
         let a = Value.as_f64(lv) ?? 0.0
         let b = Value.as_f64(rv) ?? 0.0
         return match op {
-            .Add => .Float(a + b),
-            .Sub => .Float(a - b),
-            .Mul => .Float(a * b),
-            .Div => if b == 0.0 { .Null } else { .Float(a / b) },
-            .Mod => if b == 0.0 { .Null } else { .Float(a - (a / b).to_i64().to_f64() * b) },
+            .Add => fin_float(a + b),
+            .Sub => fin_float(a - b),
+            .Mul => fin_float(a * b),
+            .Div => if b == 0.0 { .Null } else { fin_float(a / b) },
+            // quotient magnitudes past i64 range are indeterminate in f64
+            // precision — and would trap the i64 conversion — so yield 0
+            .Mod => if b == 0.0 { .Null } else {
+                let mq = a / b
+                if mq != mq || mq >= 9.0e18 || mq <= 0.0 - 9.0e18 { .Float(0.0) } else { .Float(a - mq.to_i64().to_f64() * b) }
+            },
             _ => .Null,
         }
     }
@@ -844,7 +856,9 @@ pub fn eval_scalar_func(
     if name == "ABS" {
         if args.len >= 1u64 && !Value.is_null(args[0]) {
             match args[0] {
-                .Int(n) => return .Int(if n < 0 { 0 - n } else { n }),
+                // ABS(i64::MIN) cannot negate in i64 — negation traps; MySQL
+                // raises error 1690 (BIGINT value out of range) instead
+                .Int(n) => return int_or_overflow(checked_neg_int(n)),
                 .Dec(d) => return .Dec(Decimal { val: if d.val < 0 { 0 - d.val } else { d.val }, scale: d.scale }),
                 .Float(f) => return .Float(if f < 0.0 { 0.0 - f } else { f }),
                 _ => {}
@@ -854,6 +868,11 @@ pub fn eval_scalar_func(
     }
     if name == "FLOOR" {
         if args.len >= 1u64 && !Value.is_null(args[0]) {
+            // huge or non-finite doubles have no fractional part and cannot
+            // convert to i64 — floor/ceil is the identity for them
+            if args[0] is .Float(f0) {
+                if f0 != f0 || f0 >= 9.223372036854776e18 || f0 <= 0.0 - 9.223372036854776e18 { return .Float(f0) }
+            }
             let f = Value.as_f64(args[0]) ?? 0.0
             let i = f.to_i64()
             return .Int(if f < i.to_f64() { i - 1 } else { i })
@@ -862,6 +881,9 @@ pub fn eval_scalar_func(
     }
     if name == "CEIL" || name == "CEILING" {
         if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if args[0] is .Float(f0) {
+                if f0 != f0 || f0 >= 9.223372036854776e18 || f0 <= 0.0 - 9.223372036854776e18 { return .Float(f0) }
+            }
             let f = Value.as_f64(args[0]) ?? 0.0
             let i = f.to_i64()
             return .Int(if f > i.to_f64() { i + 1 } else { i })
