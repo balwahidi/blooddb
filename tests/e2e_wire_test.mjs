@@ -9,7 +9,9 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const mysql = require('mysql2/promise');
 
-const BIN = process.env.BLOODDB_BIN || '/home/ubuntu/repos/blooddb/blooddb';
+// Resolve the server binary relative to this test file so the suite always
+// exercises the build from the same checkout (override with BLOODDB_BIN).
+const BIN = process.env.BLOODDB_BIN || new URL('../blooddb', import.meta.url).pathname;
 const PORT = Number(process.env.BLOODDB_PORT || 3317);
 const DATA_DIR = process.env.BLOODDB_DATA || '/tmp/blooddb-e2e-test';
 const TEST_USER = process.env.BLOODDB_USER || 'root';
