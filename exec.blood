@@ -3377,7 +3377,16 @@ priv fn fast_eval_simple_expr(
         }
         .Cast { expr, target } => {
             if fast_eval_simple_expr(expr, t, tbl_k, alias, vals, sess, params) is .Some(v) {
-                .Some(coerce_value(v, target))
+                if Value.is_null(v) { return .Some(.Null) }
+                let cv = coerce_value(v, target)
+                // match eval_expr: a decimal CAST result exceeding the declared
+                // precision is the overflow sentinel (surfaced as 1690), not a value
+                if cv is .Dec(d) && !Decimal.is_overflow(d) {
+                    if target is .Decimal { prec, .. } {
+                        if Decimal.exceeds_precision(d, prec) { return .Some(.Dec(Decimal.overflow())) }
+                    }
+                }
+                .Some(cv)
             } else { .None }
         }
         .Func { name, args, .. } => {
