@@ -267,6 +267,25 @@ priv fn take_pending_text(mut sess: Session, key: str) -> Option<str> {
     .None
 }
 
+// WHERE/HAVING/ON predicates have no error channel: an arithmetic overflow
+// yields the decimal sentinel deep inside scan loops that return rows, not
+// Results. Filtering on it would silently drop rows, so filter sites funnel
+// through here: the sentinel is never truthy, and a pending-overflow marker
+// is recorded on the session (same channel as trigger pending state) for the
+// statement-level boundary to surface as error 1690.
+priv fn where_truthy(mut sess: Session, v: Value) -> bool {
+    if v is .Dec(d) && Decimal.is_overflow(d) {
+        sess.user_vars.insert("__where_ovf", .Int(1))
+        return false
+    }
+    Value.is_truthy(v)
+}
+
+priv fn take_where_overflow(mut sess: Session) -> bool {
+    if sess.user_vars.remove("__where_ovf") is .Some(_) { return true }
+    false
+}
+
 priv fn trigger_event_sql_name(event: TriggerEvent) -> str {
     match event {
         .Insert => "INSERT",
@@ -1028,7 +1047,11 @@ pub fn execute_stmt(
         .Describe { table, .. } => exec_show(eng, sess, "COLUMNS", table),
 
         .Select(sel) => {
+            let _ = take_where_overflow(mut sess)
             let sr = exec_select(mut eng, mut sess, sel, params)
+            if take_where_overflow(mut sess) {
+                return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+            }
             if sr is .Rows { rows, .. } {
                 let ri: u64 = 0u64
                 while ri < rows.len() {
@@ -2860,7 +2883,7 @@ priv fn eval_subquery_rows(
     params: [Value],
 ) -> Vec<Vec<Value>> needs { std.sys.Clock } {
     // Evaluate read-only subquery (supports correlated outer columns via outer_row)
-    let (_, rows) = run_select_readonly(eng, sess, sub, outer_row, params)
+    let (_, rows) = run_select_readonly(eng, mut sess.clone(), sub, outer_row, params)
     rows
 }
 
@@ -2920,7 +2943,7 @@ priv fn exec_select(
             }
         }
     }
-    let (cols, jrows) = run_select_joined(eng, sess, sel, EvalRow.empty(), params)
+    let (cols, jrows) = run_select_joined(eng, mut sess, sel, EvalRow.empty(), params)
     sess.tx_current_read = prev_cr
 
     let kept_rows: Vec<Vec<Value>> = []
@@ -3808,7 +3831,7 @@ priv fn try_fast_topk_select(
 
 priv fn try_fast_group_select(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     params: [Value],
 ) -> Option<(Vec<ResultCol>, Vec<JoinedRow>)> needs { std.sys.Clock } {
@@ -3882,7 +3905,7 @@ priv fn try_fast_group_select(
                                     let row_ok = true
                                     if sel.where_expr is .Some(w) {
                                         if fast_eval_simple_expr(w, t, tbl_k, alias, vals, sess, params) is .Some(wv) {
-                                            row_ok = Value.is_truthy(wv)
+                                            row_ok = where_truthy(mut sess, wv)
                                         } else {
                                             bail = true
                                             row_ok = false
@@ -4340,23 +4363,23 @@ priv fn clone_cte_map(src: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>) -> Map<s
 
 priv fn run_select_readonly(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     outer_row: EvalRow,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<Vec<Value>>) needs { std.sys.Clock } {
-    run_select_readonly_scoped(eng, sess, sel, outer_row, Map.new(), params)
+    run_select_readonly_scoped(eng, mut sess, sel, outer_row, Map.new(), params)
 }
 
 priv fn run_select_readonly_scoped(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     outer_row: EvalRow,
     inherited_ctes: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<Vec<Value>>) needs { std.sys.Clock } {
-    let (cols, jrows) = run_select_joined_scoped(eng, sess, sel, outer_row, inherited_ctes, params)
+    let (cols, jrows) = run_select_joined_scoped(eng, mut sess, sel, outer_row, inherited_ctes, params)
     let out: Vec<Vec<Value>> = []
     let i: u64 = 0u64
     while i < jrows.len() {
@@ -4368,17 +4391,17 @@ priv fn run_select_readonly_scoped(
 
 priv fn run_select_joined(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     outer_row: EvalRow,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<JoinedRow>) needs { std.sys.Clock } {
-    run_select_joined_scoped(eng, sess, sel, outer_row, Map.new(), params)
+    run_select_joined_scoped(eng, mut sess, sel, outer_row, Map.new(), params)
 }
 
 priv fn run_select_joined_scoped(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     outer_row: EvalRow,
     inherited_ctes: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
@@ -4393,7 +4416,7 @@ priv fn run_select_joined_scoped(
         }
     }
     if !cte_shadows_from && outer_row.col_names.len() == 0u64 {
-        if try_fast_group_select(eng, sess, sel, params) is .Some(fast_result) {
+        if try_fast_group_select(eng, mut sess, sel, params) is .Some(fast_result) {
             return fast_result
         }
         if try_fast_topk_select(eng, sess, sel, params) is .Some(fast_topk) {
@@ -4406,7 +4429,7 @@ priv fn run_select_joined_scoped(
     let ci: u64 = 0u64
     while ci < sel.ctes.len() {
         let cname = ascii_to_lower(sel.ctes[ci].name)
-        let (ccols, crows) = run_select_readonly_scoped(eng, sess, sel.ctes[ci].query, outer_row, clone_cte_map(cte_map), params)
+        let (ccols, crows) = run_select_readonly_scoped(eng, mut sess, sel.ctes[ci].query, outer_row, clone_cte_map(cte_map), params)
         cte_map.insert(cname, (ccols, crows))
         ci = ci + 1u64
     }
@@ -4432,11 +4455,11 @@ priv fn run_select_joined_scoped(
             }
         }
         if !used_fast {
-            working = eval_table_factor(eng, sess, from_tf, cte_map, outer_row, params)
+            working = eval_table_factor(eng, mut sess, from_tf, cte_map, outer_row, params)
             let ji: u64 = 0u64
             while ji < sel.joins.len() {
                 let jc = sel.joins[ji]
-                let right_rows = eval_table_factor(eng, sess, jc.right, cte_map, outer_row, params)
+                let right_rows = eval_table_factor(eng, mut sess, jc.right, cte_map, outer_row, params)
                 working = exec_join(eng, sess, working, right_rows, jc.kind, jc.on_expr, params)
                 ji = ji + 1u64
             }
@@ -4450,7 +4473,7 @@ priv fn run_select_joined_scoped(
         while i < working.len() {
             if (i & 255u64) == 0u64 && eng.is_snapshot_aborted() { return ([], []) }
             let v = eval_expr(eng, sess, w, working[i].eval_row, params)
-            if Value.is_truthy(v) {
+            if where_truthy(mut sess, v) {
                 filtered.push(working[i].clone())
             }
             i = i + 1u64
@@ -4518,7 +4541,7 @@ priv fn run_select_joined_scoped(
             let pass_having = true
             if sel.having is .Some(hev) {
                 let hv = eval_agg_expr(eng, sess, hev, grp, params)
-                pass_having = Value.is_truthy(hv)
+                pass_having = where_truthy(mut sess, hv)
             }
             if pass_having {
                 let out_vals: Vec<Value> = []
@@ -4682,7 +4705,7 @@ priv fn run_select_joined_scoped(
 
     // 7. UNION / UNION ALL
     if sel.union_next is .Some(next_sel) {
-        let (_, next_rows) = run_select_joined_scoped(eng, sess, next_sel, outer_row, clone_cte_map(cte_map), params)
+        let (_, next_rows) = run_select_joined_scoped(eng, mut sess, next_sel, outer_row, clone_cte_map(cte_map), params)
         let ni: u64 = 0u64
         while ni < next_rows.len() {
             proj_rows.push(next_rows[ni].clone())
@@ -5176,6 +5199,28 @@ priv fn eval_agg_expr(
             if op == .Add || op == .Sub || op == .Mul || op == .Div || op == .Mod {
                 return eval_arith(op, lv, rv)
             }
+            // logical operators keep eval_expr's short-circuit value semantics:
+            // a decisive left side wins even when the right side overflowed
+            if op == .And {
+                if lv is .Dec(ad2) && Decimal.is_overflow(ad2) { return lv }
+                if !Value.is_null(lv) && !Value.is_truthy(lv) { return .Int(0) }
+                if rv is .Dec(bd2) && Decimal.is_overflow(bd2) { return rv }
+                if !Value.is_null(rv) && !Value.is_truthy(rv) { return .Int(0) }
+                if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+                return .Int(1)
+            }
+            if op == .Or {
+                if lv is .Dec(ad3) && Decimal.is_overflow(ad3) { return lv }
+                if !Value.is_null(lv) && Value.is_truthy(lv) { return .Int(1) }
+                if rv is .Dec(bd3) && Decimal.is_overflow(bd3) { return rv }
+                if !Value.is_null(rv) && Value.is_truthy(rv) { return .Int(1) }
+                if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+                return .Int(0)
+            }
+            // overflow propagates through comparisons exactly like eval_expr:
+            // collapsing the sentinel into a boolean here would hide 1690 in HAVING
+            if lv is .Dec(ld) && Decimal.is_overflow(ld) { return lv }
+            if rv is .Dec(rd) && Decimal.is_overflow(rd) { return rv }
             if Value.is_null(lv) || Value.is_null(rv) { return .Null }
             let c = Value.cmp(lv, rv)
             match op {
@@ -5185,8 +5230,6 @@ priv fn eval_agg_expr(
                 .Le => .Int(if c != Ordering.Greater { 1 } else { 0 }),
                 .Gt => .Int(if c == Ordering.Greater { 1 } else { 0 }),
                 .Ge => .Int(if c != Ordering.Less { 1 } else { 0 }),
-                .And => .Int(if Value.is_truthy(lv) && Value.is_truthy(rv) { 1 } else { 0 }),
-                .Or => .Int(if Value.is_truthy(lv) || Value.is_truthy(rv) { 1 } else { 0 }),
                 _ => .Null,
             }
         }
@@ -5271,7 +5314,7 @@ priv fn build_joined_from_live(
 
 priv fn eval_table_factor(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     tf: TableFactor,
     cte_map: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
     outer_row: EvalRow,
@@ -5296,7 +5339,7 @@ priv fn eval_table_factor(
             // Check views
             if eng.dbs.get_view(db_k) is .Some(d) {
                 if d.views.get_view(tbl_k) is .Some(vd) {
-                    let (vcols, vrows) = run_select_readonly(eng, sess, vd.query.clone(), outer_row, params)
+                    let (vcols, vrows) = run_select_readonly(eng, mut sess, vd.query.clone(), outer_row, params)
                     return build_joined_from_result(eff_alias, vcols, vrows)
                 }
             }
@@ -5307,15 +5350,15 @@ priv fn eval_table_factor(
             []
         }
         .Subquery { query, alias } => {
-            let (scols, srows) = run_select_readonly_scoped(eng, sess, query, outer_row, clone_cte_map(cte_map), params)
+            let (scols, srows) = run_select_readonly_scoped(eng, mut sess, query, outer_row, clone_cte_map(cte_map), params)
             let eff_alias = ascii_to_lower(alias)
             build_joined_from_result(eff_alias, scols, srows)
         }
         .Grouped { left, joins } => {
-            let acc = eval_table_factor(eng, sess, left, cte_map, outer_row, params)
+            let acc = eval_table_factor(eng, mut sess, left, cte_map, outer_row, params)
             let ji: u64 = 0u64
             while ji < joins.len() {
-                let r = eval_table_factor(eng, sess, joins[ji].right, cte_map, outer_row, params)
+                let r = eval_table_factor(eng, mut sess, joins[ji].right, cte_map, outer_row, params)
                 acc = exec_join(eng, sess, acc, r, joins[ji].kind, joins[ji].on_expr, params)
                 ji = ji + 1u64
             }
@@ -6010,7 +6053,7 @@ priv fn exec_insert(
     let raw_rows: Vec<Vec<Value>> = []
     let explicit_val_last_id: u64 = 0u64
     if select_src is .Some(sel) {
-        let (_, srows) = run_select_readonly(eng, sess, sel, EvalRow.empty(), params)
+        let (_, srows) = run_select_readonly(eng, mut sess, sel, EvalRow.empty(), params)
         raw_rows = srows
     } else {
         let ri: u64 = 0u64
@@ -7123,7 +7166,11 @@ pub fn exec_select_on_snapshot(
     if snap.snap_eng.is_snapshot_aborted() {
         return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" }
     }
+    let _ = take_where_overflow(mut sess)
     let r = exec_select(mut snap.snap_eng, mut sess, sel, params)
+    if take_where_overflow(mut sess) {
+        return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+    }
     if snap.snap_eng.is_snapshot_aborted() {
         return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" }
     }
@@ -7238,7 +7285,7 @@ test "streaming aggregate fast path plan and exact totals" {
             if eng.dbs.get_view("aggdb") is .Some(d) {
                 if d.tables.get_view("sales") is .Some(t) {
                     assert fast_group_plan(sel, t, "sales", "sales", []) is .Some(_)
-                    assert try_fast_group_select(eng, sess, sel, []) is .Some(_)
+                    assert try_fast_group_select(eng, mut sess, sel, []) is .Some(_)
                 } else { assert false }
             } else { assert false }
         } else { assert false }
@@ -7253,7 +7300,7 @@ test "streaming aggregate fast path plan and exact totals" {
             if eng.dbs.get_view("aggdb") is .Some(d) {
                 if d.tables.get_view("sales") is .Some(t) {
                     assert fast_group_plan(osel, t, "sales", "sales", []) is .Some(_)
-                    if try_fast_group_select(eng, sess, osel, []) is .Some((_, fast_rows)) {
+                    if try_fast_group_select(eng, mut sess, osel, []) is .Some((_, fast_rows)) {
                         assert fast_rows.len() == 2u64
                         assert fast_rows[0].eval_row.vals[0] == .Text("south")
                         assert fast_rows[1].eval_row.vals[0] == .Text("north")
