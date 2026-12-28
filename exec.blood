@@ -4546,6 +4546,22 @@ priv fn try_fast_join_group_flat(
     while oi < sel.order_by.len() {
         let oe = sel.order_by[oi]
         if !(oe.expr is .Col { .. }) { return .None }
+        // unqualified ORDER BY names resolve to output projection aliases first:
+        // if any non-group-key item exposes the same output name, the generic
+        // executor must decide, so decline here
+        if oe.expr is .Col { table, name } {
+            if table.is_empty() {
+                let oname = ascii_to_lower(name)
+                let ai2: u64 = 0u64
+                while ai2 < sel.items.len() {
+                    let it2 = sel.items[ai2]
+                    if it2.expr is .Func { .. } || it2.expr is .Lit(_) {
+                        if ascii_to_lower(select_item_name(it2, ai2)) == oname { return .None }
+                    }
+                    ai2 = ai2 + 1u64
+                }
+            }
+        }
         let oside = join_agg_col_side(oe.expr, lt, ltbl, lalias, rt, rtbl, ralias)
         let ook = if oside is .Some((s3, gc3)) { s3 == 2u64 && gc3 == rkci } else { false }
         if !ook { return .None }
@@ -4636,11 +4652,11 @@ priv fn try_fast_join_group_flat(
 
     // ── build phase: scan right table, assign one dense ordinal per distinct key ──
     let rrc = eng.page_store.row_count(rt.page_table_id)
-    let key_to_ord: Map<Vec<u8>, u64> = Map.new()
+    let key_to_ord: Map<i64, u64> = Map.new()
     let ord_mult: Vec<u64> = Vec.with_capacity(if rrc < 1_000_000u64 { rrc } else { 1_000_000u64 })
+    let ord_key: Vec<i64> = Vec.with_capacity(if rrc < 1_000_000u64 { rrc } else { 1_000_000u64 })
     let nord: u64 = 0u64
     let lrc = eng.page_store.row_count(lt.page_table_id)
-    // pre-size multiplicity vector lazily via push
     let bp = eng.page_store.tables.view_linear()[rt.page_table_id].pages.view_linear()
     let seen_b: u64 = 0u64
     let bail = false
@@ -4648,20 +4664,25 @@ priv fn try_fast_join_group_flat(
     while pi < bp.len && seen_b < rrc && !bail {
         std.sync.Shared.with(bp[pi]) { pg =>
             let si: u64 = 0u64
-            while si < pg.slots.len() && seen_b < rrc {
+            while si < pg.slots.len() && seen_b < rrc && !bail {
                 if pg.slots[si].alive {
                     seen_b = seen_b + 1u64
                     if rkci < pg.slots[si].vals.len() {
                         let kv = pg.slots[si].vals[rkci].clone()
-                        if Value.as_i64(kv) is .Some(kn) {
-                            let kb = int_key_bytes(kn)
-                            if key_to_ord.lookup(kb.clone()) is .Some(existing) {
+                        if kv is .Int(kn) {
+                            if key_to_ord.lookup(kn) is .Some(existing) {
                                 ord_mult[existing] = ord_mult[existing] + 1u64
                             } else {
-                                key_to_ord.insert(move kb, nord)
+                                key_to_ord.insert(kn, nord)
                                 ord_mult.push(1u64)
+                                ord_key.push(kn)
                                 nord = nord + 1u64
                             }
+                        } else if !(kv is .Null) {
+                            // type-shifted stored values (e.g. Dec after ALTER
+                            // TABLE MODIFY) must never be coerced into integer
+                            // keys: bail so the generic join compares exactly
+                            bail = true
                         }
                         // NULL keys never join; skip ordinal
                     }
@@ -4671,10 +4692,15 @@ priv fn try_fast_join_group_flat(
         }
         pi = pi + 1u64
     }
+    if bail { return .None }
 
-    // flat per-ordinal aggregate states: states[ord * naggs + ai]
-    let states = Vec.filled(nord * naggs, move fast_agg_state_new())
-    let touched: Vec<u8> = Vec.filled(nord, move 0u8)
+    // lazy flat aggregate states: group_slot[ord] is the dense slot of the
+    // first probe match (u64 sentinel while unmatched); states are allocated
+    // only for matched ordinals so wide sparse joins carry zero per-key state
+    let sentinel: u64 = 1_844_674_407_370_000_000u64
+    let group_slot: Vec<u64> = Vec.filled(nord, move sentinel)
+    let flat_states: Vec<FastAggState> = []
+    let matched_ord: Vec<u64> = []
 
     // ── probe phase: stream left rows, accumulate in place ──
     let lp = eng.page_store.tables.view_linear()[lt.page_table_id].pages.view_linear()
@@ -4688,13 +4714,24 @@ priv fn try_fast_join_group_flat(
                 if pg.slots[si].alive {
                     seen_l = seen_l + 1u64
                     if lkci < pg.slots[si].vals.len() {
-                        if Value.as_i64(pg.slots[si].vals[lkci].clone()) is .Some(kn) {
-                            let kb = int_key_bytes(kn)
-                            if key_to_ord.lookup(kb) is .Some(ord) {
-                                touched[ord] = 1u8
+                        let pkv = pg.slots[si].vals[lkci].clone()
+                        if pkv is .Int(kn) {
+                            if key_to_ord.lookup(kn) is .Some(ord) {
+                                let slot = group_slot[ord]
+                                if slot == sentinel {
+                                    slot = matched_ord.len()
+                                    group_slot[ord] = slot
+                                    matched_ord.push(ord)
+                                    let zai: u64 = 0u64
+                                    while zai < naggs {
+                                        flat_states.push(fast_agg_state_new())
+                                        zai = zai + 1u64
+                                    }
+                                }
                                 let mult = ord_mult[ord]
                                 let mi: u64 = 0u64
-                                while mi < mult {
+                                while mi < mult && !bail {
+                                    if mult > 1u64 && (mi & 255u64) == 255u64 && eng.is_snapshot_aborted() { bail = true }
                                     let ai: u64 = 0u64
                                     while ai < naggs {
                                         let (akind, acol) = jaggs[ai]
@@ -4703,13 +4740,15 @@ priv fn try_fast_join_group_flat(
                                         } else if acol < pg.slots[si].vals.len() {
                                             pg.slots[si].vals[acol].clone()
                                         } else { .Null }
-                                        let six = ord * naggs + ai
-                                        states[six] = fast_update_agg_direct(states[six].clone(), akind, av)
+                                        let six = slot * naggs + ai
+                                        flat_states[six] = fast_update_agg_direct(flat_states[six].clone(), akind, av)
                                         ai = ai + 1u64
                                     }
                                     mi = mi + 1u64
                                 }
                             }
+                        } else if !(pkv is .Null) {
+                            bail = true
                         }
                     }
                 }
@@ -4720,36 +4759,86 @@ priv fn try_fast_join_group_flat(
     }
     if bail { return .None }
 
-    // ── collect touched ordinals, sort by key, emit only LIMIT+OFFSET window ──
+    // ── collect matched slots, order by key, emit only LIMIT+OFFSET window ──
     let keys_t: Vec<i64> = []
     let ords_t: Vec<u64> = []
-    // recover key value per ordinal: invert the map once
-    let ord_key: Vec<i64> = Vec.filled(nord, move 0)
-    let mkeys = key_to_ord.keys_view()
-    let mk: u64 = 0u64
-    while mk < mkeys.len {
-        let kbv = mkeys[mk]
-        if kbv.len() == 8u64 {
-            let raw = (kbv[0].to_u64() << 56u64) | (kbv[1].to_u64() << 48u64) | (kbv[2].to_u64() << 40u64) | (kbv[3].to_u64() << 32u64) | (kbv[4].to_u64() << 24u64) | (kbv[5].to_u64() << 16u64) | (kbv[6].to_u64() << 8u64) | kbv[7].to_u64()
-            let signed = (raw ^ 0x8000_0000_0000_0000u64).to_i64()
-            if key_to_ord.lookup(kbv) is .Some(o2) {
-                ord_key[o2] = signed
+    let nmatch = matched_ord.len()
+    let win = lim_n + off_n
+    if win <= 4096u64 && win < nmatch / 4u64 && nmatch > 1u64 {
+        // bounded selection: keep only the win best keys instead of sorting all
+        let bk: Vec<i64> = []
+        let bs: Vec<u64> = []
+        let si2: u64 = 0u64
+        while si2 < nmatch {
+            let k2 = ord_key[matched_ord[si2]]
+            let insert = true
+            let pos = 0u64
+            if bk.len() >= win {
+                if desc_ord {
+                    // need the largest keys: must beat the smallest kept (front)
+                    if k2 <= bk[0] { insert = false }
+                } else {
+                    // need the smallest keys: must beat the largest kept (back)
+                    if k2 >= bk[bk.len() - 1u64] { insert = false }
+                }
+            }
+            if insert {
+                bk.push(k2)
+                bs.push(si2)
+                pos = bk.len() - 1u64
+                while pos > 0u64 && bk[pos] < bk[pos - 1u64] {
+                    let tk2 = bk[pos - 1u64]
+                    bk[pos - 1u64] = bk[pos]
+                    bk[pos] = tk2
+                    let ts2 = bs[pos - 1u64]
+                    bs[pos - 1u64] = bs[pos]
+                    bs[pos] = ts2
+                    pos = pos - 1u64
+                }
+                if bk.len() > win {
+                    if desc_ord {
+                        // drop smallest (front)
+                        let di: u64 = 0u64
+                        while di + 1u64 < bk.len() {
+                            bk[di] = bk[di + 1u64]
+                            bs[di] = bs[di + 1u64]
+                            di = di + 1u64
+                        }
+                    }
+                    let _pk = bk.pop() ?? 0
+                    let _ps = bs.pop() ?? 0u64
+                }
+            }
+            si2 = si2 + 1u64
+        }
+        // buffer holds ascending best-win keys; reverse for DESC
+        if desc_ord {
+            let ri: u64 = 0u64
+            let rn = bk.len()
+            while ri < rn / 2u64 {
+                let t3 = bk[ri]
+                bk[ri] = bk[rn - 1u64 - ri]
+                bk[rn - 1u64 - ri] = t3
+                let t4 = bs[ri]
+                bs[ri] = bs[rn - 1u64 - ri]
+                bs[rn - 1u64 - ri] = t4
+                ri = ri + 1u64
             }
         }
-        mk = mk + 1u64
-    }
-    let ti: u64 = 0u64
-    while ti < nord {
-        if touched[ti] == 1u8 {
-            keys_t.push(ord_key[ti])
-            ords_t.push(ti)
+        keys_t = bk
+        ords_t = bs
+    } else {
+        let si3: u64 = 0u64
+        while si3 < nmatch {
+            keys_t.push(ord_key[matched_ord[si3]])
+            ords_t.push(si3)
+            si3 = si3 + 1u64
         }
-        ti = ti + 1u64
+        if keys_t.len() > 1u64 {
+            flat_mergesort(mut keys_t, mut ords_t, 0u64, keys_t.len(), desc_ord)
+        }
     }
     let ntouch = keys_t.len()
-    if ntouch > 1u64 {
-        flat_mergesort(mut keys_t, mut ords_t, 0u64, ntouch, desc_ord)
-    }
 
     // headers
     let cols: Vec<ResultCol> = []
@@ -4765,7 +4854,7 @@ priv fn try_fast_join_group_flat(
     let end_ix = if start_ix + lim_n < ntouch { start_ix + lim_n } else { ntouch }
     let wi = start_ix
     while wi < end_ix {
-        let ord = ords_t[wi]
+        let slot = ords_t[wi]
         let vals_out: Vec<Value> = []
         let names: Vec<str> = []
         let quals: Vec<str> = []
@@ -4774,9 +4863,9 @@ priv fn try_fast_join_group_flat(
             if item_kind[pj3] == 0u64 {
                 let (akind, acol) = jaggs[item_agg_ix[pj3]]
                 let fspec = FastAggSpec { kind: akind, col_idx: if acol == 1_844_674_407_370_000_000u64 { .None } else { .Some(acol) }, arg_expr: .None, item_ix: pj3 }
-                vals_out.push(fast_agg_result(fspec, states[ord * naggs + item_agg_ix[pj3]].clone()))
+                vals_out.push(fast_agg_result(fspec, flat_states[slot * naggs + item_agg_ix[pj3]].clone()))
             } else if item_kind[pj3] == 1u64 {
-                vals_out.push(.Int(ord_key[ord]))
+                vals_out.push(.Int(keys_t[wi]))
             } else {
                 vals_out.push(item_const[pj3].clone())
             }
