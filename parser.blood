@@ -195,6 +195,16 @@ priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
         return .Checkpoint
     }
+    if kw == "BACKUP" {
+        p.advance()
+        p.expect_kw("TO")?
+        let pt = p.peek()
+        if pt.kind != .Str { fail ParseError { msg: "BACKUP TO expects a string path", pos: pt.pos } }
+        let bpath = pt.text
+        p.advance()
+        while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+        return .Backup { path: bpath }
+    }
     if kw == "ROLLBACK" {
         p.advance()
         let _ = p.eat_kw("WORK")

@@ -302,6 +302,7 @@ pub enum Stmt {
     SetTxIsolation { is_global: bool, is_next_only: bool, level: str },
     Commit,
     Checkpoint,
+    Backup { path: str },
     Rollback,
     Savepoint(str),
     RollbackTo(str),

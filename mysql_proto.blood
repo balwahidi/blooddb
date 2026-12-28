@@ -438,6 +438,16 @@ pub fn build_ok_packet(affected: u64, last_id: u64, in_tx: bool, more_results: b
     b
 }
 
+pub fn build_ok_packet_info(affected: u64, last_id: u64, in_tx: bool, more_results: bool, autocommit: bool, info: str) -> std.bytes.Bytes {
+    let b = build_ok_packet(affected, last_id, in_tx, more_results, false, autocommit)
+    // Session-state / human-readable info trailing field: clients read the
+    // remaining packet bytes as the info string.
+    if !info.is_empty() {
+        b.push_str(info)
+    }
+    b
+}
+
 pub fn build_eof_packet(in_tx: bool, more_results: bool, autocommit: bool) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(8u64)
     b.push_byte(0xfeu8)
@@ -1702,8 +1712,8 @@ priv fn queue_exec_result(
     binary: bool,
 ) -> (u8, bool) {
     match res {
-        .Ok { affected_rows, last_insert_id, .. } => {
-            let ok = build_ok_packet(affected_rows, last_insert_id, in_tx, more_results, false, cb.autocommit)
+        .Ok { affected_rows, last_insert_id, info } => {
+            let ok = build_ok_packet_info(affected_rows, last_insert_id, in_tx, more_results, cb.autocommit, info)
             queue_packet(mut cb, seq, ok.view_of())
             (next_seq(seq), false)
         }
