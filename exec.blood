@@ -1606,6 +1606,15 @@ pub fn apply_single_set_var(
 ) -> Result<bool, ExecResult> needs { std.sys.Clock } {
     let empty = EvalRow.empty()
     let v = eval_expr(eng, sess, it.expr, empty, params)
+    // an overflowing expression is an error at assignment time (1690), not a
+    // stored sentinel that only fails later when the variable is read
+    if v is .Dec(svd) && Decimal.is_overflow(svd) {
+        return .Err(.Err {
+            code: 1690u16,
+            sqlstate: "22003",
+            msg: "DECIMAL value is out of range in arithmetic",
+        })
+    }
     let low = ascii_to_lower(it.name)
     if it.is_user {
         sess.user_vars.insert(low, move v)
@@ -2424,6 +2433,10 @@ priv fn try_indexed_scan(
                         }
                         if !(is_text_col && is_num_val) {
                             let lookup_val = coerce_value(val, t.cols[ci].ty)
+                            // an overflow sentinel must never become an index probe key:
+                            // the lookup would silently miss every row, hiding the pending
+                            // 1690. Bail to full evaluation, which surfaces the error.
+                            if lookup_val is .Dec(ovd) && Decimal.is_overflow(ovd) { return .None }
                             if t.lookup_by_col(ci, lookup_val) is .Some(rids) {
                                 let out: Vec<LiveRow> = []
                                 let i: u64 = 0u64
