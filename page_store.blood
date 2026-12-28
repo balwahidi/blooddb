@@ -126,7 +126,7 @@ pub fn RowPage.slot_vlen(pg: RowPage, i: u64) -> u64 {
 priv fn restride_page(mut pg: RowPage, need: u64) {
     if need <= pg.ncols { return }
     let ns = pg.lens.len()
-    if pg.ncols == 0u64 || ns == 0u64 {
+    if ns == 0u64 {
         pg.ncols = need
         return
     }
@@ -1546,6 +1546,24 @@ test "PageStore TRUNCATE and DROP enforce max_retained_bytes atomically with zer
     assert store.drop_table(tid, 5000u64) is .Ok(_)
     assert store.stats().retained_bytes == 0u64
     store.release()
+}
+
+
+test "RowPage dead-slot-first restride keeps slot alignment exact" {
+    let pg = RowPage.empty()
+    pg.push_flat_slot(RowSlot { alive: false, vals: [] })
+    pg.push_flat_slot(RowSlot { alive: false, vals: [] })
+    pg.push_flat_slot(RowSlot { alive: true, vals: [.Int(42), .Text("abc")] })
+    assert !RowPage.slot_alive(pg, 0u64)
+    assert !RowPage.slot_alive(pg, 1u64)
+    assert RowPage.slot_alive(pg, 2u64)
+    let vals = RowPage.slot_vals_clone(pg, 2u64)
+    assert vals.len() == 2u64
+    assert vals[0] == .Int(42)
+    assert vals[1] == .Text("abc")
+    assert RowPage.slot_len(pg) == 3u64
+    assert RowPage.slot_vlen(pg, 0u64) == 0u64
+    assert RowPage.slot_vlen(pg, 2u64) == 2u64
 }
 
 test "choose_page_rows uses smaller pages for wide TEXT/BLOB/JSON schemas" {
