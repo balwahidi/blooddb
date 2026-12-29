@@ -364,9 +364,18 @@ priv fn encode_index_key_compact(vals: [Value]) -> Vec<u8> {
                 out.push_u64_be(n.to_u64() ^ 0x8000_0000_0000_0000u64)
             }
             .Dec(d) => {
+                // must stay byte-identical with encode_index_key: overflow of the
+                // scale-6 normalization falls back to exact canonical text under
+                // tag 6, never to a colliding zero key
                 let norm = Decimal.rescale(d, 6u8)
-                out.push_byte(2u8)
-                out.push_u64_be(norm.val.to_u64() ^ 0x8000_0000_0000_0000u64)
+                if Decimal.is_overflow(norm) {
+                    out.push_byte(6u8)
+                    out.push_str(Value.to_text(.Dec(d)))
+                    out.push_byte(0u8)
+                } else {
+                    out.push_byte(2u8)
+                    out.push_u64_be(norm.val.to_u64() ^ 0x8000_0000_0000_0000u64)
+                }
             }
             .Float(f) => {
                 out.push_byte(3u8)
