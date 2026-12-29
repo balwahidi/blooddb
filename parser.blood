@@ -644,7 +644,7 @@ priv fn Parser.parse_create_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         let dt = p.parse_db_table()?
         let cols = p.parse_index_col_list()?
         while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
-        return .CreateIndex { db: dt.0, table: dt.1, def: IndexDef { name: idx_name, kind: idx_kind, cols } }
+        return .CreateIndex { db: dt.0, table: dt.1, def: IndexDef { name: idx_name, kind: idx_kind, cols, if_not_exists: false } }
     }
     // Triggers / procedures / events: consume gracefully as Noop
     while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
@@ -697,7 +697,10 @@ priv fn Parser.parse_table_element(
     mut checks: Vec<Expr>,
 ) fails { ParseError } {
     let constraint_name = ""
+    let ine_flag = false
     if p.eat_kw("CONSTRAINT") {
+        // MariaDB idempotent-migration extension: ADD CONSTRAINT IF NOT EXISTS
+        if p.eat_if_not_exists() { ine_flag = true }
         if !p.is_kw("PRIMARY") && !p.is_kw("UNIQUE") && !p.is_kw("FOREIGN") && !p.is_kw("CHECK") {
             constraint_name = p.parse_ident()?
         }
@@ -705,42 +708,45 @@ priv fn Parser.parse_table_element(
     if p.eat_kw("PRIMARY") {
         p.expect_kw("KEY")?
         let ic = p.parse_index_col_list()?
-        indexes.push(IndexDef { name: "PRIMARY", kind: .Primary, cols: ic })
+        indexes.push(IndexDef { name: "PRIMARY", kind: .Primary, cols: ic, if_not_exists: false })
         p.skip_index_options()
         return
     }
     if p.eat_kw("UNIQUE") {
         let _ = p.eat_kw("KEY") || p.eat_kw("INDEX")
+        if p.eat_if_not_exists() { ine_flag = true }
         let name = constraint_name
         if p.peek().kind != .LParen {
             name = p.parse_ident()?
         }
         let ic = p.parse_index_col_list()?
         if name.is_empty() && ic.len() > 0u64 { name = ic[0].clone() }
-        indexes.push(IndexDef { name, kind: .Unique, cols: ic })
+        indexes.push(IndexDef { name, kind: .Unique, cols: ic, if_not_exists: ine_flag })
         p.skip_index_options()
         return
     }
     if p.eat_kw("FULLTEXT") {
         let _ = p.eat_kw("KEY") || p.eat_kw("INDEX")
+        if p.eat_if_not_exists() { ine_flag = true }
         let name = constraint_name
         if p.peek().kind != .LParen {
             name = p.parse_ident()?
         }
         let ic = p.parse_index_col_list()?
         if name.is_empty() && ic.len() > 0u64 { name = "ft_${ic[0]}" }
-        indexes.push(IndexDef { name, kind: .Fulltext, cols: ic })
+        indexes.push(IndexDef { name, kind: .Fulltext, cols: ic, if_not_exists: ine_flag })
         p.skip_index_options()
         return
     }
     if p.eat_kw("KEY") || p.eat_kw("INDEX") {
+        if p.eat_if_not_exists() { ine_flag = true }
         let name = constraint_name
         if p.peek().kind != .LParen {
             name = p.parse_ident()?
         }
         let ic = p.parse_index_col_list()?
         if name.is_empty() && ic.len() > 0u64 { name = ic[0].clone() }
-        indexes.push(IndexDef { name, kind: .Normal, cols: ic })
+        indexes.push(IndexDef { name, kind: .Normal, cols: ic, if_not_exists: ine_flag })
         p.skip_index_options()
         return
     }
@@ -780,6 +786,7 @@ priv fn Parser.parse_table_element(
             ref_cols,
             on_delete: on_del,
             on_update: on_upd,
+            if_not_exists: ine_flag,
         })
         return
     }
@@ -1994,4 +2001,9 @@ test "parser handles OLTP SQL" {
 
     let s3 = parse_sql("INSERT INTO invoice_sequences (sequence_name, current_value) VALUES ('global', 1) ON DUPLICATE KEY UPDATE current_value = current_value + 1") catch { e => { assert false; Stmt.Noop } }
     assert s3 is .Insert { .. }
+}
+
+test "alter table add index if not exists parses" {
+    let s = parse_sql("ALTER TABLE t ADD INDEX IF NOT EXISTS i1 (id)") catch { e => { assert false; Stmt.Noop } }
+    assert s is .AlterTable { .. }
 }

@@ -217,6 +217,287 @@ priv fn json_arr_get(doc: str, target_idx: u64) -> Option<str> {
     .None
 }
 
+// ─── JSON containment / typing / mutation helpers ───
+
+priv fn json_kind(raw: str) -> str {
+    let b: [u8] = raw
+    let i = json_skip_ws(b, 0u64)
+    if i >= b.len { return "null" }
+    let c = b[i]
+    if c == 123u8 { return "object" }
+    if c == 91u8 { return "array" }
+    if c == 34u8 { return "string" }
+    if c == 116u8 || c == 102u8 { return "boolean" }
+    if c == 110u8 { return "null" }
+    "number"
+}
+
+// numeric / scalar equality with type-aware comparison (numbers compare
+// numerically, strings byte-exact, literals exact)
+priv fn json_scalar_eq(a_raw: str, b_raw: str) -> bool {
+    let ka = json_kind(a_raw)
+    let kb = json_kind(b_raw)
+    if ka != kb { return false }
+    let at = a_raw.trim()
+    let bt = b_raw.trim()
+    if ka == "string" {
+        match json_unquote_str(at) {
+            .Text(av) => {
+                match json_unquote_str(bt) {
+                    .Text(bv) => return av == bv,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    if ka == "number" {
+        let an = std.num.parse_f64(at) catch { _ => return at == bt }
+        let bn = std.num.parse_f64(bt) catch { _ => return at == bt }
+        return an == bn
+    }
+    at == bt
+}
+
+// iterate array elements / object entries through the skip machinery
+priv fn json_arr_elems(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = raw
+    let i = json_skip_ws(b, 0u64)
+    if i >= b.len || b[i] != 91u8 { return out }
+    i = i + 1u64
+    while i < b.len {
+        i = json_skip_ws(b, i)
+        if i >= b.len || b[i] == 93u8 { break }
+        let vend = json_skip_val(b, i)
+        let vraw = std.text.from_utf8_slice(b[i..vend]) ?? ""
+        out.push(vraw.trim())
+        i = json_skip_ws(b, vend)
+        if i < b.len && b[i] == 44u8 { i = i + 1u64 }
+    }
+    out
+}
+
+priv fn json_obj_entries(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let b: [u8] = raw
+    let i = json_skip_ws(b, 0u64)
+    if i >= b.len || b[i] != 123u8 { return out }
+    i = i + 1u64
+    while i < b.len {
+        i = json_skip_ws(b, i)
+        if i >= b.len || b[i] == 125u8 { break }
+        if b[i] != 34u8 { break }
+        let kend = json_skip_val(b, i)
+        let kraw = std.text.from_utf8_slice(b[i + 1u64..kend - 1u64]) ?? ""
+        i = json_skip_ws(b, kend)
+        if i >= b.len || b[i] != 58u8 { break }
+        i = json_skip_ws(b, i + 1u64)
+        let vend = json_skip_val(b, i)
+        let vraw = std.text.from_utf8_slice(b[i..vend]) ?? ""
+        out.push((kraw, vraw.trim()))
+        i = json_skip_ws(b, vend)
+        if i < b.len && b[i] == 44u8 { i = i + 1u64 }
+    }
+    out
+}
+
+// MySQL JSON_CONTAINS containment semantics: an object candidate is contained
+// when every key exists in target with recursively-contained values; an array
+// candidate when each element is contained in some target element; a scalar
+// when equal to the scalar target or contained in any target array element.
+pub fn json_contains_val(target_raw: str, cand_raw: str) -> bool {
+    let kt = json_kind(target_raw)
+    let kc = json_kind(cand_raw)
+    if kc == "object" {
+        if kt != "object" { return false }
+        let entries = json_obj_entries(cand_raw)
+        let i: u64 = 0u64
+        while i < entries.len() {
+            let (ck, cv) = entries[i]
+            if json_obj_get(target_raw, ck.clone()) is .Some(tv) {
+                if !json_contains_val(tv, cv.clone()) { return false }
+            } else {
+                return false
+            }
+            i = i + 1u64
+        }
+        return true
+    }
+    if kc == "array" {
+        let celems = json_arr_elems(cand_raw)
+        let ci: u64 = 0u64
+        while ci < celems.len() {
+            let found = false
+            if kt == "array" {
+                let telems = json_arr_elems(target_raw)
+                let ti: u64 = 0u64
+                while ti < telems.len() {
+                    if json_contains_val(telems[ti].clone(), celems[ci].clone()) { found = true; break }
+                    ti = ti + 1u64
+                }
+            } else if json_scalar_eq(target_raw, celems[ci].clone()) {
+                found = true
+            }
+            if !found { return false }
+            ci = ci + 1u64
+        }
+        return true
+    }
+    // scalar candidate
+    if kt == "array" {
+        let telems = json_arr_elems(target_raw)
+        let ti: u64 = 0u64
+        while ti < telems.len() {
+            if json_contains_val(telems[ti].clone(), cand_raw) { return true }
+            ti = ti + 1u64
+        }
+        return false
+    }
+    if kt == "object" { return false }
+    json_scalar_eq(target_raw, cand_raw)
+}
+
+// MySQL JSON_TYPE names
+priv fn json_type_name(raw: str) -> Value {
+    let k = json_kind(raw)
+    if k == "object" { return .Text("OBJECT") }
+    if k == "array" { return .Text("ARRAY") }
+    if k == "string" { return .Text("STRING") }
+    if k == "boolean" { return .Text("BOOLEAN") }
+    if k == "null" { return .Null }
+    // number: integer when no fraction/exponent marker, else double
+    let t = raw.trim()
+    if t.contains(".") || t.contains("e") || t.contains("E") { return .Text("DOUBLE") }
+    .Text("INTEGER")
+}
+
+// ─── JSON_SET path mutation ───
+// path segments: (is_index, key-or-empty, index)
+
+priv fn json_parse_path_segs(path: str) -> Option<Vec<(bool, str, u64)>> {
+    let segs: Vec<(bool, str, u64)> = []
+    let p = path.trim()
+    if !p.starts_with("$") { return .None }
+    let pb: [u8] = p
+    let i: u64 = 1u64
+    while i < pb.len {
+        if pb[i] == 46u8 { // '.'
+            i = i + 1u64
+            let start = i
+            while i < pb.len && pb[i] != 46u8 && pb[i] != 91u8 { i = i + 1u64 }
+            let key = std.text.from_utf8_slice(pb[start..i]) ?? ""
+            if key.is_empty() { return .None }
+            segs.push((false, key, 0u64))
+        } else if pb[i] == 91u8 { // '['
+            i = i + 1u64
+            let start = i
+            while i < pb.len && pb[i] != 93u8 { i = i + 1u64 }
+            let idx_s = std.text.from_utf8_slice(pb[start..i]) ?? ""
+            if i < pb.len && pb[i] == 93u8 { i = i + 1u64 }
+            let idx = std.num.parse_u64(idx_s) catch { _ => return .None }
+            segs.push((true, "", idx))
+        } else {
+            return .None
+        }
+    }
+    .Some(move segs)
+}
+
+priv fn json_escape_str(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+}
+
+// re-serialize an object/array from edited entries/elements, compact form
+priv fn json_render_obj(entries: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(123u8)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let (k, v) = entries[i]
+        out.push_byte(34u8)
+        out.push_str(json_escape_str(k))
+        out.push_str("\":")
+        out.push_str(v)
+        i = i + 1u64
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+priv fn json_render_arr(elems: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < elems.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(elems[i].clone())
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+    out.to_str() ?? "[]"
+}
+
+priv fn json_set_rec(node_raw: str, segs: Vec<(bool, str, u64)>, depth: u64, val: str) -> str {
+    if depth >= segs.len() { return val.clone() }
+    let (is_idx, key, idx) = segs[depth]
+    if is_idx {
+        if json_kind(node_raw) != "array" { return node_raw.clone() }
+        let elems = json_arr_elems(node_raw)
+        if idx < elems.len() {
+            let prev_el = elems[idx].clone()
+            elems[idx] = json_set_rec(prev_el, segs.clone(), depth + 1u64, val.clone()).clone()
+            return json_render_arr(elems)
+        }
+        // one past the end extends the array with the new value (final segment only)
+        if idx == elems.len() && depth + 1u64 == segs.len() {
+            elems.push(val.clone())
+            return json_render_arr(elems)
+        }
+        return node_raw.clone()
+    }
+    if json_kind(node_raw) != "object" { return node_raw.clone() }
+    let entries = json_obj_entries(node_raw)
+    let found = false
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].0 == key {
+            let prev_val = entries[i].1.clone()
+            let next_val = json_set_rec(prev_val, segs.clone(), depth + 1u64, val.clone()).clone()
+            entries[i] = (key.clone(), next_val)
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found && depth + 1u64 == segs.len() {
+        // final missing key is inserted; missing intermediate path is a no-op
+        entries.push((key.clone(), val.clone()))
+    }
+    json_render_obj(entries)
+}
+
+// scalar rendering of a SQL value for JSON_SET insertion: strings quoted,
+// numbers bare, null bare; JSON-looking text stays verbatim
+priv fn json_set_operand(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Int(n) => "${n}",
+        .Dec(d) => Decimal.to_str(d),
+        .Float(f) => std.text.show(f),
+        .Text(t) => {
+            let tt = t.trim()
+            let k = json_kind(tt)
+            if (tt.starts_with("{") && k == "object") || (tt.starts_with("[") && k == "array") {
+                return tt
+            }
+            "\"${json_escape_str(t)}\""
+        }
+        .Blob(bb) => "\"${json_escape_str(std.text.from_utf8_slice(bb) ?? "")}\"",
+    }
+}
+
 // ─── Checked integer arithmetic ───
 // i64 overflow in pure-integer SQL arithmetic must never wrap silently:
 // these helpers return .None on overflow and the caller emits the Decimal
@@ -1355,6 +1636,60 @@ pub fn eval_scalar_func(
         }
         return .Null
     }
+    if name == "JSON_TYPE" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            return json_type_name(Value.to_text(args[0]))
+        }
+        return .Null
+    }
+    if name == "JSON_VALUE" {
+        if args.len >= 2u64 && !Value.is_null(args[0]) && !Value.is_null(args[1]) {
+            let extracted = json_extract_path(Value.to_text(args[0]), Value.to_text(args[1]), false)
+            if extracted is .Text(raw) {
+                let k = json_kind(raw)
+                if k == "object" || k == "array" { return .Null }
+                return json_unquote_str(raw)
+            }
+            return .Null
+        }
+        return .Null
+    }
+    if name == "JSON_CONTAINS" {
+        if args.len >= 2u64 {
+            if Value.is_null(args[0]) || Value.is_null(args[1]) { return .Null }
+            let target = Value.to_text(args[0])
+            if args.len >= 3u64 && !Value.is_null(args[2]) {
+                let pathed = json_extract_path(target, Value.to_text(args[2]), false)
+                if pathed is .Text(raw) {
+                    target = raw
+                } else {
+                    return .Null
+                }
+            }
+            return .Int(if json_contains_val(target, Value.to_text(args[1])) { 1 } else { 0 })
+        }
+        return .Null
+    }
+    if name == "JSON_SET" {
+        if args.len >= 3u64 && !Value.is_null(args[0]) {
+            let doc = Value.to_text(args[0]).trim()
+            let pi: u64 = 1u64
+            while pi + 1u64 < args.len {
+                if Value.is_null(args[pi]) { return .Null }
+                if json_parse_path_segs(Value.to_text(args[pi])) is .Some(segs) {
+                    if !segs.is_empty() {
+                        doc = json_set_rec(doc, segs.clone(), 0u64, json_set_operand(args[pi + 1u64].clone())).clone()
+                    }
+                } else {
+                    return .Null
+                }
+                pi = pi + 2u64
+            }
+            return .Text(doc)
+        }
+        return .Null
+    }
+
     if name == "LAST_INSERT_ID" {
         if args.len > 0u64 { return args[0].clone() }
         return .Int(sess.last_insert_id.to_i64())

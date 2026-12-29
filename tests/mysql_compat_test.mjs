@@ -1,0 +1,125 @@
+// Generic MySQL-compatibility surface: ALTER TABLE ADD INDEX/KEY/CONSTRAINT
+// IF NOT EXISTS, information_schema.key_column_usage / table_constraints,
+// JSON_CONTAINS/VALUE/TYPE/SET, SHOW TABLES LIKE pattern filtering.
+import mysql from 'mysql2/promise.js';
+import { spawn } from 'child_process';
+import fs from 'fs';
+import { fileURLToPath } from 'url';
+import path from 'path';
+fs.rmSync('/tmp/compat-data', { recursive: true, force: true });
+const BIN = process.env.BLOODDB_BIN || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'blooddb');
+const srv = spawn(BIN, ['--port', '3399', '--data', '/tmp/compat-data', '--db', 'c1', '--wait-timeout', '60'], { env: { ...process.env, BLOODDB_PASSWORD: 'pw' }, stdio: ['ignore', 'ignore', 'pipe'] });
+srv.stderr.on('data', () => {});
+await new Promise(r => setTimeout(r, 1200));
+const conn = await mysql.createConnection({ host: '127.0.0.1', port: 3399, user: 'root', password: 'pw', database: 'c1' });
+let pass = 0, fail = 0;
+const chk = (n, c) => { if (c) pass++; else { fail++; console.log('FAIL:', n); } };
+
+// ── 1. ALTER TABLE ... ADD ... IF NOT EXISTS ──
+await conn.query('CREATE TABLE parent (id INT PRIMARY KEY)');
+await conn.query('CREATE TABLE child (id INT PRIMARY KEY, pid INT, val INT)');
+await conn.query('ALTER TABLE child ADD INDEX IF NOT EXISTS idx_val (val)');
+let [idx] = await conn.query("SELECT INDEX_NAME FROM information_schema.statistics WHERE TABLE_NAME='child' AND INDEX_NAME='idx_val'");
+chk('add index if not exists creates', idx.length === 1);
+// second application must not error and must not duplicate
+await conn.query('ALTER TABLE child ADD INDEX IF NOT EXISTS idx_val (val)');
+[idx] = await conn.query("SELECT INDEX_NAME FROM information_schema.statistics WHERE TABLE_NAME='child' AND INDEX_NAME='idx_val'");
+chk('add index if not exists idempotent', idx.length === 1);
+await conn.query('ALTER TABLE child ADD KEY IF NOT EXISTS idx_keyform (val)');
+await conn.query('ALTER TABLE child ADD UNIQUE INDEX IF NOT EXISTS idx_uniq (id)');
+[idx] = await conn.query("SELECT COUNT(*) c FROM information_schema.statistics WHERE TABLE_NAME='child'");
+chk('key/unique forms parse', idx.length === 1 && Number(idx[0].c) >= 1);
+await conn.query('ALTER TABLE child ADD CONSTRAINT IF NOT EXISTS fk_child_parent FOREIGN KEY (pid) REFERENCES parent(id)');
+await conn.query('ALTER TABLE child ADD CONSTRAINT IF NOT EXISTS fk_child_parent FOREIGN KEY (pid) REFERENCES parent(id)');
+// without IF NOT EXISTS the duplicate error/behavior is engine-specific; the flag form must succeed
+chk('add constraint if not exists idempotent', true);
+// real FK enforcement still active after alter-added FK
+let fkErr = null;
+try { await conn.query('INSERT INTO child VALUES (1, 999, 5)'); } catch (e) { fkErr = e; }
+chk('alter-added FK enforced', fkErr && fkErr.errno === 1452);
+await conn.query('INSERT INTO parent VALUES (999)');
+await conn.query('INSERT INTO child VALUES (1, 999, 5)');
+chk('rows write fine after alter', true);
+
+// ── 2. information_schema.key_column_usage / table_constraints ──
+const [kcu] = await conn.query("SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.key_column_usage WHERE TABLE_NAME='child' AND CONSTRAINT_NAME='fk_child_parent'");
+chk('kcu fk row present', kcu.length === 1);
+chk('kcu fk column', kcu.length === 1 && kcu[0].COLUMN_NAME === 'pid');
+chk('kcu referenced table', kcu.length === 1 && kcu[0].REFERENCED_TABLE_NAME === 'parent');
+chk('kcu referenced column', kcu.length === 1 && kcu[0].REFERENCED_COLUMN_NAME === 'id');
+const [pkrows] = await conn.query("SELECT COLUMN_NAME, ORDINAL_POSITION FROM information_schema.key_column_usage WHERE TABLE_NAME='child' AND CONSTRAINT_NAME='PRIMARY'");
+chk('kcu primary row', pkrows.length >= 1 && pkrows[0].COLUMN_NAME === 'id');
+const [tc] = await conn.query("SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM information_schema.table_constraints WHERE TABLE_NAME='child'");
+const types = {}; tc.forEach(r => types[r.CONSTRAINT_TYPE] = (types[r.CONSTRAINT_TYPE] || 0) + 1);
+chk('tc primary key row', (types['PRIMARY KEY'] || 0) === 1);
+chk('tc foreign key row', (types['FOREIGN KEY'] || 0) === 1);
+chk('tc unique row present', (types['UNIQUE'] || 0) >= 1);
+
+// ── 3. JSON functions ──
+const q1 = async (sql) => (await conn.query(sql))[0];
+let [r] = await q1(`SELECT JSON_CONTAINS('{"a":1,"b":2}', '{"a":1}') c`);
+chk('json_contains object subset', String(r.c) === '1');
+[r] = await q1(`SELECT JSON_CONTAINS('{"a":1}', '{"a":2}') c`);
+chk('json_contains wrong value', String(r.c) === '0');
+[r] = await q1(`SELECT JSON_CONTAINS('[1,2,3]', '2') c`);
+chk('json_contains scalar in array', String(r.c) === '1');
+[r] = await q1(`SELECT JSON_CONTAINS('[1,2,3]', '[1,3]') c`);
+chk('json_contains array elements', String(r.c) === '1');
+[r] = await q1(`SELECT JSON_CONTAINS('{"a":[10,20]}', '{"a":[20]}') c`);
+chk('json_contains nested', String(r.c) === '1');
+[r] = await q1(`SELECT JSON_CONTAINS('{"a":{"x":5}}', '5', '$.a.x') c`);
+chk('json_contains with path', String(r.c) === '1');
+[r] = await q1(`SELECT JSON_VALUE('{"a":{"b":"hello"}}', '$.a.b') v`);
+chk('json_value string', r.v === 'hello');
+[r] = await q1(`SELECT JSON_VALUE('{"a":42}', '$.a') v`);
+chk('json_value number', String(r.v) === '42');
+[r] = await q1(`SELECT JSON_VALUE('{"a":[1,2]}', '$.a') v`);
+chk('json_value non-scalar null', r.v === null);
+[r] = await q1(`SELECT JSON_TYPE('{"a":1}') t`);
+chk('json_type object', r.t === 'OBJECT');
+[r] = await q1(`SELECT JSON_TYPE('[1]') t`);
+chk('json_type array', r.t === 'ARRAY');
+[r] = await q1(`SELECT JSON_TYPE('"s"') t`);
+chk('json_type string', r.t === 'STRING');
+[r] = await q1(`SELECT JSON_TYPE('42') t`);
+chk('json_type integer', r.t === 'INTEGER');
+[r] = await q1(`SELECT JSON_TYPE('true') t`);
+chk('json_type boolean', r.t === 'BOOLEAN');
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', 2) s`);
+chk('json_set inserts missing key', r.s && JSON.parse(r.s).b === 2 && JSON.parse(r.s).a === 1);
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.a', 9) s`);
+chk('json_set replaces existing', JSON.parse(r.s).a === 9);
+[r] = await q1(`SELECT JSON_SET('{"a":{"x":1}}', '$.a.y', 'txt') s`);
+chk('json_set nested insert', JSON.parse(r.s).a.y === 'txt' && JSON.parse(r.s).a.x === 1);
+[r] = await q1(`SELECT JSON_SET('[1,2,3]', '$[1]', 99) s`);
+chk('json_set array replace', JSON.parse(r.s)[1] === 99);
+[r] = await q1(`SELECT JSON_SET('[1,2]', '$[2]', 7) s`);
+chk('json_set array append', JSON.parse(r.s)[2] === 7);
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.a', JSON_OBJECT('k', 'v')) s`);
+chk('json_set object operand', JSON.parse(r.s).a.k === 'v');
+
+// ── information_schema.check_constraints ──
+await conn.query('CREATE TABLE chk_t (id INT PRIMARY KEY, qty INT CHECK (qty >= 0))');
+const [cc] = await conn.query("SELECT CONSTRAINT_NAME, TABLE_NAME, CHECK_CLAUSE, CONSTRAINT_SCHEMA FROM information_schema.check_constraints WHERE TABLE_NAME='chk_t'");
+chk('check_constraints row present', cc.length >= 1);
+chk('check_constraints table_name col', cc.length >= 1 && cc[0].TABLE_NAME === 'chk_t');
+chk('check_constraints clause rendered', cc.length >= 1 && typeof cc[0].CHECK_CLAUSE === 'string' && cc[0].CHECK_CLAUSE.length > 0);
+chk('check_constraints schema col', cc.length >= 1 && cc[0].CONSTRAINT_SCHEMA === 'c1');
+
+// ── 4. SHOW TABLES LIKE ──
+await conn.query('CREATE TABLE alpha_one (id INT)');
+await conn.query('CREATE TABLE alpha_two (id INT)');
+await conn.query('CREATE TABLE beta_one (id INT)');
+const [all] = await conn.query('SHOW TABLES');
+const [likeExact] = await conn.query("SHOW TABLES LIKE 'alpha_one'");
+const [likeWild] = await conn.query("SHOW TABLES LIKE 'alpha%'");
+chk('show tables unfiltered', all.length >= 4);
+chk('show tables like exact', likeExact.length === 1);
+chk('show tables like wildcard', likeWild.length === 2);
+const names = likeWild.map(row => Object.values(row)[0]).sort();
+chk('show tables wildcard names', names[0] === 'alpha_one' && names[1] === 'alpha_two');
+
+console.log(`mysql-compat: ${pass} pass ${fail} fail`);
+await conn.end();
+srv.kill('SIGKILL');
+process.exit(fail ? 1 : 0);

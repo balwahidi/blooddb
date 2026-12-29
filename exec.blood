@@ -617,7 +617,7 @@ pub fn execute_stmt(
                             if cidx < st.cols.len() { ft_cols.push(st.cols[cidx].name.clone()) }
                             ci = ci + 1u64
                         }
-                        src_idxs.push(IndexDef { name: st.fulltext[fi].name.clone(), kind: .Fulltext, cols: ft_cols })
+                        src_idxs.push(IndexDef { name: st.fulltext[fi].name.clone(), kind: .Fulltext, cols: ft_cols, if_not_exists: false })
                         fi = fi + 1u64
                     }
                     src_fks = st.foreign_keys.clone()
@@ -956,10 +956,38 @@ pub fn execute_stmt(
                                 }
                             }
                             .AddIndex(idef) => {
-                                add_index_to_table(mut t, eng.page_store, idef.clone())
+                                // MariaDB idempotent migration extension: skip when an
+                                // index of the same name is already present
+                                let dup_idx = false
+                                if idef.if_not_exists {
+                                    let di: u64 = 0u64
+                                    while di < t.indexes.len() {
+                                        if ascii_to_lower(t.indexes[di].def.name) == ascii_to_lower(idef.name) {
+                                            dup_idx = true
+                                            break
+                                        }
+                                        di = di + 1u64
+                                    }
+                                }
+                                if !dup_idx {
+                                    add_index_to_table(mut t, eng.page_store, idef.clone())
+                                }
                             }
                             .AddForeignKey(fk) => {
-                                t.foreign_keys.push(fk.clone())
+                                let dup_fk = false
+                                if fk.if_not_exists && !fk.name.is_empty() {
+                                    let df: u64 = 0u64
+                                    while df < t.foreign_keys.len() {
+                                        if ascii_to_lower(t.foreign_keys[df].name) == ascii_to_lower(fk.name) {
+                                            dup_fk = true
+                                            break
+                                        }
+                                        df = df + 1u64
+                                    }
+                                }
+                                if !dup_fk {
+                                    t.foreign_keys.push(fk.clone())
+                                }
                             }
                             .AddCheck(cexpr) => {
                                 t.checks.push(cexpr.clone())
@@ -9302,6 +9330,77 @@ priv fn pad_empty_outer_join(
     .None
 }
 
+// Best-effort SQL rendering of a check-constraint expression for
+// information_schema.check_constraints — covers the common comparison,
+// boolean, null-test, range and list shapes; anything else degrades to a
+// generic placeholder rather than failing the introspection query.
+priv fn expr_to_sql(e: Expr) -> str {
+    match e {
+        .Lit(v) => {
+            match v {
+                .Null => "NULL",
+                .Int(n) => "${n}",
+                .Dec(d) => Decimal.to_str(d),
+                .Float(f) => std.text.show(f),
+                .Text(t) => "'${t.replace("'", "''")}'",
+                .Blob(_) => "x''",
+            }
+        }
+        .Col { table, name } => if table.is_empty() { "`${name}`" } else { "`${table}`.`${name}`" },
+        .Binary { op, left, right } => {
+            let opname = match op {
+                .Add => "+",
+                .Sub => "-",
+                .Mul => "*",
+                .Div => "/",
+                .IntDiv => "DIV",
+                .Mod => "%",
+                .Eq => "=",
+                .Neq => "<>",
+                .NullSafeEq => "<=>",
+                .Lt => "<",
+                .Le => "<=",
+                .Gt => ">",
+                .Ge => ">=",
+                .And => "AND",
+                .Or => "OR",
+                .Xor => "XOR",
+                .BitAnd => "&",
+                .BitOr => "|",
+                .BitXor => "^",
+                _ => "?",
+            }
+            "(${expr_to_sql(left)} ${opname} ${expr_to_sql(right)})"
+        }
+        .Unary { op, expr } => "(${if op == .Neg { "-" } else { "NOT " }}${expr_to_sql(expr)})",
+        .IsNull { expr, negated } => "(${expr_to_sql(expr)} IS ${if negated { "NOT " } else { "" }}NULL)",
+        .Between { expr, lo, hi, negated } => "(${expr_to_sql(expr)} ${if negated { "NOT " } else { "" }}BETWEEN ${expr_to_sql(lo)} AND ${expr_to_sql(hi)})",
+        .InList { expr, list, negated } => {
+            let parts = ""
+            let i: u64 = 0u64
+            while i < list.len() {
+                if i > 0u64 { parts = "${parts}," }
+                parts = "${parts}${expr_to_sql(list[i].clone())}"
+                i = i + 1u64
+            }
+            "(${expr_to_sql(expr)} ${if negated { "NOT " } else { "" }}IN (${parts}))"
+        }
+        .Func { name, args, .. } => {
+            let parts = ""
+            let i: u64 = 0u64
+            while i < args.len() {
+                if i > 0u64 { parts = "${parts}," }
+                parts = "${parts}${expr_to_sql(args[i].clone())}"
+                i = i + 1u64
+            }
+            "${name}(${parts})"
+        }
+        .Like { expr, pattern, negated, .. } => "(${expr_to_sql(expr)} ${if negated { "NOT " } else { "" }}LIKE ${expr_to_sql(pattern)})",
+        .Cast { expr, .. } => expr_to_sql(expr),
+        _ => "(1)",
+    }
+}
+
 // ─── Virtual information_schema ───────────────────────────────────────────────
 
 priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Vec<ResultCol>, ShapedRows) {
@@ -9433,6 +9532,197 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
                                 ci = ci + 1u64
                             }
                             ii = ii + 1u64
+                        }
+                    }
+                    ti = ti + 1u64
+                }
+            }
+            di = di + 1u64
+        }
+        return (cols.clone(), build_joined_from_result(eff_alias, cols, rows))
+    }
+    if tbl_k == "check_constraints" {
+        let cols: Vec<ResultCol> = [
+            ResultCol { name: "CONSTRAINT_CATALOG", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "CONSTRAINT_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "TABLE_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "CONSTRAINT_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "CHECK_CLAUSE", table: eff_alias.clone(), col_type: .Varchar },
+        ]
+        let rows: Vec<Vec<Value>> = []
+        let db_names = eng.dbs.keys_view()
+        let di: u64 = 0u64
+        while di < db_names.len {
+            let dname = db_names[di].clone()
+            if dname == "__blooddb_meta" { di = di + 1u64; continue }
+            if eng.dbs.get_view(dname) is .Some(d) {
+                let tnames = d.tables.keys_view()
+                let ti: u64 = 0u64
+                while ti < tnames.len {
+                    let tname = tnames[ti].clone()
+                    if d.tables.get_view(tname) is .Some(t) {
+                        // table-level checks, then column-level checks in ordinal order
+                        let ki: u64 = 0u64
+                        while ki < t.checks.len() {
+                            rows.push([
+                                .Text("def"),
+                                .Text(dname.clone()),
+                                .Text(tname.clone()),
+                                .Text("${tname}_chk_${ki + 1u64}"),
+                                .Text(expr_to_sql(t.checks[ki].clone())),
+                            ])
+                            ki = ki + 1u64
+                        }
+                        let ci: u64 = 0u64
+                        let ccount = t.checks.len()
+                        while ci < t.cols.len() {
+                            if t.cols[ci].check_expr is .Some(ce) {
+                                ccount = ccount + 1u64
+                                rows.push([
+                                    .Text("def"),
+                                    .Text(dname.clone()),
+                                    .Text(tname.clone()),
+                                    .Text("${tname}_chk_${ccount}"),
+                                    .Text(expr_to_sql(ce.clone())),
+                                ])
+                            }
+                            ci = ci + 1u64
+                        }
+                    }
+                    ti = ti + 1u64
+                }
+            }
+            di = di + 1u64
+        }
+        return (cols.clone(), build_joined_from_result(eff_alias, cols, rows))
+    }
+    if tbl_k == "key_column_usage" {
+        let cols: Vec<ResultCol> = [
+            ResultCol { name: "CONSTRAINT_CATALOG", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "CONSTRAINT_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "CONSTRAINT_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "TABLE_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "TABLE_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "COLUMN_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "ORDINAL_POSITION", table: eff_alias.clone(), col_type: .Int },
+            ResultCol { name: "POSITION_IN_UNIQUE_CONSTRAINT", table: eff_alias.clone(), col_type: .Int },
+            ResultCol { name: "REFERENCED_TABLE_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "REFERENCED_TABLE_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "REFERENCED_COLUMN_NAME", table: eff_alias.clone(), col_type: .Varchar },
+        ]
+        let rows: Vec<Vec<Value>> = []
+        let db_names = eng.dbs.keys_view()
+        let di: u64 = 0u64
+        while di < db_names.len {
+            let dname = db_names[di].clone()
+            if dname == "__blooddb_meta" { di = di + 1u64; continue }
+            if eng.dbs.get_view(dname) is .Some(d) {
+                let tnames = d.tables.keys_view()
+                let ti: u64 = 0u64
+                while ti < tnames.len {
+                    let tname = tnames[ti].clone()
+                    if d.tables.get_view(tname) is .Some(t) {
+                        // PRIMARY KEY and UNIQUE index columns
+                        let ii: u64 = 0u64
+                        while ii < t.indexes.len() {
+                            let idx = t.indexes[ii]
+                            if idx.def.kind == .Primary || idx.def.kind == .Unique {
+                                let cname = if idx.def.kind == .Primary { "PRIMARY" } else { idx.def.name.clone() }
+                                let ci: u64 = 0u64
+                                while ci < idx.def.cols.len() {
+                                    rows.push([
+                                        .Text("def"),
+                                        .Text(dname.clone()),
+                                        .Text(cname.clone()),
+                                        .Text(dname.clone()),
+                                        .Text(tname.clone()),
+                                        .Text(idx.def.cols[ci].clone()),
+                                        .Int((ci + 1u64).to_i64()),
+                                        .Null,
+                                        .Null,
+                                        .Null,
+                                        .Null,
+                                    ])
+                                    ci = ci + 1u64
+                                }
+                            }
+                            ii = ii + 1u64
+                        }
+                        // FOREIGN KEY columns
+                        let fi: u64 = 0u64
+                        while fi < t.foreign_keys.len() {
+                            let fk = t.foreign_keys[fi]
+                            let fkname = if fk.name.is_empty() { "${tname}_ibfk_${fi + 1u64}" } else { fk.name.clone() }
+                            let ci: u64 = 0u64
+                            while ci < fk.cols.len() {
+                                let rcname: Value = if ci < fk.ref_cols.len() { .Text(fk.ref_cols[ci].clone()) } else { .Null }
+                                rows.push([
+                                    .Text("def"),
+                                    .Text(dname.clone()),
+                                    .Text(fkname.clone()),
+                                    .Text(dname.clone()),
+                                    .Text(tname.clone()),
+                                    .Text(fk.cols[ci].clone()),
+                                    .Int((ci + 1u64).to_i64()),
+                                    .Int((ci + 1u64).to_i64()),
+                                    .Text(dname.clone()),
+                                    .Text(fk.ref_table.clone()),
+                                    rcname,
+                                ])
+                                ci = ci + 1u64
+                            }
+                            fi = fi + 1u64
+                        }
+                    }
+                    ti = ti + 1u64
+                }
+            }
+            di = di + 1u64
+        }
+        return (cols.clone(), build_joined_from_result(eff_alias, cols, rows))
+    }
+    if tbl_k == "table_constraints" {
+        let cols: Vec<ResultCol> = [
+            ResultCol { name: "CONSTRAINT_CATALOG", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "CONSTRAINT_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "CONSTRAINT_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "TABLE_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "TABLE_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "CONSTRAINT_TYPE", table: eff_alias.clone(), col_type: .Varchar },
+        ]
+        let rows: Vec<Vec<Value>> = []
+        let db_names = eng.dbs.keys_view()
+        let di: u64 = 0u64
+        while di < db_names.len {
+            let dname = db_names[di].clone()
+            if dname == "__blooddb_meta" { di = di + 1u64; continue }
+            if eng.dbs.get_view(dname) is .Some(d) {
+                let tnames = d.tables.keys_view()
+                let ti: u64 = 0u64
+                while ti < tnames.len {
+                    let tname = tnames[ti].clone()
+                    if d.tables.get_view(tname) is .Some(t) {
+                        let ii: u64 = 0u64
+                        while ii < t.indexes.len() {
+                            let idx = t.indexes[ii]
+                            if idx.def.kind == .Primary {
+                                rows.push([.Text("def"), .Text(dname.clone()), .Text("PRIMARY"), .Text(dname.clone()), .Text(tname.clone()), .Text("PRIMARY KEY")])
+                            } else if idx.def.kind == .Unique {
+                                rows.push([.Text("def"), .Text(dname.clone()), .Text(idx.def.name.clone()), .Text(dname.clone()), .Text(tname.clone()), .Text("UNIQUE")])
+                            }
+                            ii = ii + 1u64
+                        }
+                        let fi: u64 = 0u64
+                        while fi < t.foreign_keys.len() {
+                            let fk = t.foreign_keys[fi]
+                            let fkname = if fk.name.is_empty() { "${tname}_ibfk_${fi + 1u64}" } else { fk.name.clone() }
+                            rows.push([.Text("def"), .Text(dname.clone()), .Text(fkname), .Text(dname.clone()), .Text(tname.clone()), .Text("FOREIGN KEY")])
+                            fi = fi + 1u64
+                        }
+                        let ki: u64 = 0u64
+                        while ki < t.checks.len() {
+                            rows.push([.Text("def"), .Text(dname.clone()), .Text("${tname}_chk_${ki + 1u64}"), .Text(dname.clone()), .Text(tname.clone()), .Text("CHECK")])
+                            ki = ki + 1u64
                         }
                     }
                     ti = ti + 1u64
@@ -9657,7 +9947,12 @@ priv fn exec_show(eng: Engine, sess: Session, what: str, target: str, like_pat: 
         if eng.dbs.get_view(sess.current_db) is .Some(d) {
             let keys = d.tables.keys_view()
             let i: u64 = 0u64
-            while i < keys.len { rows.push([.Text(keys[i].clone())]); i = i + 1u64 }
+            while i < keys.len {
+                if show_name_matches(keys[i].clone(), like_pat) {
+                    rows.push([.Text(keys[i].clone())])
+                }
+                i = i + 1u64
+            }
         }
         return .Rows { cols: [ResultCol { name: "Tables_in_${sess.current_db}", table: "", col_type: .Varchar }], rows }
     }
