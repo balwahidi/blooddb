@@ -124,6 +124,34 @@ const [r8] = await conn.query('SELECT k FROM mc_o WHERE EXISTS (SELECT 1 FROM t2
 chk('mixed-case alias exact result', r8.length === 1 && Number(r8[0].k) === 2);
 chk('mixed-case alias fast (decorrelated)', Date.now() - t8 < 100);
 
+
+// float probe on an indexed decimal column must not miss exact-f64 matches
+await conn.query('CREATE TABLE df1 (id INT PRIMARY KEY, dc DECIMAL(10,2), KEY ix_dc (dc))');
+await conn.query("INSERT INTO df1 VALUES (1, 1.50), (2, 2.25)");
+const [rf1] = await conn.query('SELECT id FROM df1 WHERE dc = CAST(1.5 AS DOUBLE) ORDER BY id');
+chk('float probe finds decimal row', rf1.length === 1 && Number(rf1[0].id) === 1);
+await conn.query("INSERT INTO df1 VALUES (3, 2.00)");
+const [rf2] = await conn.query('SELECT id FROM df1 WHERE dc = 2 ORDER BY id');
+chk('int probe finds integral decimal row', rf2.length === 1 && Number(rf2[0].id) === 3);
+const [rf3] = await conn.query('SELECT COUNT(*) c FROM df1 WHERE dc = CAST(2.25 AS DOUBLE)');
+chk('float probe exact second row', Number(rf3[0].c) === 1);
+
+// case-colliding outer/inner aliases: correctness preserved (naive fallback)
+await conn.query('CREATE TABLE ca_outer (k INT PRIMARY KEY, x INT)');
+await conn.query('CREATE TABLE ca_inner (k INT PRIMARY KEY, v INT)');
+await conn.query('INSERT INTO ca_outer VALUES (1, 10), (2, 20)');
+await conn.query('INSERT INTO ca_inner VALUES (1, 5)');
+// inner alias shadows the outer one (SQL case-insensitive binding): both rows
+// satisfy the inner-inner comparison, and the decorrelated path must not
+// diverge from that naive result
+const [rc1] = await conn.query('SELECT k FROM ca_outer A WHERE EXISTS (SELECT 1 FROM ca_inner a WHERE a.k = A.k AND a.v = 5) ORDER BY k');
+chk('case-colliding alias matches naive shadowing', rc1.length === 2);
+// an outer-only column qualified through the colliding alias resolves outward
+// in naive evaluation; decorrelation must decline rather than evaluate it
+// against inner rows (where it would be null)
+const [rc2] = await conn.query('SELECT k FROM ca_outer A WHERE EXISTS (SELECT 1 FROM ca_inner a WHERE a.k = A.k AND A.x = 10) ORDER BY k');
+chk('outer-only column through colliding alias exact', rc2.length === 1 && Number(rc2[0].k) === 1);
+
 console.log(`xs-test: ${pass} pass ${fail} fail`);
 await conn.end();
 srv.kill('SIGKILL');

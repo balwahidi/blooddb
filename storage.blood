@@ -652,10 +652,36 @@ pub fn Table.lookup_by_col(t: Table, col_idx: u64, val: Value) -> Option<Vec<u64
             }
         }
     }
+    // adapt the probe into the indexed column's encoding domain exactly the
+    // way Value.cmp compares the pair; when the comparison semantics cannot
+    // be represented as one exact key (a float probing a decimal column —
+    // cmp goes through lossy f64), decline the index so the caller scans
+    // rows with full comparison semantics instead of missing matches
+    let probe = val.clone()
+    if col_idx < t.cols.len() {
+        let ct = t.cols[col_idx].ty
+        let is_dec_col = ct is .Decimal { .. }
+        let is_float_col = ct is .Float || ct is .Double
+        let is_int_col = ct is .TinyInt || ct is .SmallInt || ct is .Int || ct is .BigInt
+        if is_dec_col {
+            if val is .Float(_) { return .None }
+            if val is .Int(n) { probe = .Dec(Decimal.from_i64(n, 0u8)) }
+        }
+        if is_float_col {
+            if val is .Int(n) { probe = .Float(n.to_f64()) }
+            if val is .Dec(pd) { probe = .Float(Decimal.to_f64(pd)) }
+        }
+        if is_int_col {
+            // integer columns compare against decimal/float probes exactly only
+            // when the probe is integral; anything fractional can never match,
+            // and a non-integral probe must not be key-truncated into a hit
+            if val is .Dec(_) || val is .Float(_) { return .None }
+        }
+    }
     let ii: u64 = 0u64
     while ii < t.indexes.len() {
         if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == col_idx {
-            let key = encode_index_key([val.clone()])
+            let key = encode_index_key([probe.clone()])
             if t.indexes[ii].entries.get_view(key) is .Some(rids) {
                 return .Some(rids.to_owned())
             }

@@ -3464,6 +3464,11 @@ priv fn expr_inner_refs_ok(e: Expr, exposed: str, schema_cols: Map<str, bool>) -
     match e {
         .Col { table, name } => {
             if table.is_empty() { return schema_cols.lookup(ascii_to_lower(name)) is .Some(_) }
+            // a qualified reference only belongs to the inner table when the
+            // column actually exists there: when outer and inner aliases collide
+            // case-insensitively, treating an outer-only column as inner would
+            // evaluate it against the wrong row — decline instead
+            if !(schema_cols.lookup(ascii_to_lower(name)) is .Some(_)) { return false }
             ascii_to_lower(table) == ascii_to_lower(exposed)
         }
         .Unary { expr, .. } => expr_inner_refs_ok(expr, exposed, schema_cols),
