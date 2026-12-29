@@ -1079,6 +1079,7 @@ pub struct Session {
     pub next_tx_isolation: str,
     pub where_overflow: bool,
     pub cte_recursion_aborted: bool,
+    pub cte_column_mismatch: bool,
 }
 
 pub fn Session.new(conn_id: u64, default_db: str) -> Session {
@@ -1106,6 +1107,7 @@ pub fn Session.new(conn_id: u64, default_db: str) -> Session {
         next_tx_isolation: "",
         where_overflow: false,
         cte_recursion_aborted: false,
+        cte_column_mismatch: false,
     }
 }
 

@@ -90,6 +90,32 @@ try {
     ) SELECT renamed_col FROM t ORDER BY renamed_col`);
   check('column-list renaming applied inside and outside', r8.length >= 2 && r8[0].renamed_col === 1, r8);
 
+  // 8a. INSERT ... SELECT with infinite recursion errors and writes nothing
+  await c.query('CREATE TABLE ins_sink (n INT)');
+  let errIns = null;
+  try {
+    await c.query('INSERT INTO ins_sink WITH RECURSIVE inf (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM inf) SELECT n FROM inf');
+  } catch (e) { errIns = e; }
+  const [insRows] = await c.query('SELECT COUNT(*) AS n FROM ins_sink');
+  check('INSERT...SELECT recursion cap errors 3636 and writes nothing', errIns && errIns.errno === 3636 && insRows[0].n === 0, { err: errIns && errIns.errno, rows: insRows });
+
+  // 8b. recursive term column-count mismatch errors 1222
+  let errW = null;
+  try {
+    await c.query('WITH RECURSIVE bad (a, b) AS (SELECT 1, 2 UNION ALL SELECT a + 1 FROM bad WHERE a < 3) SELECT a FROM bad');
+  } catch (e) { errW = e; }
+  check('recursive width mismatch errors 1222', errW && errW.errno === 1222, errW && { errno: errW.errno, msg: errW.message });
+
+  // 8c. db-qualified reference reads the physical table, not the CTE delta
+  await c.query('CREATE TABLE shadowed (id INT PRIMARY KEY)');
+  await c.query('INSERT INTO shadowed VALUES (100), (200)');
+  const [r8c] = await c.query(`WITH RECURSIVE shadowed (id) AS (
+      SELECT 1
+      UNION ALL
+      SELECT id + 1 FROM shadowed WHERE id < 3
+    ) SELECT COUNT(*) AS n FROM rcte.shadowed`);
+  check('db-qualified reference reads physical table not CTE', r8c[0].n === 2, r8c);
+
   // 9. non-recursive WITH RECURSIVE still works
   const [r9] = await c.query(`WITH RECURSIVE x (a) AS (SELECT 42) SELECT a FROM x`);
   check('non-recursive WITH RECURSIVE passthrough', r9[0].a === 42, r9);

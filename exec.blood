@@ -295,6 +295,25 @@ priv fn take_cte_recursion_aborted(mut sess: Session) -> bool {
     r
 }
 
+priv fn take_cte_column_mismatch(mut sess: Session) -> bool {
+    let r = sess.cte_column_mismatch
+    sess.cte_column_mismatch = false
+    r
+}
+
+// 1222 takes precedence reporting-wise but both flags reset together; returns
+// the error to surface if either recursive-CTE failure latched.
+priv fn take_cte_exec_error(mut sess: Session) -> Option<(u16, str)> {
+    if take_cte_column_mismatch(mut sess) {
+        let _ = take_cte_recursion_aborted(mut sess)
+        return .Some((1222u16, "The used SELECT statements have a different number of columns"))
+    }
+    if take_cte_recursion_aborted(mut sess) {
+        return .Some((3636u16, "Recursive query aborted after 1001 iterations. Try increasing @@cte_max_recursion_depth to a larger value."))
+    }
+    .None
+}
+
 priv fn trigger_event_sql_name(event: TriggerEvent) -> str {
     match event {
         .Insert => "INSERT",
@@ -1256,13 +1275,14 @@ pub fn execute_stmt(
 
         .Select(sel) => {
             let _ = take_where_overflow(mut sess)
+            let _ = take_cte_column_mismatch(mut sess)
             let _ = take_cte_recursion_aborted(mut sess)
             let sr = exec_select(mut eng, mut sess, sel, params)
             if take_where_overflow(mut sess) {
                 return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
             }
-            if take_cte_recursion_aborted(mut sess) {
-                return .Err { code: 3636u16, sqlstate: "HY000", msg: "Recursive query aborted after 1001 iterations. Try increasing @@cte_max_recursion_depth to a larger value." }
+            if take_cte_exec_error(mut sess) is .Some((ecode, emsg)) {
+                return .Err { code: ecode, sqlstate: "HY000", msg: emsg }
             }
             if sr is .Rows { rows, .. } {
                 let ri: u64 = 0u64
@@ -1642,6 +1662,18 @@ pub fn select_refs_table_name(sel: SelectStmt, name: str) -> bool {
     false
 }
 
+// Number of output columns when statically countable (no star items), else 0.
+priv fn select_static_width(q: SelectStmt) -> u64 {
+    let n: u64 = 0u64
+    let ii: u64 = 0u64
+    while ii < q.items.len() {
+        if q.items[ii].expr is .Star { .. } { return 0u64 }
+        n = n + 1u64
+        ii = ii + 1u64
+    }
+    n
+}
+
 // A recursive CTE is executable when its union chain is canonical: a non-recursive
 // anchor term first, then one or more recursive terms (each referencing the CTE
 // name), linked exclusively by UNION or UNION ALL with uniform ALL-ness.
@@ -1730,11 +1762,24 @@ priv fn exec_recursive_cte(
         let ti: u64 = 0u64
         while ti < rec_terms.len() {
             let ic = clone_cte_map(iter_ctes)
-            let (_, term_rows) = run_select_readonly_scoped(eng, mut sess, rec_terms[ti].clone(), outer_row, ic, params)
+            let (term_cols, term_rows) = run_select_readonly_scoped(eng, mut sess, rec_terms[ti].clone(), outer_row, ic, params)
+            if term_cols.len() != acols.len() {
+                sess.cte_column_mismatch = true
+                delta = []
+                break
+            }
             let ni: u64 = 0u64
             while ni < term_rows.len() {
+                if term_rows[ni].len() != acols.len() {
+                    sess.cte_column_mismatch = true
+                    break
+                }
                 new_rows.push(term_rows[ni].clone())
                 ni = ni + 1u64
+            }
+            if sess.cte_column_mismatch {
+                delta = []
+                break
             }
             ti = ti + 1u64
         }
@@ -1779,6 +1824,26 @@ pub fn cte_definition_error(sel: SelectStmt) -> Option<(u16, str)> {
             if select_refs_table_name(cte.query, ascii_to_lower(cte.name)) {
                 if !recursive_cte_shape_supported(cte.query, ascii_to_lower(cte.name)) {
                     return .Some((1235u16, "This version of BloodDB doesn't yet support 'recursive CTE'"))
+                }
+            }
+        }
+        if cte.recursive && select_refs_table_name(cte.query, ascii_to_lower(cte.name)) {
+            // static width check: when both sides are statically countable
+            // (no star items), recursive terms must match the anchor width
+            let anchor_probe = cte.query.clone()
+            anchor_probe.union_next = .None
+            let anchor_w = select_static_width(anchor_probe)
+            if anchor_w > 0u64 {
+                let link = cte.query.union_next.clone()
+                while link is .Some(node) {
+                    let bare = node.clone()
+                    let nl = bare.union_next.clone()
+                    bare.union_next = .None
+                    let tw = select_static_width(bare)
+                    if tw > 0u64 && tw != anchor_w {
+                        return .Some((1222u16, "The used SELECT statements have a different number of columns"))
+                    }
+                    link = nl
                 }
             }
         }
@@ -9582,8 +9647,10 @@ priv fn eval_table_factor(
             let tbl_k = ascii_to_lower(name)
             let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
 
-            // Check CTE first
-            if cte_map.get_view(tbl_k) is .Some(cte_pair) {
+            // Check CTE first — but only for unqualified references: a
+            // db-qualified `db.t` always means the physical table even when a
+            // CTE shadows the bare name (MySQL semantics).
+            if db.is_empty() && cte_map.get_view(tbl_k) is .Some(cte_pair) {
                 return build_joined_from_result(eff_alias, cte_pair.0, cte_pair.1)
             }
 
@@ -10560,9 +10627,16 @@ priv fn exec_insert(
         // Source-predicate overflow is an error before a single row is written:
         // clear any stale marker, evaluate, and check before the tx even begins.
         let _ = take_where_overflow(mut sess)
+        let _ = take_cte_column_mismatch(mut sess)
+        let _ = take_cte_recursion_aborted(mut sess)
         let (_, srows) = run_select_readonly(eng, mut sess, sel, EvalRow.empty(), params)
         if take_where_overflow(mut sess) {
             return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+        }
+        // A recursive-CTE failure means the source rows are incomplete: error
+        // before a single row is written.
+        if take_cte_exec_error(mut sess) is .Some((ecode, emsg)) {
+            return .Err { code: ecode, sqlstate: "HY000", msg: emsg }
         }
         raw_rows = srows
     } else {
@@ -12020,13 +12094,14 @@ pub fn exec_select_on_snapshot(
         return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" }
     }
     let _ = take_where_overflow(mut sess)
+    let _ = take_cte_column_mismatch(mut sess)
     let _ = take_cte_recursion_aborted(mut sess)
     let r = exec_select(mut snap.snap_eng, mut sess, sel, params)
     if take_where_overflow(mut sess) {
         return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
     }
-    if take_cte_recursion_aborted(mut sess) {
-        return .Err { code: 3636u16, sqlstate: "HY000", msg: "Recursive query aborted after 1001 iterations. Try increasing @@cte_max_recursion_depth to a larger value." }
+    if take_cte_exec_error(mut sess) is .Some((ecode, emsg)) {
+        return .Err { code: ecode, sqlstate: "HY000", msg: emsg }
     }
     if snap.snap_eng.is_snapshot_aborted() {
         return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" }
