@@ -195,6 +195,16 @@ priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
         return .Checkpoint
     }
+    if kw == "BACKUP" {
+        p.advance()
+        p.expect_kw("TO")?
+        let pt = p.peek()
+        if pt.kind != .Str { fail ParseError { msg: "BACKUP TO expects a string path", pos: pt.pos } }
+        let bpath = pt.text
+        p.advance()
+        while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
+        return .Backup { path: bpath }
+    }
     if kw == "ROLLBACK" {
         p.advance()
         let _ = p.eat_kw("WORK")
@@ -372,7 +382,7 @@ priv fn Parser.parse_set_stmt(mut p: Parser) -> Stmt fails { ParseError } {
 priv fn Parser.parse_show_stmt(mut p: Parser) -> Stmt fails { ParseError } {
     p.advance() // SHOW
     let _ = p.eat_kw("FULL")
-    let _ = p.eat_kw("GLOBAL")
+    let is_global = p.eat_kw("GLOBAL")
     let _ = p.eat_kw("SESSION")
     let kind = ascii_to_upper(p.parse_ident()?)
     let target = ""
@@ -397,7 +407,7 @@ priv fn Parser.parse_show_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         }
     }
     while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
-    .Show { kind, target, like_pat }
+    .Show { kind, target, like_pat, global_scope: is_global }
 }
 
 // ─── CREATE / DROP / ALTER ────────────────────────────────────────────────────
@@ -1573,8 +1583,10 @@ priv fn Parser.parse_mul_expr(mut p: Parser) -> Expr fails { ParseError } {
     loop {
         if p.eat_kind(.Star) {
             left = .Binary { op: .Mul, left, right: p.parse_unary_expr()? }
-        } else if p.eat_kind(.Slash) || p.eat_kw("DIV") {
+        } else if p.eat_kind(.Slash) {
             left = .Binary { op: .Div, left, right: p.parse_unary_expr()? }
+        } else if p.eat_kw("DIV") {
+            left = .Binary { op: .IntDiv, left, right: p.parse_unary_expr()? }
         } else if p.eat_kind(.Percent) || p.eat_kw("MOD") {
             left = .Binary { op: .Mod, left, right: p.parse_unary_expr()? }
         } else {

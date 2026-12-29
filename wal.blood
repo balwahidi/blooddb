@@ -796,7 +796,7 @@ priv fn encode_snapshot(eng: Engine, cpid: u64, ddls: [SchemaDdl]) -> Vec<u8> {
 
 priv fn decode_snapshot_bytes(raw: Vec<u8>) -> Option<SnapshotData> {
     let buf = raw.view_of()
-    if buf.len < 33u64 { return .None }
+    if buf.len < 32u64 { return .None }
     if read_u32_le(buf, 0u64) != SNAP_MAGIC { return .None }
     let version = read_u16_le(buf, 4u64)
     if version != SNAP_VERSION_V1 && version != SNAP_VERSION_V2 && version != SNAP_VERSION { return .None }
@@ -1337,7 +1337,7 @@ priv fn validate_snapshot_file_stream(path: str) -> Option<u64> needs { std.sys.
     let stat_res = try std.sys.Fs.stat(path)
     if stat_res is .Err(_) { return .None }
     let file_len = if stat_res is .Ok(st) { st.len } else { 0u64 }
-    if file_len < 33u64 { return .None }
+    if file_len < 32u64 { return .None }
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => { return .None } }
     let result = validate_snapshot_file_stream_fd(fd, file_len)
     snap_close_fd(move fd)
@@ -1420,25 +1420,49 @@ priv fn apply_snapshot_file_stream_fd_injected(mut eng: Engine, fd: std.os.Fd, f
                 t.free_slots = move free_slots
                 t.auto_inc = auto_inc
                 let page_rows = eng.page_store.tables.view_linear()[t.page_table_id].page_rows
+                let ncols_hint = t.cols.len()
+                // Direct-to-flat restore: each row is decoded once straight into
+                // the target page's contiguous flat buffer (values MOVE, zero
+                // clones), with one reusable scratch vector for indexing. This
+                // eliminates the per-row RowSlot vector allocation and the
+                // second copy pass that bulk append used to do.
+                let scratch: Vec<Value> = Vec.with_capacity(ncols_hint)
                 while parse_ok && ri < row_count {
-                    let slots: Vec<RowSlot> = Vec.with_capacity(page_rows)
-                    while slots.len() < page_rows && ri < row_count {
-                        let row = snap_decode_row_stream(fd, mut r) ?? { parse_ok = false; RowSlot { alive: false, vals: [] } }
+                    let remaining = row_count - ri
+                    let page_cap = if remaining < page_rows { remaining } else { page_rows }
+                    let flat_pg = RowPage.with_capacity(page_cap, 0u64)
+                    let pi: u64 = 0u64
+                    while pi < page_cap && parse_ok {
+                        let alive_b = snap_read_u8_stream(fd, mut r, false) ?? { parse_ok = false; 0u8 }
                         if !parse_ok { break }
-                        if row.alive {
-                            t.index_row_add(ri, row.vals.view_of())
-                            if auto_col != SNAP_NO_AUTO_COL && auto_col.to_u64() < row.vals.len() {
-                                if Value.as_i64(row.vals[auto_col.to_u64()]) is .Some(v) {
+                        if alive_b != 1u8 {
+                            flat_pg.push_dead_restored()
+                        } else {
+                            let vcnt = (snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 }).to_u64()
+                            if !parse_ok { break }
+                            scratch.clear()
+                            let vi: u64 = 0u64
+                            while vi < vcnt {
+                                let dv = snap_read_value_stream(fd, mut r) ?? { parse_ok = false; .Null }
+                                if !parse_ok { break }
+                                scratch.push(move dv)
+                                vi = vi + 1u64
+                            }
+                            if !parse_ok { break }
+                            t.index_row_add(ri, scratch.view_of())
+                            if auto_col != SNAP_NO_AUTO_COL && auto_col.to_u64() < vcnt {
+                                if Value.as_i64(scratch[auto_col.to_u64()]) is .Some(v) {
                                     if v >= t.auto_inc { t.auto_inc = v + 1 }
                                 }
                             }
                             t.live_count = t.live_count + 1u64
+                            flat_pg.push_live_restored(page_cap, mut scratch, vcnt)
                         }
-                        slots.push(move row)
                         ri = ri + 1u64
+                        pi = pi + 1u64
                     }
-                    if slots.len() > 0u64 {
-                        eng.page_store.append_restored_page(t.page_table_id, move slots)
+                    if flat_pg.lens.len() > 0u64 {
+                        eng.page_store.install_restored_flat_page(t.page_table_id, move flat_pg)
                         restored_pages = restored_pages + 1u64
                         if restored_pages >= fault_after_pages {
                             parse_ok = false
@@ -1470,14 +1494,26 @@ priv fn restore_snapshot_file_stream(mut eng: Engine, path: str) -> (bool, u64, 
 }
 
 priv fn restore_snapshot_file_stream_injected(mut eng: Engine, path: str, fault_after_pages: u64) -> (bool, u64, u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    // A snapshot image is only ever installed by an atomic rename of a complete,
+    // CRC-validated file. A present-but-invalid snapshot therefore means corruption
+    // (disk, torn copy, or a restored-but-damaged backup) or an unsupported newer
+    // format — never a legitimate intermediate state. Starting without it would
+    // silently drop every checkpointed row (the post-checkpoint WAL alone cannot
+    // rebuild them) and then accept new writes on top of the loss, so fail closed:
+    // refuse startup and let the operator restore a verified backup or move the
+    // corrupt image aside explicitly.
     let stat_res = try std.sys.Fs.stat(path)
-    if stat_res is .Err(_) { return (false, 0u64, 0u64, 0u64) }
+    if stat_res is .Err(_) { eng.wal_repair_failed = true; return (false, 0u64, 0u64, 0u64) }
     let file_len = if stat_res is .Ok(st) { st.len } else { 0u64 }
-    if file_len < 33u64 { return (false, 0u64, 0u64, 0u64) }
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => { return (false, 0u64, 0u64, 0u64) } }
+    if file_len < 32u64 { eng.wal_repair_failed = true; return (false, 0u64, 0u64, 0u64) }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => {
+        eng.wal_repair_failed = true
+        return (false, 0u64, 0u64, 0u64)
+    } }
     let cpid_res = validate_snapshot_file_stream_fd(fd, file_len)
     if cpid_res is .None {
         snap_close_fd(move fd)
+        eng.wal_repair_failed = true
         return (false, 0u64, 0u64, 0u64)
     }
     let cpid = if cpid_res is .Some(c) { c } else { 0u64 }
@@ -1556,7 +1592,7 @@ priv fn skip_value_bytes(buf: [u8], end: u64, mut pos: u64) -> bool {
 // Validates the complete snapshot envelope and all length-prefixed payloads.
 // Returns the checkpoint id only when the cursor lands exactly on the checksum.
 priv fn validate_snapshot_bytes(buf: [u8]) -> Option<u64> {
-    if buf.len < 33u64 { return .None }
+    if buf.len < 32u64 { return .None }
     if read_u32_le(buf, 0u64) != SNAP_MAGIC { return .None }
     let version = read_u16_le(buf, 4u64)
     if version != SNAP_VERSION_V1 && version != SNAP_VERSION_V2 && version != SNAP_VERSION { return .None }
@@ -1741,6 +1777,189 @@ priv fn apply_recovery_record(mut eng: Engine, mut sess: Session, r: WalRecord) 
 // Streaming recovery entry point for startup integration. It loads snapshot.bdbs
 // directly into tables, then applies only complete WAL records after the matching
 // checkpoint marker. Returns DDL/table/WAL recovery units applied.
+
+// ─── Online backup ───────────────────────────────────────────────────────────
+// Copy one file in bounded 256 KiB chunks with a durable rename into place.
+// Returns false on any I/O failure (caller cleans up partial state).
+priv fn copy_file_chunked_durable(src_path: str, dst_path: str) -> bool needs { std.sys.Fs } {
+    let stat_res = try std.sys.Fs.stat(src_path)
+    if stat_res is .Err(_) { return false }
+    let total = if stat_res is .Ok(st) { st.len } else { 0u64 }
+    let src = std.sys.Fs.open(src_path, std.sys.OpenHow.Read) catch { _ => { return false } }
+    let tmp_path = "${dst_path}.copy-tmp"
+    let _ = try std.sys.Fs.remove(tmp_path)
+    let dst_res = std.sys.Fs.open(tmp_path, std.sys.OpenHow.Append) catch { _ => {
+        snap_close_fd(move src)
+        return false
+    } }
+    let dst = dst_res
+    let off: u64 = 0u64
+    let ok = true
+    while off < total && ok {
+        let want = if total - off > 262_144u64 { 262_144u64 } else { total - off }
+        let chunk = std.sys.Fs.read_exact_at(src, off, want) catch { _ => {
+            ok = false
+            []
+        } }
+        if ok && chunk.len() != want {
+            ok = false
+        }
+        if ok {
+            let wr = try std.sys.Fs.write_all(dst, chunk.view_of())
+            if wr is .Err(_) { ok = false }
+        }
+        off = off + want
+    }
+    if ok {
+        let sy = try std.sys.Fs.sync(dst, std.os.SyncMode.Ordered)
+        if sy is .Err(_) { ok = false }
+    }
+    snap_close_fd(move src)
+    snap_close_fd(move dst)
+    if !ok {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        return false
+    }
+    let rn = try std.sys.Fs.rename(tmp_path, dst_path)
+    if rn is .Err(_) {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        return false
+    }
+    wal_sync_parent_dir_checked(dst_path)
+}
+
+// Engine.backup_to: consistent online backup of the data directory into dest_dir.
+// Caller must hold the engine write path (execute_stmt under Mutex<Engine>), so
+// no checkpoint/rotation can interleave with the copy: the snapshot image and
+// the WAL prefix it needs are copied as one consistent generation. The copied
+// snapshot is re-validated byte-for-byte before success is reported; any failure
+// removes the partial backup so a corrupt copy is never mistaken for a good one.
+// Validate a BACKUP destination path before any file is touched: no `..`
+// traversal components, non-empty, and distinct from the live data dir.
+pub fn backup_dest_path_valid(eng: Engine, dest_dir: str) -> Result<u64, str> {
+    if eng.data_dir.is_empty() {
+        return .Err("BACKUP requires a data directory (in-memory engines have no durable files)")
+    }
+    if dest_dir.is_empty() {
+        return .Err("BACKUP TO requires a non-empty destination directory")
+    }
+    if dest_dir == eng.data_dir {
+        return .Err("BACKUP destination must differ from the live data directory")
+    }
+    // Reject path-traversal components: exact `..` segments only, so names
+    // like `..data` or `x..` remain valid.
+    let parts = dest_dir.split("/")
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        if parts[pi] == ".." {
+            return .Err("BACKUP destination must not contain '..' path components")
+        }
+        pi = pi + 1u64
+    }
+    .Ok(0u64)
+}
+
+// Copy the current on-disk snapshot + WAL into a fresh destination directory
+// and verify the copy byte-for-byte. The destination must not already contain
+// backup or live-database files: this both protects a previous backup from
+// being clobbered by a failed refresh and prevents overwriting another
+// BloodDB instance's data directory. Failure cleanup only ever removes files
+// written by the current attempt, which the freshness preflight guarantees.
+pub fn Engine.backup_copy_files(mut eng: Engine, dest_dir: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    if backup_dest_path_valid(eng, dest_dir) is .Err(m) {
+        return .Err(m)
+    }
+    let snap_dst = "${dest_dir}/snapshot.bdbs"
+    let wal_dst = "${dest_dir}/wal.bdb"
+    let man_dst = "${dest_dir}/backup_manifest.txt"
+    let snap_src = Engine.snapshot_path(eng)
+    // Freshness preflight BEFORE creating/copying anything.
+    if std.sys.Fs.exists(snap_dst) catch { _ => true } {
+        return .Err("backup destination already contains a snapshot file; refusing to overwrite")
+    }
+    if std.sys.Fs.exists(wal_dst) catch { _ => true } {
+        return .Err("backup destination already contains a WAL file; refusing to overwrite")
+    }
+    if std.sys.Fs.exists(man_dst) catch { _ => true } {
+        return .Err("backup destination already contains a backup manifest; refusing to overwrite")
+    }
+    let mk = try std.sys.Fs.make_dir_all(dest_dir)
+    if mk is .Err(_) {
+        return .Err("cannot create backup destination directory")
+    }
+    // The copy must reproduce the live snapshot's own checkpoint id exactly:
+    // validate the live image once up front and pin its id for comparison.
+    let live_v = validate_snapshot_file_stream(snap_src)
+    if live_v is .None {
+        return .Err("live snapshot failed validation; backup not started")
+    }
+    let cpid = if live_v is .Some(c) { c } else { 0u64 }
+    if !copy_file_chunked_durable(snap_src, snap_dst) {
+        let _ = try std.sys.Fs.remove(snap_dst)
+        let _ = try std.sys.Fs.remove(wal_dst)
+        let _ = try std.sys.Fs.remove(man_dst)
+        return .Err("snapshot copy failed; partial backup removed")
+    }
+    // The backup WAL is a fresh header-only empty WAL, never a copy of the
+    // live file: the checkpointed snapshot already captures 100% of committed
+    // state at the checkpoint id, and copying the live mutable wal.bdb would
+    // race the group-commit flusher — a frame enqueued but not yet fsynced at
+    // copy time could later fail its flush and be truncated on the live WAL,
+    // leaving a rejected commit inside the backup. The empty image is exact:
+    // restore replays nothing, and the snapshot alone reproduces cpid state.
+    let empty_wal = wal_file_header()
+    let ww = try std.sys.Fs.write_durable(wal_dst, empty_wal.view_of(), std.os.SyncMode.Ordered)
+    if ww is .Err(_) {
+        let _ = try std.sys.Fs.remove(snap_dst)
+        let _ = try std.sys.Fs.remove(wal_dst)
+        let _ = try std.sys.Fs.remove(man_dst)
+        return .Err("WAL image write failed; partial backup removed")
+    }
+    // Verify the copied snapshot byte-for-byte before reporting success: a
+    // corrupt backup must never be trusted or touch live data later.
+    let verified = validate_snapshot_file_stream(snap_dst)
+    if verified is .None {
+        let _ = try std.sys.Fs.remove(snap_dst)
+        let _ = try std.sys.Fs.remove(wal_dst)
+        let _ = try std.sys.Fs.remove(man_dst)
+        return .Err("copied snapshot failed CRC validation; partial backup removed")
+    }
+    let vc = if verified is .Some(c) { c } else { 0u64 }
+    if vc != cpid {
+        let _ = try std.sys.Fs.remove(snap_dst)
+        let _ = try std.sys.Fs.remove(wal_dst)
+        let _ = try std.sys.Fs.remove(man_dst)
+        return .Err("copied snapshot checkpoint id mismatch; partial backup removed")
+    }
+    let snap_len = match try std.sys.Fs.stat(snap_dst) { .Ok(st) => st.len, .Err(_) => 0u64 }
+    let wal_len = match try std.sys.Fs.stat(wal_dst) { .Ok(st) => st.len, .Err(_) => 0u64 }
+    let man = "checkpoint_id=${cpid}\nsnapshot_version=${SNAP_VERSION}\nsnapshot_bytes=${snap_len}\nwal_bytes=${wal_len}\nunix_time=${std.sys.Clock.now()}\n"
+    let mw = try std.sys.Fs.write_durable(man_dst, std.bytes.of_str(man), std.os.SyncMode.Ordered)
+    if mw is .Err(_) {
+        let _ = try std.sys.Fs.remove(snap_dst)
+        let _ = try std.sys.Fs.remove(wal_dst)
+        let _ = try std.sys.Fs.remove(man_dst)
+        return .Err("manifest write failed; partial backup removed")
+    }
+    let _ = wal_sync_parent_dir_checked(man_dst)
+    .Ok(cpid)
+}
+
+// In-process backup entry point (unit tests / direct execution): checkpoints
+// first so the copied image is current, then copies. The wire protocol path
+// instead runs the decoupled checkpoint pipeline with the flusher WAL-reopen
+// handshake and then calls backup_copy_files directly.
+pub fn Engine.backup_to(mut eng: Engine, dest_dir: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    if backup_dest_path_valid(eng, dest_dir) is .Err(m) {
+        return .Err(m)
+    }
+    let cpid = Engine.checkpoint(mut eng)
+    if cpid == 0u64 {
+        return .Err("checkpoint failed; backup not started")
+    }
+    Engine.backup_copy_files(mut eng, dest_dir)
+}
+
 pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.sys.Clock } {
     recover_snapshot_and_wal_injected(mut eng, u64.MAX)
 }
@@ -2712,8 +2931,10 @@ test "streaming snapshot corruption and truncation fail before partial mutation"
         let original = std.sys.Fs.read(snap_path)?
         assert original.len() > 40u64
 
-        // A post-checkpoint WAL table proves invalid snapshots are skipped cleanly
-        // and recovery falls back to the durable WAL without partial snapshot rows.
+        // A present-but-invalid snapshot image is never a legitimate intermediate
+        // state (checkpoints install atomically), so recovery fails CLOSED: the
+        // engine refuses startup instead of silently dropping every checkpointed
+        // row and accepting new writes on top of the loss.
         assert execute_sql(mut eng, mut sess, "CREATE TABLE wal_rows (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
         assert execute_sql(mut eng, mut sess, "INSERT INTO wal_rows VALUES (7, 70)", []) is .Ok { .. }
 
@@ -2723,18 +2944,26 @@ test "streaming snapshot corruption and truncation fail before partial mutation"
         assert validate_snapshot_file_stream(snap_path) is .None
         let recovered = Engine.new(dir, true)
         defer recovered.release()
-        let _ = recover_snapshot_and_wal(mut recovered)
-        if recovered.dbs.get_view("tdb") is .Some(d) {
-            assert d.tables.get_view("snap_rows") is .None
-            assert d.tables.get_view("wal_rows") is .Some(_)
-        } else {
-            assert false
-        }
+        let applied_bad = recover_snapshot_and_wal(mut recovered)
+        assert recovered.wal_repair_failed == true
+        assert applied_bad == 0u64
+        // The corrupt image is never modified or removed by recovery.
+        let after = std.sys.Fs.read(snap_path)?
+        assert after.len() == original.len()
+
+        // Operator recovery path: explicitly moving the corrupt image aside lets
+        // the engine start from the durable WAL alone (post-checkpoint rows only,
+        // exactly the loss the operator chose to accept).
+        std.sys.Fs.remove(snap_path)?
+        let r_op = Engine.new(dir, true)
+        defer r_op.release()
+        let _ = recover_snapshot_and_wal(mut r_op)
+        assert r_op.wal_repair_failed == false
         let rsess = Session.new(2u64, "tdb")
-        let q = execute_sql(mut recovered, mut rsess, "SELECT v FROM wal_rows WHERE id = 7", [])
+        let q = execute_sql(mut r_op, mut rsess, "SELECT v FROM wal_rows WHERE id = 7", [])
         assert q is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(70)
 
-        // Header, body, and trailer truncations are likewise rejected before any
+        // Header, body, and trailer truncations likewise fail closed before any
         // snapshot DDL/row application.
         for cut in [4u64, original.len() - 10u64, original.len() - 4u64] {
             let trunc = original[0..cut].to_vec()
@@ -2743,11 +2972,27 @@ test "streaming snapshot corruption and truncation fail before partial mutation"
             let r2 = Engine.new(dir, true)
             defer r2.release()
             let applied_units = recover_snapshot_and_wal(mut r2)
-            assert applied_units >= 0u64
-            if r2.dbs.get_view("tdb") is .Some(d2) {
-                assert d2.tables.get_view("snap_rows") is .None
-            }
+            assert r2.wal_repair_failed == true
+            assert applied_units == 0u64
         }
+
+        // A future/unsupported snapshot version also fails closed (no silent
+        // downgrade into an empty database).
+        let future = original.clone()
+        future[4] = 99u8
+        future[5] = 0u8
+        let fend = future.len() - 8u64
+        let fsum = snapshot_checksum(3u16, future[0..fend])
+        let fb: u64 = 0u64
+        while fb < 8u64 {
+            future[fend + fb] = (fsum >> (fb * 8u64)).to_u8()
+            fb = fb + 1u64
+        }
+        std.sys.Fs.write_durable(snap_path, future.view_of(), std.os.SyncMode.Ordered)?
+        let r3 = Engine.new(dir, true)
+        defer r3.release()
+        assert recover_snapshot_and_wal(mut r3) == 0u64
+        assert r3.wal_repair_failed == true
     }
 }
 
@@ -3248,5 +3493,58 @@ test "Pinned outside-mutex checkpoint enforces in_flight_wal_commits == 0, isola
         let r = execute_sql(mut eng2, mut s2, "SELECT id, bal FROM acct ORDER BY id", [])
         assert r is .Rows { rows, .. } && rows.len() == 3u64
             && rows[0][1] == .Int(999) && rows[1][1] == .Int(200) && rows[2][1] == .Int(300)
+    }
+}
+
+test "online backup copies verified consistent files and restore reproduces exact pre-backup state" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let dir = "/backupsrc"
+        let eng = Engine.new(dir, true)
+        defer eng.release()
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE bdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE bdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO t VALUES (1, 100), (2, 200)", []) is .Ok { .. }
+
+        // Backup inside a transaction is rejected.
+        assert execute_sql(mut eng, mut sess, "BEGIN", []) is .Ok { .. }
+        let txr = execute_sql(mut eng, mut sess, "BACKUP TO '/bk0'", [])
+        assert txr is .Err { .. }
+        assert execute_sql(mut eng, mut sess, "ROLLBACK", []) is .Ok { .. }
+
+        // Backup into the live data dir itself is rejected.
+        let selfr = execute_sql(mut eng, mut sess, "BACKUP TO '/backupsrc'", [])
+        assert selfr is .Err { .. }
+
+        let br = execute_sql(mut eng, mut sess, "BACKUP TO '/bk'", [])
+        assert br is .Ok { info, .. } && info.contains("backup checkpoint=")
+        assert std.sys.Fs.exists("/bk/snapshot.bdbs") catch { _ => false }
+        assert std.sys.Fs.exists("/bk/wal.bdb") catch { _ => false }
+        assert std.sys.Fs.exists("/bk/backup_manifest.txt") catch { _ => false }
+        // The copied snapshot passes the same streaming CRC validation recovery uses.
+        assert validate_snapshot_file_stream("/bk/snapshot.bdbs") is .Some(_)
+
+        // Post-backup writes must NOT appear in a restore of the backup.
+        assert execute_sql(mut eng, mut sess, "INSERT INTO t VALUES (3, 300)", []) is .Ok { .. }
+
+        // Restore rehearsal: copy backup files into a fresh directory and recover.
+        std.sys.Fs.make_dir_all("/restore")?
+        let sbuf = std.sys.Fs.read("/bk/snapshot.bdbs")?
+        std.sys.Fs.write_durable("/restore/snapshot.bdbs", sbuf.view_of(), std.os.SyncMode.Ordered)?
+        let wbuf = std.sys.Fs.read("/bk/wal.bdb")?
+        std.sys.Fs.write_durable("/restore/wal.bdb", wbuf.view_of(), std.os.SyncMode.Ordered)?
+        let reng = Engine.new("/restore", true)
+        defer reng.release()
+        assert reng.wal_repair_failed == false
+        let _ = recover_snapshot_and_wal(mut reng)
+        assert reng.wal_repair_failed == false
+        let rsess = Session.new(2u64, "bdb")
+        let q = execute_sql(mut reng, mut rsess, "SELECT COUNT(*), SUM(v) FROM t", [])
+        assert q is .Rows { rows, .. } && rows[0][0] == .Int(2) && rows[0][1] == .Int(300)
+
+        // The live engine is untouched by the restore rehearsal and still has all 3 rows.
+        let q2 = execute_sql(mut eng, mut sess, "SELECT COUNT(*), SUM(v) FROM t", [])
+        assert q2 is .Rows { rows, .. } && rows[0][0] == .Int(3) && rows[0][1] == .Int(600)
     }
 }
