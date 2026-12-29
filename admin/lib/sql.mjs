@@ -313,6 +313,35 @@ export function assertTransactionalBatchSafe(stmts) {
   }
 }
 
+const EXPLICIT_TX_KEYWORDS = new Set([
+  'BEGIN',
+  'COMMIT',
+  'ROLLBACK',
+  'SAVEPOINT',
+  'RELEASE',
+  'XA',
+]);
+
+/**
+ * Return true when any statement in the batch explicitly manages transactions
+ * or autocommit so the panel preserves the connection's inherited autocommit
+ * mode and never auto-commits unfinished explicit transactions.
+ */
+export function hasExplicitTxControl(stmts) {
+  for (let i = 0; i < stmts.length; i++) {
+    const clean = stripLeadingSqlComments(stmts[i]);
+    const { first, second } = leadingKeywords(clean);
+    if (
+      EXPLICIT_TX_KEYWORDS.has(first) ||
+      (first === 'START' && second === 'TRANSACTION') ||
+      (first === 'SET' && /\bautocommit\b/i.test(clean))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Preflight check for database-scoped SQL imports so a dump cannot silently
  * switch to another database (e.g., its original source database).

@@ -15,6 +15,7 @@ import {
   buildColDefSql,
   formatCsv,
   formatTableSqlExport,
+  hasExplicitTxControl,
   quoteIdent,
   splitSqlStatements,
 } from './lib/sql.mjs';
@@ -678,6 +679,9 @@ export function createAdminServer(options = {}) {
         assertScopedImportSafe(stmts);
       }
       return await sessions.withIsolatedConnection(session, dbName, async (conn) => {
+        if (!hasExplicitTxControl(stmts)) {
+          await conn.query('SET autocommit = 1').catch(() => {});
+        }
         const results = [];
         let succeeded = 0;
         let failed = 0;
@@ -708,9 +712,6 @@ export function createAdminServer(options = {}) {
             });
             if (body.stopOnError !== false) break;
           }
-        }
-        if (failed === 0) {
-          await conn.query('COMMIT');
         }
         return sendJson(res, 200, {
           ok: failed === 0,
@@ -1148,7 +1149,11 @@ export function createAdminServer(options = {}) {
       return await sessions.withIsolatedConnection(session, dbName, async (conn) => {
         const results = [];
         const tTotal = performance.now();
-        if (wrapTx) await conn.query('BEGIN');
+        if (wrapTx) {
+          await conn.query('BEGIN');
+        } else if (!hasExplicitTxControl(stmts)) {
+          await conn.query('SET autocommit = 1').catch(() => {});
+        }
         let hadError = false;
         try {
           for (let i = 0; i < stmts.length; i++) {

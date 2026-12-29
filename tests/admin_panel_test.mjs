@@ -432,7 +432,7 @@ try {
   );
   await req('DELETE', '/api/databases/admin_clone_db');
 
-  // (#12) Global autocommit=0: unwrapped SQL console & import ROLLBACK undo writes, while successful import commits
+  // (#12) Global autocommit=0 & explicit tx control across SQL console and import
   await req('POST', '/api/databases/admin_test_db/tables', {
     name: 'ac_test',
     columns: [
@@ -441,10 +441,14 @@ try {
     ],
   });
   let acConsoleOk = false;
+  let acConsoleWriteOk = false;
   let acImportRollbackOk = false;
+  let acImportUnfinishedBeginOk = false;
   let acImportCommitOk = false;
+  let acImportContinueOnErrOk = false;
   try {
     await req('POST', '/api/sql', { sql: 'SET GLOBAL autocommit = 0' });
+    // Explicit ROLLBACK in console discards writes when global autocommit=0
     const conRb = await req('POST', '/api/sql', {
       database: 'admin_test_db',
       sql: "INSERT INTO ac_test (id, label) VALUES (42, 'console_rb'); ROLLBACK;",
@@ -453,25 +457,57 @@ try {
     const afterConRb = await req('GET', '/api/databases/admin_test_db/tables/ac_test/rows');
     acConsoleOk = conRb.status === 200 && conRb.data.ok && afterConRb.data.totalRows === 0;
 
+    // Plain unwrapped console write without tx control persists even when global autocommit=0
+    const conWrite = await req('POST', '/api/sql', {
+      database: 'admin_test_db',
+      sql: "INSERT INTO ac_test (id, label) VALUES (50, 'console_ok');",
+      inTransaction: false,
+    });
+    const afterConWrite = await req('GET', '/api/databases/admin_test_db/tables/ac_test/rows');
+    acConsoleWriteOk = conWrite.status === 200 && conWrite.data.ok &&
+      afterConWrite.data.totalRows === 1 && String(afterConWrite.data.rows[0].id) === '50';
+
+    // Explicit ROLLBACK in import discards writes
     const impRb = await req('POST', '/api/databases/admin_test_db/import', {
       sql: "INSERT INTO ac_test (id, label) VALUES (43, 'import_rb'); ROLLBACK;",
     });
     const afterImpRb = await req('GET', '/api/databases/admin_test_db/tables/ac_test/rows');
-    acImportRollbackOk = impRb.status === 200 && impRb.data.ok && afterImpRb.data.totalRows === 0;
+    acImportRollbackOk = impRb.status === 200 && impRb.data.ok && afterImpRb.data.totalRows === 1;
 
+    // Unfinished BEGIN without COMMIT in import is rolled back (not auto-committed)
+    const impUnfinished = await req('POST', '/api/databases/admin_test_db/import', {
+      sql: "START TRANSACTION; INSERT INTO ac_test (id, label) VALUES (44, 'unfinished_tx');",
+    });
+    const afterUnfinished = await req('GET', '/api/databases/admin_test_db/tables/ac_test/rows');
+    acImportUnfinishedBeginOk = impUnfinished.status === 200 && impUnfinished.data.ok && afterUnfinished.data.totalRows === 1;
+
+    // Panel-style dump without explicit COMMIT persists under global autocommit=0
     const impCommit = await req('POST', '/api/databases/admin_test_db/import', {
       sql: "INSERT INTO ac_test (id, label) VALUES (100, 'import_ok');",
     });
     const afterImpCommit = await req('GET', '/api/databases/admin_test_db/tables/ac_test/rows');
-    acImportCommitOk = impCommit.status === 200 && impCommit.data.ok &&
-      afterImpCommit.data.totalRows === 1 && String(afterImpCommit.data.rows[0].id) === '100';
+    acImportCommitOk = impCommit.status === 200 && impCommit.data.ok && afterImpCommit.data.totalRows === 2;
+
+    // Continue-on-error import under global autocommit=0 persists successful writes despite a failing middle statement
+    const impCont = await req('POST', '/api/databases/admin_test_db/import', {
+      sql: [
+        "INSERT INTO ac_test (id, label) VALUES (201, 'ok_1');",
+        "INSERT INTO ac_test (id, label) VALUES (100, 'dup_pk_fail');",
+        "INSERT INTO ac_test (id, label) VALUES (202, 'ok_3');",
+      ].join('\n'),
+      stopOnError: false,
+    });
+    const afterCont = await req('GET', '/api/databases/admin_test_db/tables/ac_test/rows');
+    const ids = new Set((afterCont.data.rows || []).map((r) => String(r.id)));
+    acImportContinueOnErrOk = impCont.status === 200 && impCont.data.succeeded === 2 && impCont.data.failed === 1 &&
+      ids.has('201') && ids.has('202') && !ids.has('44');
   } finally {
     await req('POST', '/api/sql', { sql: 'SET GLOBAL autocommit = 1' });
     await req('DELETE', '/api/databases/admin_test_db/tables/ac_test');
   }
-  check('Global autocommit=0: console & import ROLLBACK undo writes, successful import commits',
-    acConsoleOk && acImportRollbackOk && acImportCommitOk,
-    `consoleRb=${acConsoleOk} importRb=${acImportRollbackOk} importCommit=${acImportCommitOk}`,
+  check('Global autocommit=0 & tx control: console write/ROLLBACK, unfinished BEGIN rollback, import commit & continue-on-error',
+    acConsoleOk && acConsoleWriteOk && acImportRollbackOk && acImportUnfinishedBeginOk && acImportCommitOk && acImportContinueOnErrOk,
+    `conRb=${acConsoleOk} conW=${acConsoleWriteOk} impRb=${acImportRollbackOk} unfin=${acImportUnfinishedBeginOk} impC=${acImportCommitOk} cont=${acImportContinueOnErrOk}`,
   );
 
   // (#11) Malformed Host header does not crash the admin server
