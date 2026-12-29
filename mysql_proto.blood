@@ -1213,6 +1213,10 @@ pub fn handle_mysql_client(
         }
         sess.tx.reset()
     }
+    // Explicit LOCK TABLES locks outlive transactions but never the connection
+    let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+        release_session_table_locks(mut eng, conn_id)
+    }
 }
 
 priv fn fast_parse_stmt(trimmed: str) -> Option<Stmt> {
@@ -1514,6 +1518,16 @@ priv fn exec_stmt_with_lock_retry(
         }
     }
 
+    // 2c. LOCK/UNLOCK TABLES implicitly commit too: route through the same durable
+    // write-ahead group commit so buffered rows never publish before the WAL flush
+    // succeeds (the in-engine commit_tx fallback applies before logging otherwise)
+    if (eff_stmt is .LockTables { .. } || eff_stmt is .UnlockTables) && sess.tx.active && sess.tx.ops.len() > 0u64 {
+        let cres = commit_active_tx_write_ahead(eng_shared, gc_sink, mut sess, deadline_ns)
+        if cres is .Err { .. } {
+            return cres
+        }
+    }
+
     // 3. Autocommit DML (INSERT / UPDATE / DELETE) -> 3-phase write-ahead group commit
     // with strict WAL-order Phase 3 publication so physical slots match crash recovery.
     let is_dml = match eff_stmt {
@@ -1760,8 +1774,17 @@ priv fn exec_stmt_with_lock_retry(
     // SELECT outside Mutex<Engine>, then unpin and reap retired COW pages.
     if eff_stmt is .Select(sel) && !sess.tx.active && sel.lock_mode == .None {
         let now_ns = std.sys.Clock.now()
+        // LOCK TABLES enforcement for the pinned read path: checked inside the
+        // SAME mutex acquisition as the snapshot pin so a concurrent LOCK/UNLOCK
+        // cannot slip between validation and pinning (TOCTOU), covering every
+        // nested table reference rather than only top-level from/joins
         let pin_res = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
-            try_pin_select_snapshot(mut eng, sess, sel, params, now_ns)
+            if select_table_access_error(eng, sess, sel) is .Some((c, m)) {
+                let lk_pin_err: Result<Option<PinnedSelectSnapshot>, ExecResult> = .Err(ExecResult.Err { code: c, sqlstate: "HY000", msg: m })
+                lk_pin_err
+            } else {
+                try_pin_select_snapshot(mut eng, sess, sel, params, now_ns)
+            }
         }
         match move pin_res {
             .Err(perr) => return perr,

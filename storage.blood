@@ -1136,9 +1136,17 @@ pub struct SchemaDdl {
     pub sql: str,
 }
 
+// Explicit table locks held via LOCK TABLES: keyed by lowercase "db.table",
+// writer holds at most one session conn_id, readers is a multiset of conn_ids.
+pub struct TableLockEntry {
+    pub writer: u64,     // 0 = no writer
+    pub readers: Vec<u64>,
+}
+
 pub struct Engine {
     pub dbs: Map<str, Database>,
     pub locks: LockManager,
+    pub table_locks: Map<str, TableLockEntry>,
     pub recovery_legacy_renames: bool,
     pub next_tx_id: u64,
     pub data_dir: str,
@@ -1328,6 +1336,7 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         default_isolation_level: "REPEATABLE READ",
         wal_repair_failed: false,
         page_store: PageStore.new(RetentionPolicy.default()),
+        table_locks: Map.new(),
         recovery_legacy_renames: false,
         tx_views: Vec.new_linear(),
         aborted_tx_views: Set.new(),
