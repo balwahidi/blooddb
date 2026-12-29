@@ -340,69 +340,79 @@ priv fn execute_sql_internal(
     res
 }
 
+priv fn strs_contains(hay: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < hay.len() {
+        if hay[i] == needle { return true }
+        i = i + 1u64
+    }
+    false
+}
+
 // Static USING-column validation: unknown columns must error (1054) even when
 // the join runs inside a subquery on a cloned session, where the runtime
 // validation marker cannot propagate out. Walks every select reachable from
 // the statement — from/join factors, WHERE/item/ON expression subqueries —
 // and checks base-table factors against their schemas. Derived-table output
 // columns are validated at runtime by exec_join when both sides are non-empty.
-priv fn validate_expr_using(eng: Engine, sess: Session, e: Expr) -> Option<str> needs { std.sys.Clock } {
+priv fn validate_expr_using(eng: Engine, sess: Session, e: Expr, ctes: [str]) -> Option<str> needs { std.sys.Clock } {
     match e {
-        .InSubquery { query, .. } => validate_select_using(eng, sess, query),
-        .Exists { query, .. } => validate_select_using(eng, sess, query),
-        .Subquery(sub) => validate_select_using(eng, sess, sub),
+        .InSubquery { query, .. } => validate_select_using(eng, sess, query, ctes),
+        .Exists { query, .. } => validate_select_using(eng, sess, query, ctes),
+        .Subquery(sub) => validate_select_using(eng, sess, sub, ctes),
         .Binary { left, right, .. } => {
-            if validate_expr_using(eng, sess, left) is .Some(m) { return .Some(m) }
-            validate_expr_using(eng, sess, right)
+            if validate_expr_using(eng, sess, left, ctes) is .Some(m) { return .Some(m) }
+            validate_expr_using(eng, sess, right, ctes)
         }
-        .Unary { expr, .. } => validate_expr_using(eng, sess, expr),
+        .Unary { expr, .. } => validate_expr_using(eng, sess, expr, ctes),
         .Func { args, .. } => {
             let i: u64 = 0u64
             while i < args.len() {
-                if validate_expr_using(eng, sess, args[i]) is .Some(m) { return .Some(m) }
+                if validate_expr_using(eng, sess, args[i], ctes) is .Some(m) { return .Some(m) }
                 i = i + 1u64
             }
             .None
         }
         .Case { operand, branches, else_expr } => {
             if operand is .Some(o) {
-                if validate_expr_using(eng, sess, o) is .Some(m) { return .Some(m) }
+                if validate_expr_using(eng, sess, o, ctes) is .Some(m) { return .Some(m) }
             }
             let i: u64 = 0u64
             while i < branches.len() {
-                if validate_expr_using(eng, sess, branches[i].cond) is .Some(m) { return .Some(m) }
-                if validate_expr_using(eng, sess, branches[i].then_expr) is .Some(m) { return .Some(m) }
+                if validate_expr_using(eng, sess, branches[i].cond, ctes) is .Some(m) { return .Some(m) }
+                if validate_expr_using(eng, sess, branches[i].then_expr, ctes) is .Some(m) { return .Some(m) }
                 i = i + 1u64
             }
-            if else_expr is .Some(ee) { return validate_expr_using(eng, sess, ee) }
+            if else_expr is .Some(ee) { return validate_expr_using(eng, sess, ee, ctes) }
             .None
         }
         _ => .None,
     }
 }
 
-priv fn validate_factor_using(eng: Engine, sess: Session, tf: TableFactor) -> Option<str> needs { std.sys.Clock } {
+priv fn validate_factor_using(eng: Engine, sess: Session, tf: TableFactor, ctes: [str]) -> Option<str> needs { std.sys.Clock } {
     if tf is .Subquery { query, .. } {
-        return validate_select_using(eng, sess, query)
+        return validate_select_using(eng, sess, query, ctes)
     }
     .None
 }
 
 // check one join's using columns against base-table schemas (side-independent):
 // every using column must exist on BOTH inputs when both are base tables.
-priv fn validate_join_using(eng: Engine, sess: Session, jc: JoinClause) -> Option<str> needs { std.sys.Clock } {
+priv fn validate_join_using(eng: Engine, sess: Session, jc: JoinClause, ctes: [str]) -> Option<str> needs { std.sys.Clock } {
     if jc.using_cols.len() == 0u64 { return .None }
     // validate nested subqueries regardless
     if jc.right is .Subquery { query, .. } {
-        if validate_select_using(eng, sess, query) is .Some(m) { return .Some(m) }
+        if validate_select_using(eng, sess, query, ctes) is .Some(m) { return .Some(m) }
     }
     if jc.on_expr is .Some(oe) {
-        if validate_expr_using(eng, sess, oe) is .Some(m) { return .Some(m) }
+        if validate_expr_using(eng, sess, oe, ctes) is .Some(m) { return .Some(m) }
     }
     if jc.right is .Base { db, name, .. } {
         let db_k = resolve_db(db, sess)
         let tbl_k = ascii_to_lower(name)
-        if eng.dbs.get_view(db_k) is .Some(d) {
+        let shadowed = strs_contains(ctes, tbl_k.clone())
+        if !shadowed && eng.dbs.get_view(db_k) is .Some(d) {
             if d.tables.get_view(tbl_k) is .Some(t) {
                 let ui: u64 = 0u64
                 while ui < jc.using_cols.len() {
@@ -417,7 +427,21 @@ priv fn validate_join_using(eng: Engine, sess: Session, jc: JoinClause) -> Optio
     .None
 }
 
-priv fn validate_select_using(eng: Engine, sess: Session, sel: SelectStmt) -> Option<str> needs { std.sys.Clock } {
+priv fn validate_select_using(eng: Engine, sess: Session, sel: SelectStmt, inherited_ctes: [str]) -> Option<str> needs { std.sys.Clock } {
+    // Visible CTEs shadow physical tables of the same name: validation must
+    // skip any base factor whose name collides, since its columns come from
+    // the CTE, not the physical schema.
+    let ctes: Vec<str> = []
+    let ci0: u64 = 0u64
+    while ci0 < inherited_ctes.len() {
+        ctes.push(inherited_ctes[ci0].clone())
+        ci0 = ci0 + 1u64
+    }
+    let ci1: u64 = 0u64
+    while ci1 < sel.ctes.len() {
+        ctes.push(ascii_to_lower(sel.ctes[ci1].name))
+        ci1 = ci1 + 1u64
+    }
     // Accumulate left-input base tables across the join chain: each using
     // column must exist on its own join's right input AND somewhere in the
     // accumulated left input. Un-checkable factors (derived/CTE) pass — the
@@ -425,9 +449,13 @@ priv fn validate_select_using(eng: Engine, sess: Session, sel: SelectStmt) -> Op
     let left_bases: Vec<(str, str)> = []
     let left_has_derived = false
     if sel.from is .Some(ftf) {
-        if validate_factor_using(eng, sess, ftf) is .Some(m) { return .Some(m) }
+        if validate_factor_using(eng, sess, ftf, ctes) is .Some(m) { return .Some(m) }
         if ftf is .Base { db, name, .. } {
-            left_bases.push((resolve_db(db, sess), ascii_to_lower(name)))
+            if strs_contains(ctes, ascii_to_lower(name)) {
+                left_has_derived = true
+            } else {
+                left_bases.push((resolve_db(db, sess), ascii_to_lower(name)))
+            }
         } else {
             left_has_derived = true
         }
@@ -435,7 +463,7 @@ priv fn validate_select_using(eng: Engine, sess: Session, sel: SelectStmt) -> Op
     let ji: u64 = 0u64
     while ji < sel.joins.len() {
         let jc = sel.joins[ji]
-        if validate_join_using(eng, sess, jc) is .Some(m) { return .Some(m) }
+        if validate_join_using(eng, sess, jc, ctes) is .Some(m) { return .Some(m) }
         if jc.using_cols.len() > 0u64 && !left_has_derived && left_bases.len() > 0u64 {
             let ui: u64 = 0u64
             while ui < jc.using_cols.len() {
@@ -462,18 +490,22 @@ priv fn validate_select_using(eng: Engine, sess: Session, sel: SelectStmt) -> Op
             }
         }
         if jc.right is .Base { db, name, .. } {
-            left_bases.push((resolve_db(db, sess), ascii_to_lower(name)))
+            if strs_contains(ctes, ascii_to_lower(name)) {
+                left_has_derived = true
+            } else {
+                left_bases.push((resolve_db(db, sess), ascii_to_lower(name)))
+            }
         } else {
             left_has_derived = true
         }
         ji = ji + 1u64
     }
     if sel.where_expr is .Some(w) {
-        if validate_expr_using(eng, sess, w) is .Some(m) { return .Some(m) }
+        if validate_expr_using(eng, sess, w, ctes) is .Some(m) { return .Some(m) }
     }
     let ii: u64 = 0u64
     while ii < sel.items.len() {
-        if validate_expr_using(eng, sess, sel.items[ii].expr) is .Some(m) { return .Some(m) }
+        if validate_expr_using(eng, sess, sel.items[ii].expr, ctes) is .Some(m) { return .Some(m) }
         ii = ii + 1u64
     }
     .None
@@ -490,13 +522,13 @@ pub fn execute_stmt(
     // Static pre-validation of USING columns, covering subqueries whose joins
     // execute on cloned sessions where the runtime marker cannot propagate.
     if stmt is .Select(s0) {
-        if validate_select_using(eng, sess, s0) is .Some(um) {
+        if validate_select_using(eng, sess, s0, []) is .Some(um) {
             return .Err { code: 1054u16, sqlstate: "42S22", msg: um }
         }
     }
     if stmt is .Insert { select_src, .. } {
         if select_src is .Some(s1) {
-            if validate_select_using(eng, sess, s1) is .Some(um) {
+            if validate_select_using(eng, sess, s1, []) is .Some(um) {
                 return .Err { code: 1054u16, sqlstate: "42S22", msg: um }
             }
         }

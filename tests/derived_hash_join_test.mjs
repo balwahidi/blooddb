@@ -218,6 +218,23 @@ function check(label, cond, extra) {
       check("EXISTS subquery surfaces unknown USING column", threw, "no error");
     }
 
+    // 6l. CTE shadowing a physical table does not trigger false USING validation errors
+    await c.query("CREATE TABLE shadowed (id INT, v INT)");
+    await c.query("INSERT INTO shadowed VALUES (1, 1)");
+    {
+      const [r6l] = await c.query(
+        "WITH shadowed AS (SELECT 7 AS id, 70 AS v) SELECT s.id, s.v FROM shadowed s JOIN (SELECT 7 AS id) x ON s.id = x.id"
+      );
+      check("CTE-shadowed table joins without false error", r6l.length === 1 && r6l[0].v === 70, JSON.stringify(r6l));
+    }
+    {
+      let threw = false;
+      try {
+        await c.query("WITH shadowed AS (SELECT 7 AS id, 70 AS v) SELECT s.id FROM shadowed s JOIN shadowed s2 USING (id)");
+      } catch (e) { threw = true; }
+      check("CTE-shadowed USING join not falsely rejected", !threw, "false 1054");
+    }
+
     // 7. residual non-equi ON conjunct still applied on hash path
     const [r7] = await c.query(
       `SELECT p.id, COALESCE(agg.s,0) AS s FROM p LEFT JOIN (SELECT pid, SUM(q*pr) AS s FROM ch GROUP BY pid) agg ON p.id = agg.pid AND agg.s > 10.5 ORDER BY p.id`
