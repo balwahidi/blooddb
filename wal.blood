@@ -1396,8 +1396,8 @@ priv fn apply_snapshot_file_stream_fd_injected(mut eng: Engine, fd: std.os.Fd, f
         if parse_ok {
             // skipped legacy no-op renames are not retained in schema_ddls, so a
             // later v4 checkpoint cannot revive and re-execute them
-            if replay_snapshot_ddl(mut eng, mut sess, db.clone(), sql.clone()) {
-                eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
+            if replay_snapshot_ddl(mut eng, mut sess, db.clone(), sql.clone()) is .Some(retain_sql) {
+                eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: retain_sql })
             }
             applied = applied + 1u64
         }
@@ -1665,7 +1665,99 @@ priv fn validate_snapshot_bytes(buf: [u8]) -> Option<u64> {
     .Some(cpid)
 }
 
-priv fn replay_snapshot_ddl(mut eng: Engine, mut sess: Session, db: str, sql: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+// Reconstructs an ALTER TABLE sql text with every top-level RENAME clause
+// removed, using exact token source spans. Returns .None when the shape is not
+// a plain ALTER TABLE clause list (callers then drop retention entirely).
+priv fn strip_rename_clauses_sql(sql: str) -> Option<str> {
+    let toks = tokenize(sql)
+    if toks.len() < 4u64 { return .None }
+    if !(toks[0].kind == .Ident && cmp_str_ci(toks[0].text, "alter") == Ordering.Equal) { return .None }
+    if !(toks[1].kind == .Ident && cmp_str_ci(toks[1].text, "table") == Ordering.Equal) { return .None }
+    // consume the (possibly dotted/quoted) table name
+    let idx: u64 = 2u64
+    if !(toks[idx].kind == .Ident || toks[idx].kind == .QuotedIdent) { return .None }
+    idx = idx + 1u64
+    let scanning = true
+    while scanning && idx + 1u64 < toks.len() {
+        if toks[idx].kind == .Dot && (toks[idx + 1u64].kind == .Ident || toks[idx + 1u64].kind == .QuotedIdent) {
+            idx = idx + 2u64
+        } else {
+            scanning = false
+        }
+    }
+    let clause_start = idx
+    if clause_start >= toks.len() || toks[clause_start].kind == .Eof { return .None }
+    // split clause tokens into comma-separated segments at paren depth 0,
+    // remembering each segment's byte span in the original text
+    let sb: [u8] = sql
+    let sql_end = sb.len
+    let seg_starts: Vec<u64> = []
+    let seg_ends: Vec<u64> = []
+    let seg_rename: Vec<bool> = []
+    let depth: u64 = 0u64
+    let cur_start = toks[clause_start].pos
+    let cur_first = true
+    let cur_rename = false
+    let ti: u64 = clause_start
+    while ti < toks.len() {
+        let tk = toks[ti]
+        if tk.kind == .Eof { break }
+        if tk.kind == .LParen { depth = depth + 1u64 }
+        if tk.kind == .RParen && depth > 0u64 { depth = depth - 1u64 }
+        if cur_first {
+            cur_rename = tk.kind == .Ident && cmp_str_ci(tk.text, "rename") == Ordering.Equal
+            cur_first = false
+        }
+        if tk.kind == .Comma && depth == 0u64 {
+            seg_starts.push(cur_start)
+            seg_ends.push(tk.pos)
+            seg_rename.push(cur_rename)
+            if ti + 1u64 < toks.len() && toks[ti + 1u64].kind != .Eof {
+                cur_start = toks[ti + 1u64].pos
+                cur_first = true
+                cur_rename = false
+            } else {
+                cur_start = sql_end
+            }
+        }
+        ti = ti + 1u64
+    }
+    if cur_start < sql_end {
+        seg_starts.push(cur_start)
+        seg_ends.push(sql_end)
+        seg_rename.push(cur_rename)
+    }
+    // reassemble prefix + kept segments
+    let kept_any = false
+    let dropped_any = false
+    let si: u64 = 0u64
+    while si < seg_starts.len() {
+        if seg_rename[si] { dropped_any = true } else { kept_any = true }
+        si = si + 1u64
+    }
+    if !dropped_any || !kept_any { return .None }
+    let prefix_slice = std.text.from_utf8_slice(sb[0u64..toks[clause_start].pos]) catch { _ => { return .None } }
+    let out = prefix_slice
+    let first_kept = true
+    let ki: u64 = 0u64
+    while ki < seg_starts.len() {
+        if !seg_rename[ki] {
+            let seg_txt = std.text.from_utf8_slice(sb[seg_starts[ki]..seg_ends[ki]]) catch { _ => { return .None } }
+            if first_kept {
+                out = "${out} ${seg_txt}"
+                first_kept = false
+            } else {
+                out = "${out}, ${seg_txt}"
+            }
+        }
+        ki = ki + 1u64
+    }
+    .Some(out)
+}
+
+// Returns the SQL text to retain in schema_ddls, or .None when nothing may be
+// retained (legacy no-op renames must not revive at the next v4 checkpoint).
+priv fn replay_snapshot_ddl(mut eng: Engine, mut sess: Session, db: str, sql: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     sess.current_db = db.clone()
     if !db.is_empty() { eng.ensure_db(db) }
     let stmt = parse_sql(sql) catch { _ => Stmt.Noop }
@@ -1684,8 +1776,6 @@ priv fn replay_snapshot_ddl(mut eng: Engine, mut sess: Session, db: str, sql: st
             if has_rename {
                 // legacy servers never moved tables on rename: strip the rename
                 // ops but still apply any other ALTER operations in the statement.
-                // The original SQL is not retained in schema_ddls (false), so a
-                // later v4 checkpoint cannot revive the no-op rename.
                 let kept: Vec<AlterOp> = Vec.with_capacity(ops.len())
                 let ki: u64 = 0u64
                 while ki < ops.len() {
@@ -1694,20 +1784,37 @@ priv fn replay_snapshot_ddl(mut eng: Engine, mut sess: Session, db: str, sql: st
                 }
                 let stripped = Stmt.AlterTable { db: adb.clone(), name: anm.clone(), ops: move kept }
                 let _ = execute_stmt(mut eng, mut sess, stripped, sql, [], false)
-                return false
+                // retain a rewritten SQL with only the rename clauses removed so
+                // the next checkpoint preserves added columns/indexes, while the
+                // no-op rename itself can never revive
+                if strip_rename_clauses_sql(sql) is .Some(rs) {
+                    let reparse = parse_sql(rs) catch { _ => Stmt.Noop }
+                    let still_rename = true
+                    if reparse is .AlterTable { ops: rops, .. } {
+                        still_rename = false
+                        let ri3: u64 = 0u64
+                        while ri3 < rops.len() {
+                            if rops[ri3] is .RenameTable(_) { still_rename = true }
+                            ri3 = ri3 + 1u64
+                        }
+                    }
+                    if !still_rename { return .Some(rs) }
+                }
+                return .None
             }
         }
     }
     let _ = execute_stmt(mut eng, mut sess, stmt, sql, [], false)
-    true
+    .Some(sql.clone())
 }
 
-priv fn wal_append_epoch(mut eng: Engine) needs { std.sys.Fs } {
-    if eng.wal_path.is_empty() { return }
+priv fn wal_append_epoch(mut eng: Engine) -> u64 needs { std.sys.Fs } {
+    if eng.wal_path.is_empty() { return 0u64 }
     ensure_wal_counters(mut eng)
     let payload = std.bytes.Bytes.with_capacity(1u64)
     let written = append_wal_frame(mut eng, WAL_KIND_EPOCH, payload.view_of())
     count_frame(mut eng, written)
+    written
 }
 
 priv fn decode_snapshot_row_valid(buf: [u8], end: u64, mut pos: u64) -> RowSlot {
@@ -1742,8 +1849,8 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
     while di < ddl_count {
         let db = decode_str(buf, mut pos) ?? ""
         let sql = decode_str(buf, mut pos) ?? ""
-        if replay_snapshot_ddl(mut eng, mut sess, db.clone(), sql.clone()) {
-            eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
+        if replay_snapshot_ddl(mut eng, mut sess, db.clone(), sql.clone()) is .Some(retain_sql) {
+            eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: retain_sql })
         }
         applied = applied + 1u64
         di = di + 1u64
@@ -1817,8 +1924,8 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
 priv fn apply_recovery_record(mut eng: Engine, mut sess: Session, r: WalRecord) needs { std.sys.Fs, std.sys.Clock } {
     match r {
         .Ddl { db, sql } => {
-            if replay_snapshot_ddl(mut eng, mut sess, db.clone(), sql.clone()) {
-                eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
+            if replay_snapshot_ddl(mut eng, mut sess, db.clone(), sql.clone()) is .Some(retain_sql) {
+                eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: retain_sql })
             }
         }
         .Commit(ops) => apply_ops_direct(mut eng, ops.view_of()),
@@ -2102,7 +2209,12 @@ priv fn recover_snapshot_and_wal_injected(mut eng: Engine, fault_after_pages: u6
     // server makes come after recovery completes, so the marker physically
     // precedes them in the file and torn-tail truncation can never separate them.
     if eng.recovery_legacy_renames {
-        wal_append_epoch(mut eng)
+        if !eng.wal_path.is_empty() {
+            let epoch_written = wal_append_epoch(mut eng)
+            // without a durable epoch boundary the next recovery cannot tell
+            // legacy no-op renames from active ones: refuse to serve writes
+            if epoch_written == 0u64 { eng.wal_repair_failed = true }
+        }
         eng.recovery_legacy_renames = false
     }
     let highest_seen: u64 = 0u64

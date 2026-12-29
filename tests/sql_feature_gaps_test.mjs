@@ -399,7 +399,7 @@ async function run() {
     // table name.
     const walPath = `${DATA_DIR}/wal.bdb`;
     const walCur = fs.readFileSync(walPath);
-    const ddlPayload = Buffer.concat([encStr('feat'), encStr('RENAME TABLE legw TO legw2')]);
+    const ddlPayload = Buffer.concat([encStr('feat'), encStr('ALTER TABLE legw ADD COLUMN w INT, RENAME TO legw2')]);
     const insPayload = Buffer.concat([
       (() => { const o = Buffer.alloc(4); o.writeUInt32LE(1, 0); return o; })(),
       Buffer.from([1]),
@@ -419,6 +419,8 @@ async function run() {
       assert.equal(Number(lw[0].c), 2, 'both pre/post rename rows present under original name');
       assert.equal(Number(lw[0].s), 30);
       await assert.rejects(poolL2.query('INSERT INTO legw2 VALUES (9, 9)'), /doesn't exist|Table/i);
+      // mixed legacy ALTER: the non-rename ADD COLUMN applies under the original name
+      await poolL2.query('INSERT INTO legw VALUES (5, 50, 500)');
       // frames written after recovery land past the epoch marker: renames
       // execute with active semantics again and survive a crash without checkpoint
       await poolL2.query('RENAME TABLE legw TO legw3');
@@ -433,11 +435,30 @@ async function run() {
       });
       try {
         const [lw3] = await poolL3.query('SELECT COUNT(*) c, SUM(v) s FROM legw3');
-        assert.equal(Number(lw3[0].c), 3);
-        assert.equal(Number(lw3[0].s), 60);
-        ok('legacy WAL tail renames suppressed, post-epoch renames active');
-      } finally {
+        assert.equal(Number(lw3[0].c), 4);
+        assert.equal(Number(lw3[0].s), 110);
+        // the stripped ADD COLUMN was retained in schema_ddls: it must survive
+        // a v4 checkpoint + restart (not just the row pages)
+        await poolL3.query('CHECKPOINT');
         await poolL3.end();
+        srvL3.proc.kill('SIGKILL');
+        await new Promise((r) => setTimeout(r, 300));
+        const srvL4 = await startServer();
+        const poolL4 = mysql.createPool({
+          host: '127.0.0.1', port: PORT, user: TEST_USER, password: TEST_PASSWORD,
+          database: 'feat', connectionLimit: 2,
+        });
+        try {
+          await poolL4.query('INSERT INTO legw3 VALUES (9, 90, 900)');
+          const [lw4] = await poolL4.query('SELECT w FROM legw3 WHERE id = 5');
+          assert.equal(Number(lw4[0].w), 500);
+          ok('legacy WAL tail renames suppressed, mixed ALTER retained, post-epoch renames active');
+        } finally {
+          await poolL4.end();
+          srvL4.proc.kill('SIGKILL');
+        }
+      } finally {
+        await poolL3.end().catch(() => {});
         srvL3.proc.kill('SIGKILL');
       }
     } finally {
