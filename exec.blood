@@ -651,6 +651,9 @@ pub fn execute_stmt(
             let ni: u64 = 0u64
             while ni < names.len() {
                 let tbl_k = ascii_to_lower(names[ni])
+                if table_access_error(eng, sess, target_db, tbl_k, true) is .Some((lkc, lkm)) {
+                    return .Err { code: lkc, sqlstate: "HY000", msg: lkm }
+                }
                 let removed = false
                 if eng.dbs.remove(target_db) is .Some(d) {
                     if d.tables.remove(tbl_k) is .Some(t) {
@@ -684,6 +687,9 @@ pub fn execute_stmt(
         .TruncateTable { db, name } => {
             let target_db = resolve_db(db, sess)
             let tbl_k = ascii_to_lower(name)
+            if table_access_error(eng, sess, target_db, tbl_k, true) is .Some((lkc, lkm)) {
+                return .Err { code: lkc, sqlstate: "HY000", msg: lkm }
+            }
             // Refuse TRUNCATE while another active transaction (or in-flight WAL flush)
             // holds row/unique locks on this table, preventing slot-reuse races.
             let my_tx: u64 = if sess.tx.active { sess.tx.tx_id } else { 0u64 }
@@ -783,7 +789,22 @@ pub fn execute_stmt(
                 rn_scan = rn_scan + 1u64
             }
             if has_rename && sess.tx.active {
-                let _ = commit_tx(mut eng, mut sess, log_wal)
+                let rn_cm = commit_tx(mut eng, mut sess, log_wal)
+                if rn_cm is .Err { code: rn_c, sqlstate: rn_s, msg: rn_m } {
+                    return .Err { code: rn_c, sqlstate: rn_s, msg: rn_m }
+                }
+            }
+            if table_access_error(eng, sess, target_db, tbl_k, true) is .Some((lkc, lkm)) {
+                return .Err { code: lkc, sqlstate: "HY000", msg: lkm }
+            }
+            let rn_lk: u64 = 0u64
+            while rn_lk < ops.len() {
+                if ops[rn_lk] is .RenameTable(rt_name) {
+                    if table_access_error(eng, sess, target_db, ascii_to_lower(rt_name), true) is .Some((lkc2, lkm2)) {
+                        return .Err { code: lkc2, sqlstate: "HY000", msg: lkm2 }
+                    }
+                }
+                rn_lk = rn_lk + 1u64
             }
             let found = false
             let now_ns = std.sys.Clock.now()
@@ -989,7 +1010,10 @@ pub fn execute_stmt(
 
         .UnlockTables => {
             if sess.tx.active {
-                let _ = commit_tx(mut eng, mut sess, log_wal)
+                let ul_cm = commit_tx(mut eng, mut sess, log_wal)
+                if ul_cm is .Err { code: ul_c, sqlstate: ul_s, msg: ul_m } {
+                    return .Err { code: ul_c, sqlstate: ul_s, msg: ul_m }
+                }
             }
             release_session_table_locks(mut eng, sess.conn_id)
             .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
@@ -1358,10 +1382,157 @@ priv fn release_session_table_locks(mut eng: Engine, conn_id: u64) {
     }
 }
 
+// Walks every table reference a SELECT can reach — CTEs, derived tables,
+// grouped factors, joins, subqueries in any expression position, and set-op
+// chains — enforcing LOCK TABLES restrictions for each base table.
+pub fn select_table_access_error(eng: Engine, sess: Session, sel: SelectStmt) -> Option<(u16, str)> {
+    if eng.table_locks.len() == 0u64 { return .None }
+    let ci: u64 = 0u64
+    while ci < sel.ctes.len() {
+        if select_table_access_error(eng, sess, sel.ctes[ci].query) is .Some((c, m)) { return .Some((c, m)) }
+        ci = ci + 1u64
+    }
+    if sel.from is .Some(tf) {
+        if factor_table_access_error(eng, sess, tf) is .Some((c, m)) { return .Some((c, m)) }
+    }
+    let ji: u64 = 0u64
+    while ji < sel.joins.len() {
+        if factor_table_access_error(eng, sess, sel.joins[ji].right) is .Some((c, m)) { return .Some((c, m)) }
+        if sel.joins[ji].on_expr is .Some(onx) {
+            if expr_table_access_error(eng, sess, onx) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        ji = ji + 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < sel.items.len() {
+        if expr_table_access_error(eng, sess, sel.items[pi].expr) is .Some((c, m)) { return .Some((c, m)) }
+        pi = pi + 1u64
+    }
+    if sel.where_expr is .Some(wx) {
+        if expr_table_access_error(eng, sess, wx) is .Some((c, m)) { return .Some((c, m)) }
+    }
+    if sel.having is .Some(hx) {
+        if expr_table_access_error(eng, sess, hx) is .Some((c, m)) { return .Some((c, m)) }
+    }
+    if sel.union_next is .Some(un) {
+        if select_table_access_error(eng, sess, un) is .Some((c, m)) { return .Some((c, m)) }
+    }
+    .None
+}
+
+priv fn factor_table_access_error(eng: Engine, sess: Session, tf: TableFactor) -> Option<(u16, str)> {
+    match tf {
+        .Base { db, name, .. } => {
+            let db_k = resolve_db(db, sess)
+            return table_access_error(eng, sess, db_k, ascii_to_lower(name), false)
+        }
+        .Subquery { query, .. } => {
+            if select_table_access_error(eng, sess, query) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Grouped { left, joins } => {
+            if factor_table_access_error(eng, sess, left) is .Some((c, m)) { return .Some((c, m)) }
+            let gi: u64 = 0u64
+            while gi < joins.len() {
+                if factor_table_access_error(eng, sess, joins[gi].right) is .Some((c, m)) { return .Some((c, m)) }
+                if joins[gi].on_expr is .Some(onx2) {
+                    if expr_table_access_error(eng, sess, onx2) is .Some((c, m)) { return .Some((c, m)) }
+                }
+                gi = gi + 1u64
+            }
+        }
+    }
+    .None
+}
+
+priv fn expr_table_access_error(eng: Engine, sess: Session, x: Expr) -> Option<(u16, str)> {
+    match x {
+        .InSubquery { expr, query, .. } => {
+            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+            if select_table_access_error(eng, sess, query) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Subquery(query) => {
+            if select_table_access_error(eng, sess, query) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Exists { query, .. } => {
+            if select_table_access_error(eng, sess, query) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Unary { expr, .. } => {
+            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Binary { left, right, .. } => {
+            if expr_table_access_error(eng, sess, left) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_error(eng, sess, right) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .IsNull { expr, .. } => {
+            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Between { expr, lo, hi, .. } => {
+            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_error(eng, sess, lo) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_error(eng, sess, hi) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .InList { expr, list, .. } => {
+            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+            let li: u64 = 0u64
+            while li < list.len() {
+                if expr_table_access_error(eng, sess, list[li]) is .Some((c, m)) { return .Some((c, m)) }
+                li = li + 1u64
+            }
+        }
+        .Like { expr, pattern, .. } => {
+            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_error(eng, sess, pattern) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Func { args, .. } => {
+            let fi: u64 = 0u64
+            while fi < args.len() {
+                if expr_table_access_error(eng, sess, args[fi]) is .Some((c, m)) { return .Some((c, m)) }
+                fi = fi + 1u64
+            }
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(opx) {
+                if expr_table_access_error(eng, sess, opx) is .Some((c, m)) { return .Some((c, m)) }
+            }
+            let bi: u64 = 0u64
+            while bi < branches.len() {
+                if expr_table_access_error(eng, sess, branches[bi].cond) is .Some((c, m)) { return .Some((c, m)) }
+                if expr_table_access_error(eng, sess, branches[bi].then_expr) is .Some((c, m)) { return .Some((c, m)) }
+                bi = bi + 1u64
+            }
+            if else_expr is .Some(ex) {
+                if expr_table_access_error(eng, sess, ex) is .Some((c, m)) { return .Some((c, m)) }
+            }
+        }
+        .Cast { expr, .. } => {
+            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .MatchAgainst { cols, query, .. } => {
+            let mi2: u64 = 0u64
+            while mi2 < cols.len() {
+                if expr_table_access_error(eng, sess, cols[mi2]) is .Some((c, m)) { return .Some((c, m)) }
+                mi2 = mi2 + 1u64
+            }
+            if expr_table_access_error(eng, sess, query) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Interval { expr, .. } => {
+            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .AssignVar { expr, .. } => {
+            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        _ => ()
+    }
+    .None
+}
+
 priv fn exec_lock_tables(mut eng: Engine, mut sess: Session, tables: [LockTableItem], log_wal: bool) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
     // MySQL: LOCK TABLES implicitly commits and releases previously held table locks
     if sess.tx.active {
-        let _ = commit_tx(mut eng, mut sess, log_wal)
+        let lk_cm = commit_tx(mut eng, mut sess, log_wal)
+        if lk_cm is .Err { code: lk_c, sqlstate: lk_s, msg: lk_m } {
+            return .Err { code: lk_c, sqlstate: lk_s, msg: lk_m }
+        }
     }
     release_session_table_locks(mut eng, sess.conn_id)
     // validate existence + conflict-check everything before acquiring anything
@@ -1402,7 +1573,15 @@ priv fn exec_lock_tables(mut eng: Engine, mut sess: Session, tables: [LockTableI
         if eng.table_locks.remove(key.clone()) is .Some(entry) {
             if tables[ti2].write {
                 entry.writer = sess.conn_id
-            } else if !entry.readers.contains(sess.conn_id) {
+                // a write lock subsumes the session's own read lock on this table
+                let nr2: Vec<u64> = []
+                let ri2: u64 = 0u64
+                while ri2 < entry.readers.len() {
+                    if entry.readers[ri2] != sess.conn_id { nr2.push(entry.readers[ri2]) }
+                    ri2 = ri2 + 1u64
+                }
+                entry.readers = move nr2
+            } else if entry.writer != sess.conn_id && !entry.readers.contains(sess.conn_id) {
                 entry.readers.push(sess.conn_id)
             }
             eng.table_locks.insert(key, move entry)
@@ -3359,22 +3538,9 @@ priv fn exec_select(
     if !sess.tx.active && sess.autocommit && has_table_read && !sess.next_tx_isolation.is_empty() {
         sess.next_tx_isolation = ""
     }
-    // LOCK TABLES enforcement: read access against the primary and joined base tables
-    if sel.from is .Some(.Base { db: fdb, name: fname, .. }) {
-        let fdb_k = resolve_db(fdb, sess)
-        if table_access_error(eng, sess, fdb_k, ascii_to_lower(fname), false) is .Some((lk_code, lk_msg)) {
-            return .Err { code: lk_code, sqlstate: "HY000", msg: lk_msg }
-        }
-    }
-    let lk_j: u64 = 0u64
-    while lk_j < sel.joins.len() {
-        if sel.joins[lk_j].right is .Base { db: jdb, name: jname, .. } {
-            let jdb_k = resolve_db(jdb, sess)
-            if table_access_error(eng, sess, jdb_k, ascii_to_lower(jname), false) is .Some((lk_code, lk_msg)) {
-                return .Err { code: lk_code, sqlstate: "HY000", msg: lk_msg }
-            }
-        }
-        lk_j = lk_j + 1u64
+    // LOCK TABLES enforcement: every table the select can reach (nested too)
+    if select_table_access_error(eng, sess, sel) is .Some((lk_code, lk_msg)) {
+        return .Err { code: lk_code, sqlstate: "HY000", msg: lk_msg }
     }
     // Handle lock acquisition for FOR UPDATE / FOR SHARE
     let lock_mode = sel.lock_mode
@@ -8119,6 +8285,11 @@ priv fn exec_insert(
     if db_k.is_empty() { return .Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" } }
     if table_access_error(eng, sess, db_k, tbl_k, true) is .Some((lk_code, lk_msg)) {
         return .Err { code: lk_code, sqlstate: "HY000", msg: lk_msg }
+    }
+    if select_src is .Some(ssel) {
+        if select_table_access_error(eng, sess, ssel) is .Some((lkc3, lkm3)) {
+            return .Err { code: lkc3, sqlstate: "HY000", msg: lkm3 }
+        }
     }
 
     // Fetch table schema snapshot

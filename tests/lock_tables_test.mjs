@@ -101,6 +101,36 @@ async function run() {
     assert.equal(Number(v7[0].v), 70);
     ok('LOCK TABLES implicit commit visible after unlock');
 
+    // 8. DDL cannot bypass table locks: DROP/TRUNCATE/ALTER/RENAME from other sessions
+    await a.query('LOCK TABLES lt WRITE');
+    await assert.rejects(b.query('DROP TABLE lt'), /lock|Lock/i);
+    await assert.rejects(b.query('TRUNCATE TABLE lt'), /lock|Lock/i);
+    await assert.rejects(b.query('ALTER TABLE lt ADD COLUMN zzz INT'), /lock|Lock/i);
+    await assert.rejects(b.query('RENAME TABLE lt TO ltzz'), /lock|Lock/i);
+    // holder with WRITE can still alter its own locked table
+    await a.query('ALTER TABLE lt ADD COLUMN w INT NULL');
+    ok('DDL blocked under table locks, holder unaffected');
+
+    // 9. nested table references cannot bypass locks (derived tables, subqueries,
+    // set-op chains, INSERT ... SELECT) on either execution path
+    await assert.rejects(b.query('SELECT * FROM (SELECT v FROM lt) d'), /lock|Lock/i);
+    await assert.rejects(b.query('SELECT * FROM lt3 WHERE id IN (SELECT id FROM lt)'), /lock|Lock/i);
+    await assert.rejects(b.query('SELECT 1 AS x UNION SELECT v FROM lt'), /lock|Lock/i);
+    await assert.rejects(b.query('INSERT INTO lt3 SELECT * FROM lt'), /lock|Lock/i);
+    ok('nested/derived/union/insert-select lock enforcement');
+
+    // 10. duplicate table entries in one LOCK TABLES list: WRITE subsumes READ
+    await a.query('UNLOCK TABLES');
+    await a.query('LOCK TABLES lt WRITE, lt READ');
+    await a.query('INSERT INTO lt VALUES (20, 200, NULL)');
+    await a.query('UNLOCK TABLES');
+    await a.query('LOCK TABLES lt READ, lt WRITE');
+    await a.query('INSERT INTO lt VALUES (21, 210, NULL)');
+    await a.query('UNLOCK TABLES');
+    // locks fully released: b can write again
+    await b.query('INSERT INTO lt VALUES (22, 220, NULL)');
+    ok('duplicate lock entries: write subsumes read, clean release');
+
     console.log(`ALL PASS (${passed} groups)`);
   } finally {
     await a.end().catch(() => {});
