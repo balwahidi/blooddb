@@ -996,6 +996,84 @@ pub fn decode_binary_params(payload: [u8], param_count: u64) -> Vec<Value> {
 
 // ─── Connection handler (runs inside a concurrent task per TCP client) ────────
 
+// Low-level recv(2) for MSG_PEEK disconnect probing: unlike std.sys.Net reads,
+// a peek never consumes bytes the worker still owes the client, and
+// MSG_DONTWAIT makes it physically incapable of blocking the watchdog.
+shareable extern service LibcRecv {
+    fn recv_raw(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+}
+
+// One registry slot per live connection: the worker registers its raw client
+// fd + a per-connection monotone cancel flag when the session starts and
+// unregisters before close. The flag is monotone because a disconnected client
+// never sends another query: once latched, any in-flight and subsequent
+// execution on this connection aborts immediately and the command loop itself
+// exits at the next read.
+pub struct CancelSlot {
+    pub conn_id: u64,
+    pub raw_fd: i32,
+    pub flag: std.sync.Shared<std.sync.Mutex<bool>>,
+}
+
+pub struct CancelRegistry {
+    pub raw: std.sync.Shared<std.sync.Mutex<Vec<CancelSlot>>>,
+}
+
+// Central disconnect watchdog (one per server): scans all live connections
+// every ~15ms with zero-timeout polls and latches the connection's cancel flag
+// the instant its peer is gone — POLLHUP/POLLERR, POLLRDHUP, or a clean EOF
+// visible as a zero-byte MSG_PEEK. Readable payload bytes are NOT a disconnect
+// (a pipelining client must not cancel its own in-flight query), so POLLIN is
+// only decisive when the peek comes back empty. Zero-timeout scans never block
+// the registry mutex in syscalls, and a misbehaving fd latches cancel rather
+// than disabling the watchdog.
+pub fn run_cancel_watchdog(reg_raw: std.sync.Shared<std.sync.Mutex<Vec<CancelSlot>>>) needs { std.sys.Clock, std.os.Libc, LibcRecv } {
+    let peek_buf: Vec<u8> = [0u8]
+    while true {
+        std.sys.Clock.sleep(std.time.millis(15))
+        std.sync.Shared.with_mutex(reg_raw) { mut slots =>
+            let sv = slots.view_linear()
+            let i: u64 = 0u64
+            while i < sv.len {
+                // already latched: nothing more to detect for this connection
+                let already_latched = std.sync.Shared.with_mutex(sv[i].flag) { f => f }
+                if already_latched {
+                    i = i + 1u64
+                    continue
+                }
+                let batch = std.os.poll_batch(sv[i].raw_fd, std.os.POLLIN)
+                let nev = try {
+                    std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), 0)?
+                } catch { _ => -1 }
+                if nev < 0i32 {
+                    let _ = std.sync.Shared.with_mutex(sv[i].flag) { mut c => c = true }
+                    i = i + 1u64
+                    continue
+                }
+                if nev > 0i32 {
+                    let rev = batch.items[0].revents
+                    // POLLRDHUP (0x2000) is Linux's definitive half-close bit
+                    let dead = (rev & (std.os.POLLHUP | std.os.POLLERR)) != 0i16 || (rev & 8192i16) != 0i16
+                    let eof = false
+                    if !dead && (rev & std.os.POLLIN) != 0i16 {
+                        let probe = try {
+                            let n = LibcRecv.recv_raw(sv[i].raw_fd, mut peek_buf, 2i32 + 64i32)?
+                            n
+                        } catch {
+                            e => if std.os.Errno.name(e) == "EAGAIN" || std.os.Errno.name(e) == "EWOULDBLOCK" { -1i64 } else { -2i64 },
+                        }
+                        if probe == 0i64 || probe == -2i64 { eof = true }
+                    }
+                    if dead || eof {
+                        let _ = std.sync.Shared.with_mutex(sv[i].flag) { mut c => c = true }
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+}
+
 pub fn handle_mysql_client(
     move fd: std.os.Fd,
     conn_id: u64,
@@ -1004,7 +1082,34 @@ pub fn handle_mysql_client(
     auth_cfg: AuthConfig,
     sess_wait_timeout_ms: u64,
     max_packet: u64,
+    cancel_reg: std.sync.Shared<std.sync.Mutex<Vec<CancelSlot>>>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    // Register this connection with the central disconnect watchdog BEFORE any
+    // work, and unregister strictly before the fd closes (no fd-recycle races).
+    let conn_cancel = std.sync.Shared.new_mutex(false)
+    let raw_fd_i32 = std.os.Fd.borrow(fd).raw_fd()
+    std.sync.Shared.with_mutex(cancel_reg) { mut slots =>
+        slots.push_linear(CancelSlot { conn_id, raw_fd: raw_fd_i32, flag: std.sync.Shared.share(conn_cancel) })
+    }
+    defer {
+        std.sync.Shared.with_mutex(cancel_reg) { mut slots =>
+            let fi: u64 = 0u64
+            let found = false
+            while fi < slots.len() {
+                if slots[fi].conn_id == conn_id { found = true; break }
+                fi = fi + 1u64
+            }
+            if found {
+                let slot = slots.remove(fi) ?? CancelSlot { conn_id: 0u64, raw_fd: -1i32, flag: std.sync.Shared.new_mutex(false) }
+                if slot.conn_id == conn_id {
+                    std.sync.Shared.release_mutex(move slot.flag)
+                } else {
+                    std.sync.Shared.release_mutex(move slot.flag)
+                }
+            }
+        }
+        std.sync.Shared.release_mutex(move conn_cancel)
+    }
     defer std.sys.Net.close_quiet(move fd)
     let cb = ConnBuf.new()
     cb.max_packet = max_packet
@@ -1109,7 +1214,7 @@ pub fn handle_mysql_client(
                 let si: u64 = 0u64
                 while si < stmts.len() {
                     let more = si + 1u64 < stmts.len()
-                    let res = exec_with_lock_retry(eng_shared, gc_sink, mut cb, mut sess, stmts[si], [])
+                    let res = exec_with_lock_retry(eng_shared, gc_sink, mut cb, mut sess, stmts[si], [], conn_cancel)
                     let is_err = res is .Err { .. }
                     cb.autocommit = sess.autocommit
                     let (next_cur, emitted_err) = queue_exec_result(mut cb, cur_seq, sess.current_db, res, sess.tx.active, more && !is_err, false)
@@ -1171,7 +1276,7 @@ pub fn handle_mysql_client(
                     let ps_sql = ps.sql.clone()
                     let ps_stmt = ps.stmt.clone()
                     let params = decode_binary_params(payload.view_of(), pcount)
-                    let res = exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, ps_stmt, ps_sql, params.view_of())
+                    let res = exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, ps_stmt, ps_sql, params.view_of(), conn_cancel)
                     cb.autocommit = sess.autocommit
                     let _ = queue_exec_result(mut cb, next_seq(seq), sess.current_db, res, sess.tx.active, false, true).0
                 } else {
@@ -1242,6 +1347,7 @@ priv fn exec_with_lock_retry(
     mut sess: Session,
     sql: str,
     params: [Value],
+    conn_cancel: std.sync.Shared<std.sync.Mutex<bool>>,
 ) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
     let trimmed = sql.trim()
     if trimmed.is_empty() || trimmed == ";" {
@@ -1249,10 +1355,10 @@ priv fn exec_with_lock_retry(
     }
     // Zero-parse fast path for BEGIN/COMMIT/ROLLBACK, then per-connection bounded AST cache
     if fast_parse_stmt(trimmed) is .Some(fast_s) {
-        return exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, fast_s, trimmed, params)
+        return exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, fast_s, trimmed, params, conn_cancel)
     }
     if cb.query_cache.get_view(trimmed) is .Some(cached) {
-        return exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, cached, trimmed, params)
+        return exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, cached, trimmed, params, conn_cancel)
     }
     let parsed = parse_sql(trimmed) catch {
         e => return .Err { code: 1064u16, sqlstate: "42000", msg: "SQL parse error at ${e.pos}: ${e.msg}" }
@@ -1263,7 +1369,7 @@ priv fn exec_with_lock_retry(
         }
         cb.query_cache.insert(trimmed.clone(), parsed.clone())
     }
-    exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, parsed, trimmed, params)
+    exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, parsed, trimmed, params, conn_cancel)
 }
 
 priv fn unwrap_set_stmt(stmt: Stmt) -> Stmt {
@@ -1381,6 +1487,7 @@ priv fn exec_stmt_with_lock_retry(
     stmt: Stmt,
     raw_sql: str,
     params: [Value],
+    conn_cancel: std.sync.Shared<std.sync.Mutex<bool>>,
 ) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
     let deadline_ns = std.sys.Clock.now() + sess.lock_wait_timeout_ms * 1_000_000u64
     let backoff_ms: i64 = 1
@@ -1395,7 +1502,7 @@ priv fn exec_stmt_with_lock_retry(
         match resolved {
             .Err(err) => return err,
             .Ok((inner_stmt, inner_sql, inner_params)) => {
-                return exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, inner_stmt, inner_sql, inner_params.view_of())
+                return exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, inner_stmt, inner_sql, inner_params.view_of(), conn_cancel)
             }
         }
     }
@@ -1789,6 +1896,18 @@ priv fn exec_stmt_with_lock_retry(
         match move pin_res {
             .Err(perr) => return perr,
             .Ok(.Some(snap)) => {
+                // Cooperative client-disconnect cancellation: the connection's
+                // monotone watchdog flag joins the pin cancel flags, so every
+                // scan/join/group/sort loop aborts within milliseconds of the
+                // client going away — and the checked release below still unpins
+                // everything (no leaked pins, no mutex held).
+                snap.snap_eng.snap_cancel_flags.push_linear(std.sync.Shared.share(conn_cancel))
+                if sess.max_statement_time_ms > 0u64 {
+                    let qdl = std.sys.Clock.now() + sess.max_statement_time_ms * 1_000_000u64
+                    if snap.snap_eng.snap_deadline_ns == 0u64 || qdl < snap.snap_eng.snap_deadline_ns {
+                        snap.snap_eng.snap_deadline_ns = qdl
+                    }
+                }
                 let r = exec_select_on_snapshot(mut snap, mut sess, sel, params)
                 let pin_res_chk = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
                     release_select_snapshot_checked(mut eng, move snap, std.sys.Clock.now())
@@ -1805,10 +1924,53 @@ priv fn exec_stmt_with_lock_retry(
     while true {
         let (res, has_wal, wal_reply, wake_tok): (ExecResult, bool, Option<std.sync.Channel<bool>>, LockWakeToken) = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
             let wake_tok = eng.locks.wake_token()
-            let r = if sess.tx.active && eng.locks.wait_turn(sess.tx.tx_id) == 2u64 {
+            // Read-only SELECTs on the in-mutex fallback path (views,
+            // information_schema, advisory functions) get the same cooperative
+            // cancellation: the flag rides the engine's cancel slot only for the
+            // duration of THIS mutex acquisition, so concurrent sessions can
+            // never observe another connection's disconnect. Writes are never
+            // cancelled mid-statement — statement atomicity is preserved.
+            let cancelable_read = eff_stmt is .Select(_) && !sess.tx.active
+            let saved_dl = eng.snap_deadline_ns
+            if cancelable_read {
+                eng.snap_cancel_flags.push_linear(std.sync.Shared.share(conn_cancel))
+                if sess.max_statement_time_ms > 0u64 {
+                    let qdl2 = std.sys.Clock.now() + sess.max_statement_time_ms * 1_000_000u64
+                    if eng.snap_deadline_ns == 0u64 || qdl2 < eng.snap_deadline_ns {
+                        eng.snap_deadline_ns = qdl2
+                    }
+                }
+            }
+            let r0 = if sess.tx.active && eng.locks.wait_turn(sess.tx.tx_id) == 2u64 {
                 ExecResult.Err { code: 1205u16, sqlstate: "HY000", msg: "Queued behind earlier row lock waiter" }
             } else {
                 execute_stmt(mut eng, mut sess, stmt, raw_sql, params, true)
+            }
+            // Aborted scans bail out of their loops and return truncated rows —
+            // while the cancel flag is still pushed and the deadline still set,
+            // convert a silently truncated success into the explicit abort error
+            // (the pinned-snapshot path does the same in exec_select_on_snapshot).
+            let r = if cancelable_read && eng.is_snapshot_aborted() {
+                if r0 is .Rows { .. } {
+                    ExecResult.Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" }
+                } else {
+                    r0
+                }
+            } else {
+                r0
+            }
+            if cancelable_read {
+                eng.snap_deadline_ns = saved_dl
+                // pop exactly the flag pushed above (nothing else can run inside
+                // this mutex acquisition): take the vec out and put it back
+                let vf = move eng.snap_cancel_flags
+                if vf.len() > 0u64 {
+                    try {
+                        let cf = vf.pop()?
+                        std.sync.Shared.release_mutex(move cf)
+                    } catch { _ => {} }
+                }
+                eng.snap_cancel_flags = move vf
             }
             if r is .Err { code: 1205u16, .. } && sess.tx.active {
                 eng.locks.register_last_waiter(sess.tx.tx_id)

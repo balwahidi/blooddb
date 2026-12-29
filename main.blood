@@ -14,7 +14,7 @@ pub fn main() fails { std.sys.IoError } {
         let _ = GlibcMalloc.mallopt(-3, 131072)
         let _ = GlibcMalloc.mallopt(-8, 2)
     }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, LibcRecv } {
         let args = std.os.args()
         let port: u16 = 3307u16
         let data_dir: str = "./blooddb-data"
@@ -122,6 +122,10 @@ pub fn main() fails { std.sys.IoError } {
             let flusher = fork {
                 run_group_commit_flusher(wal_path, no_fsync, gc_ch)
             }
+            let cancel_reg = std.sync.Shared.new_mutex(Vec.new_linear())
+            let watchdog = fork {
+                run_cancel_watchdog(cancel_reg)
+            }
             let acceptor = fork {
                 let next_conn_id: u64 = 1u64
                 while true {
@@ -148,7 +152,7 @@ pub fn main() fails { std.sys.IoError } {
                 while true {
                     let item = ch.recv() catch { _ => break }
                     let (cfd, cid) = item
-                    handle_mysql_client(move cfd, cid, shared_w, gc_w, cfg_w, wait_timeout_ms, max_packet)
+                    handle_mysql_client(move cfd, cid, shared_w, gc_w, cfg_w, wait_timeout_ms, max_packet, cancel_reg)
                 }
                 GroupCommitSink.release(move gc_w)
                 std.sync.Shared.release_mutex_with(move shared_w) { move e => e.release() }
@@ -156,6 +160,12 @@ pub fn main() fails { std.sys.IoError } {
             std.tasks.Task.join_ok(move acceptor)
             GroupCommitSink.release(move gc_sink)
             std.tasks.Task.join_ok(move flusher)
+            std.tasks.Task.join_ok(move watchdog)
+            std.sync.Shared.release_mutex_with(move cancel_reg) { move slots =>
+                Vec.drain_with(move slots) { move s =>
+                    std.sync.Shared.release_mutex(move s.flag)
+                }
+            }
         }
         drain_group_commit_channel(move gc_ch)
         std.sync.Channel.close_drain(move ch) { move item =>
