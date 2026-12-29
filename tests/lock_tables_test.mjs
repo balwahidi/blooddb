@@ -60,8 +60,9 @@ async function run() {
     // 3. conflicting LOCK TABLES fails atomically (no partial acquisition)
     await a.query('CREATE TABLE lt3 (id INT PRIMARY KEY)');
     await assert.rejects(b.query('LOCK TABLES lt3 WRITE, lt READ'), /lock|Lock/i);
-    // lt3 must not be locked by b after the failed atomic attempt
-    await assert.rejects(b.query('INSERT INTO lt3 VALUES (1)'), /lock|Lock|not locked/i);
+    // atomicity: lt3 must NOT be locked by b after the failed attempt, so any
+    // other connection can write it, and b itself is not in locked mode
+    await b.query('INSERT INTO lt3 VALUES (1)');
     ok('conflicting LOCK TABLES fails atomically');
 
     // 4. UNLOCK TABLES releases; other connections proceed
@@ -91,11 +92,13 @@ async function run() {
     await a.query('START TRANSACTION');
     await a.query('INSERT INTO lt VALUES (7, 70)');
     await a.query('LOCK TABLES lt WRITE'); // implicit commit
-    const [cnt] = await b.query('SELECT COUNT(*) c FROM lt');
-    // the row is visible pre-UNLOCK? b is locked out of lt entirely; use lt2 probe instead
+    // b is locked out of lt while a holds the WRITE lock
+    await assert.rejects(b.query('SELECT COUNT(*) c FROM lt'), /lock|Lock/i);
     await a.query('UNLOCK TABLES');
     const [cnt2] = await b.query('SELECT COUNT(*) c FROM lt');
     assert.ok(Number(cnt2[0].c) >= 5);
+    const [v7] = await b.query('SELECT v FROM lt WHERE id = 7');
+    assert.equal(Number(v7[0].v), 70);
     ok('LOCK TABLES implicit commit visible after unlock');
 
     console.log(`ALL PASS (${passed} groups)`);
