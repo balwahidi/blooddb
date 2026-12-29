@@ -3089,7 +3089,7 @@ priv fn try_indexed_scan(
     where_opt: Option<Expr>,
     params: [Value],
 ) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
-    if (sess.tx.active && !sess.tx_current_read && sess.tx.isolation_level == "REPEATABLE READ") || tx_touches_table(sess.tx, db_k, tbl_k) { return .None }
+    if sess.tx.active && !sess.tx_current_read && sess.tx.isolation_level == "REPEATABLE READ" { return .None }
     if where_opt is .Some(w) {
         if extract_eq_pred(w, eng, sess, params) is .Some((col_name, val)) {
             if eng.dbs.get_view(db_k) is .Some(d) {
@@ -3113,16 +3113,92 @@ priv fn try_indexed_scan(
                             if lookup_val is .Dec(ovd) && Decimal.is_overflow(ovd) { return .None }
                             if t.lookup_by_col(ci, lookup_val) is .Some(rids) {
                                 let out: Vec<LiveRow> = []
+                                let hit_keys: Map<str, bool> = Map.new()
                                 let i: u64 = 0u64
                                 while i < rids.len() {
                                     let rid = rids[i]
                                     if eng.page_store.read_slot(t.page_table_id, rid) is .Some(rs) {
                                         if rs.alive {
                                             let rg = eng.page_store.read_slot_gen(t.page_table_id, rid)
+                                            hit_keys.insert("${rid}:${rg}", true)
                                             out.push(LiveRow { row_id: rid, row_gen: rg, vals: rs.vals.clone() })
                                         }
                                     }
                                     i = i + 1u64
+                                }
+                                if sess.tx.active {
+                                    // merge this transaction's overlay in O(tx ops):
+                                    // per-key final image first (insert/update/delete
+                                    // sequencing), then drop or replace overridden base
+                                    // hits and append overlay rows that newly match the
+                                    // equality key — including updates that moved a row
+                                    // INTO the probed value
+                                    let o_keys: Vec<str> = []
+                                    let o_pos: Map<str, u64> = Map.new()
+                                    let o_alive: Vec<bool> = []
+                                    let o_rows: Vec<LiveRow> = []
+                                    let oi: u64 = 0u64
+                                    while oi < sess.tx.ops.len() {
+                                        let op = sess.tx.ops[oi]
+                                        if op.db == db_k && op.table == tbl_k && (op.table_id == 0u64 || op.table_id == t.page_table_id) {
+                                            let op_key = "${op.row_id}:${op.row_gen}"
+                                            let pos: u64 = 0u64
+                                            if o_pos.lookup(op_key.clone()) is .Some(ep) {
+                                                pos = ep
+                                            } else {
+                                                pos = o_keys.len()
+                                                o_pos.insert(op_key.clone(), pos)
+                                                o_keys.push(op_key.clone())
+                                                o_alive.push(true)
+                                                o_rows.push(LiveRow { row_id: op.row_id, row_gen: op.row_gen, vals: [] })
+                                            }
+                                            match op.kind {
+                                                .Insert | .Update => {
+                                                    o_rows[pos].vals = op.vals.clone()
+                                                    o_alive[pos] = true
+                                                }
+                                                .Delete => {
+                                                    o_alive[pos] = false
+                                                }
+                                                .AutoInc => {}
+                                            }
+                                        }
+                                        oi = oi + 1u64
+                                    }
+                                    if o_keys.len() > 0u64 {
+                                        let ncol = t.cols.len()
+                                        let row_matches = true
+                                        let merged: Vec<LiveRow> = []
+                                        // base hits: drop tombstoned/updated-away, replace updated
+                                        let bi2: u64 = 0u64
+                                        while bi2 < out.len() {
+                                            let bk = "${out[bi2].row_id}:${out[bi2].row_gen}"
+                                            if o_pos.lookup(bk) is .Some(op2) {
+                                                if o_alive[op2] && ci < o_rows[op2].vals.len() && Value.cmp(o_rows[op2].vals[ci], val) == Ordering.Equal {
+                                                    merged.push(o_rows[op2].clone())
+                                                }
+                                            } else {
+                                                merged.push(out[bi2].clone())
+                                            }
+                                            bi2 = bi2 + 1u64
+                                        }
+                                        // overlay rows outside the base hits: inserts and
+                                        // rows updated into the probed key
+                                        let ok2: u64 = 0u64
+                                        while ok2 < o_keys.len() {
+                                            if o_alive[ok2] {
+                                                if !(hit_keys.lookup(o_keys[ok2].clone()) is .Some(_)) {
+                                                    if ci < o_rows[ok2].vals.len() {
+                                                        if Value.cmp(o_rows[ok2].vals[ci], val) == Ordering.Equal {
+                                                            merged.push(o_rows[ok2].clone())
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            ok2 = ok2 + 1u64
+                                        }
+                                        return .Some((t.cols.clone(), merged))
+                                    }
                                 }
                                 return .Some((t.cols.clone(), out))
                             }
@@ -10471,6 +10547,109 @@ priv fn apply_assignments_with_new(
     .Some(out)
 }
 
+// O(1) FK parent existence check: point-index probe on the referenced column
+// plus ordered application of this transaction's own overlay ops on the
+// referenced table. Base tables only ever hold committed rows (transactional
+// writes buffer in the overlay until commit), so no cross-transaction
+// visibility filtering is needed — only the caller's own uncommitted changes.
+// Returns .None when no usable index exists or the probe type cannot be
+// encoded exactly in the column's domain: the caller then uses the scan path.
+priv fn fk_parent_exists_indexed(
+    eng: Engine,
+    sess: Session,
+    db_k: str,
+    ref_tbl: str,
+    ref_col: str,
+    v: Value,
+) -> Option<bool> {
+    if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(ref_tbl) is .Some(t) {
+            if t.col_index(ref_col) is .Some(rci) {
+                // adapt the probe into the referenced column's encoding domain
+                // exactly as lookup_by_col does; anything inexact falls back to scan
+                let probe = v.clone()
+                let ct = t.cols[rci].ty
+                let is_dec_col = ct is .Decimal { .. }
+                let is_float_col = ct is .Float || ct is .Double
+                let is_int_col = ct is .TinyInt || ct is .SmallInt || ct is .Int || ct is .BigInt
+                let is_text_col = ct is .Varchar || ct is .Text || ct is .Enum
+                if is_dec_col {
+                    if v is .Float(_) { return .None }
+                    if v is .Int(n) { probe = .Dec(Decimal.from_i64(n, 0u8)) }
+                    if !(v is .Dec(_) || v is .Int(_)) { return .None }
+                } else if is_float_col {
+                    if v is .Int(n) { probe = .Float(n.to_f64()) }
+                    if v is .Dec(pd) { probe = .Float(Decimal.to_f64(pd)) }
+                    if !(v is .Float(_) || v is .Int(_) || v is .Dec(_)) { return .None }
+                } else if is_int_col {
+                    if !(v is .Int(_)) { return .None }
+                } else if is_text_col {
+                    if !(v is .Text(_)) { return .None }
+                }
+                if t.lookup_by_col(rci, probe.clone()) is .Some(base_rids) {
+                    // ordered overlay application over rows relevant to this key:
+                    // a row matches when its final overlaid image has ref_col == v,
+                    // and base hits stop matching when the overlay deletes them or
+                    // updates their referenced value away
+                    // per-row final overlay state: true = visible and matching,
+                    // false = deleted or updated away. in-order application so
+                    // insert-then-update-away and delete-then-reinsert sequence
+                    // correctly; temp-insert row ids never collide with base ids
+                    let overlay_rows: Map<str, bool> = Map.new()
+                    if sess.tx.active {
+                        let oi: u64 = 0u64
+                        while oi < sess.tx.ops.len() {
+                            let op = sess.tx.ops[oi]
+                            if op.db == db_k && op.table == ref_tbl && (op.table_id == 0u64 || op.table_id == t.page_table_id) {
+                                let op_key = "${op.row_id}:${op.row_gen}"
+                                match op.kind {
+                                    .Insert | .Update => {
+                                        if rci < op.vals.len() {
+                                            overlay_rows.insert(op_key, Value.cmp(op.vals[rci], v) == Ordering.Equal)
+                                        }
+                                    }
+                                    .Delete => {
+                                        overlay_rows.insert(op_key, false)
+                                    }
+                                    .AutoInc => {}
+                                }
+                            }
+                            oi = oi + 1u64
+                        }
+                    }
+                    let ovk = overlay_rows.keys()
+                    let ovi: u64 = 0u64
+                    while ovi < ovk.len() {
+                        if overlay_rows.lookup(ovk[ovi].clone()) is .Some(m) {
+                            if m { return .Some(true) }
+                        }
+                        ovi = ovi + 1u64
+                    }
+                    let bi: u64 = 0u64
+                    while bi < base_rids.len() {
+                        let rid = base_rids[bi]
+                        if eng.page_store.read_slot(t.page_table_id, rid) is .Some(rs) {
+                            if rs.alive {
+                                let rg = eng.page_store.read_slot_gen(t.page_table_id, rid)
+                                let bkey = "${rid}:${rg}"
+                                if !(overlay_rows.lookup(bkey) is .Some(false)) {
+                                    // exact probe encoding guarantees equality for
+                                    // the adapted domains above
+                                    return .Some(true)
+                                }
+                            }
+                        }
+                        bi = bi + 1u64
+                    }
+                    return .Some(false)
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
 priv fn check_fk_parents(
     eng: Engine,
     sess: Session,
@@ -10495,23 +10674,33 @@ priv fn check_fk_parents(
                 if !Value.is_null(v) {
                     let ref_tbl = ascii_to_lower(fk.ref_table)
                     let ref_col = ascii_to_lower(fk.ref_cols[0])
-                    if scan_table_visible(eng, sess, db_k, ref_tbl) is .Some((rcols, rrows)) {
-                        let rci: Option<u64> = .None
-                        let k: u64 = 0u64
-                        while k < rcols.len() {
-                            if ascii_to_lower(rcols[k].name) == ref_col { rci = .Some(k); break }
-                            k = k + 1u64
+                    // O(1) indexed probe first; only when no usable index or
+                    // inexact probe domain do we pay for the visible-row scan
+                    let fk_found: Option<bool> = fk_parent_exists_indexed(eng, sess, db_k, ref_tbl.clone(), ref_col.clone(), v.clone())
+                    let resolved = if fk_found is .Some(_) { fk_found } else {
+                        let scan_found: Option<bool> = .None
+                        if scan_table_visible(eng, sess, db_k, ref_tbl) is .Some((rcols, rrows)) {
+                            let rci: Option<u64> = .None
+                            let k: u64 = 0u64
+                            while k < rcols.len() {
+                                if ascii_to_lower(rcols[k].name) == ref_col { rci = .Some(k); break }
+                                k = k + 1u64
+                            }
+                            if rci is .Some(rk) {
+                                let sf = false
+                                let ri: u64 = 0u64
+                                while ri < rrows.len() {
+                                    if Value.cmp(rrows[ri].vals[rk], v) == Ordering.Equal { sf = true; break }
+                                    ri = ri + 1u64
+                                }
+                                scan_found = .Some(sf)
+                            }
                         }
-                        if rci is .Some(rk) {
-                            let found = false
-                            let ri: u64 = 0u64
-                            while ri < rrows.len() {
-                                if Value.cmp(rrows[ri].vals[rk], v) == Ordering.Equal { found = true; break }
-                                ri = ri + 1u64
-                            }
-                            if !found {
-                                return .Err("Cannot add or update a child row: a foreign key constraint fails (`$ref_tbl`.`$ref_col`)")
-                            }
+                        scan_found
+                    }
+                    if resolved is .Some(fin) {
+                        if !fin {
+                            return .Err("Cannot add or update a child row: a foreign key constraint fails (`$ref_tbl`.`$ref_col`)")
                         }
                     }
                 }
