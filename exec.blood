@@ -2921,6 +2921,26 @@ struct JoinedRow {
     targets: Vec<LockTarget>,
 }
 
+// Rows produced by evaluating a table factor or join, together with the exact
+// (col_names, qual_names) shape every row carries. The shape is known even when
+// rows is empty, so wildcard result headers never depend on a sample row and
+// outer joins can null-pad an empty side with its exact schema columns.
+struct ShapedRows {
+    rows: Vec<JoinedRow>,
+    col_names: Vec<str>,
+    col_quals: Vec<str>,
+}
+
+priv fn concat_shape(a_names: [str], a_quals: [str], b_names: [str], b_quals: [str]) -> (Vec<str>, Vec<str>) {
+    let names: Vec<str> = []
+    let quals: Vec<str> = []
+    let i: u64 = 0u64
+    while i < a_names.len { names.push(a_names[i].clone()); quals.push(a_quals[i].clone()); i = i + 1u64 }
+    let j: u64 = 0u64
+    while j < b_names.len { names.push(b_names[j].clone()); quals.push(b_quals[j].clone()); j = j + 1u64 }
+    (names, quals)
+}
+
 priv fn exec_select(
     mut eng: Engine,
     mut sess: Session,
@@ -5022,10 +5042,11 @@ priv fn run_select_joined_scoped(
     }
 
     // 2. Build FROM + JOINs
-    let working: Vec<JoinedRow> = []
-    if sel.from is .None {
-        working.push(JoinedRow { eval_row: outer_row.clone(), targets: [] })
+    let working_shaped: ShapedRows = if sel.from is .None {
+        let single: Vec<JoinedRow> = [JoinedRow { eval_row: outer_row.clone(), targets: [] }]
+        ShapedRows { rows: single, col_names: outer_row.col_names.clone(), col_quals: outer_row.qual_names.clone() }
     } else if sel.from is .Some(from_tf) {
+        let working: ShapedRows = ShapedRows { rows: [], col_names: [], col_quals: [] }
         // Fast index path for single base table without joins
         let used_fast = false
         if sel.joins.len() == 0u64 {
@@ -5047,11 +5068,27 @@ priv fn run_select_joined_scoped(
             while ji < sel.joins.len() {
                 let jc = sel.joins[ji]
                 let right_rows = eval_table_factor(eng, mut sess, jc.right, cte_map, outer_row, params)
-                working = exec_join(eng, mut sess, working, right_rows, jc.kind, jc.on_expr, params)
+                if pad_empty_outer_join(eng, working, right_rows, jc.kind, jc.on_expr) is .Some(padded) {
+                    working = padded
+                } else {
+                    let (jn, jq) = concat_shape(working.col_names.view_of(), working.col_quals.view_of(), right_rows.col_names.view_of(), right_rows.col_quals.view_of())
+                    let jrows = exec_join(eng, mut sess, working.rows.view_of(), right_rows.rows.view_of(), jc.kind, jc.on_expr, params)
+                    working = ShapedRows { rows: jrows, col_names: move jn, col_quals: move jq }
+                }
                 ji = ji + 1u64
             }
         }
+        working
+    } else {
+        ShapedRows { rows: [], col_names: [], col_quals: [] }
     }
+
+    // 2b. Wildcard header shape: carried out of the FROM/JOIN evaluation itself,
+    // so exact column metadata is known even when the scan yields zero rows and
+    // no table factor ever has to be re-executed for metadata.
+    let ShapedRows { rows, col_names, col_quals } = working_shaped
+    let shape_row = EvalRow { col_names, qual_names: col_quals, vals: [] }
+    let working: Vec<JoinedRow> = rows
 
     // 3. WHERE filter
     let filtered: Vec<JoinedRow> = []
@@ -5123,7 +5160,7 @@ priv fn run_select_joined_scoped(
         }
 
         // Build result column headers
-        proj_cols = build_select_headers(sel.items, if filtered.len() > 0u64 { filtered[0].eval_row } else { EvalRow.empty() })
+        proj_cols = build_select_headers(sel.items, shape_row)
 
         // Evaluate each group
         let gi: u64 = 0u64
@@ -5141,11 +5178,28 @@ priv fn run_select_joined_scoped(
                 let out_quals: Vec<str> = []
                 let ii: u64 = 0u64
                 while ii < sel.items.len() {
-                    let v = eval_agg_expr(eng, sess, sel.items[ii].expr, grp, params)
-                    let cname = select_item_name(sel.items[ii], ii)
-                    out_vals.push(move v)
-                    out_names.push(ascii_to_lower(cname))
-                    out_quals.push("")
+                    // Wildcards in an aggregate projection expand into exactly the
+                    // same columns build_select_headers emits (as NULL placeholders),
+                    // so header count and row value count always match and aggregate
+                    // values never shift into the wrong column.
+                    if sel.items[ii].expr is .Star { table: star_tbl } {
+                        let pref = if star_tbl.is_empty() { "" } else { "${ascii_to_lower(star_tbl)}." }
+                        let ci: u64 = 0u64
+                        while ci < shape_row.col_names.len() {
+                            if pref.is_empty() || shape_row.qual_names[ci].starts_with(pref) {
+                                out_vals.push(.Null)
+                                out_names.push(shape_row.col_names[ci].clone())
+                                out_quals.push(shape_row.qual_names[ci].clone())
+                            }
+                            ci = ci + 1u64
+                        }
+                    } else {
+                        let v = eval_agg_expr(eng, sess, sel.items[ii].expr, grp, params)
+                        let cname = select_item_name(sel.items[ii], ii)
+                        out_vals.push(move v)
+                        out_names.push(ascii_to_lower(cname))
+                        out_quals.push("")
+                    }
                     ii = ii + 1u64
                 }
                 let er = EvalRow { col_names: out_names, qual_names: out_quals, vals: out_vals }
@@ -5155,8 +5209,7 @@ priv fn run_select_joined_scoped(
         }
     } else {
         // Non-aggregate projection (handles *, t.*, aliases)
-        let sample_row = if filtered.len() > 0u64 { filtered[0].eval_row } else { EvalRow.empty() }
-        proj_cols = build_select_headers(sel.items, sample_row)
+        proj_cols = build_select_headers(sel.items, shape_row)
 
         let ri: u64 = 0u64
         while ri < filtered.len() {
@@ -5170,8 +5223,13 @@ priv fn run_select_joined_scoped(
                 match sel.items[ii].expr {
                     .Star { table: star_tbl } => {
                         let pref = if star_tbl.is_empty() { "" } else { "${ascii_to_lower(star_tbl)}." }
+                        // Scan only the factor's own columns (the schema shape width
+                        // used by build_select_headers), never the trailing outer_row
+                        // values correlated rows carry for expression lookup — copying
+                        // those would emit extra unannounced values and shift every
+                        // subsequent projected column.
                         let ci: u64 = 0u64
-                        while ci < src.vals.len() {
+                        while ci < src.vals.len() && ci < shape_row.col_names.len() {
                             if pref.is_empty() || src.qual_names[ci].starts_with(pref) {
                                 out_vals.push(src.vals[ci].clone())
                                 out_names.push(src.col_names[ci].clone())
@@ -5873,7 +5931,7 @@ priv fn build_joined_from_live(
     tcols: [ColDef],
     lrows: [LiveRow],
     outer_row: EvalRow,
-) -> Vec<JoinedRow> {
+) -> ShapedRows {
     let base_names: Vec<str> = []
     let base_quals: Vec<str> = []
     let ci: u64 = 0u64
@@ -5889,7 +5947,11 @@ priv fn build_joined_from_live(
         let cn = base_names.clone()
         let qn = base_quals.clone()
         let vs = lrows[ri].vals.clone()
-        // Append outer_row for correlated subqueries
+        // Append outer_row for correlated lookups. Rows carry it, but the
+        // ShapedRows schema shape below deliberately does NOT: outer columns
+        // belong to the enclosing query, not this factor. Otherwise null-padding
+        // an empty outer-join side would emit NULL copies that precede and
+        // shadow the real outer-query values in merged rows.
         let oi: u64 = 0u64
         while oi < outer_row.vals.len() {
             cn.push(outer_row.col_names[oi].clone())
@@ -5901,7 +5963,8 @@ priv fn build_joined_from_live(
         out.push(JoinedRow { eval_row: EvalRow { col_names: cn, qual_names: qn, vals: vs }, targets: move tgts })
         ri = ri + 1u64
     }
-    out
+    // Schema shape describes ONLY this factor's own columns (see above).
+    ShapedRows { rows: out, col_names: base_names, col_quals: base_quals }
 }
 
 priv fn eval_table_factor(
@@ -5911,7 +5974,7 @@ priv fn eval_table_factor(
     cte_map: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
     outer_row: EvalRow,
     params: [Value],
-) -> Vec<JoinedRow> needs { std.sys.Clock } {
+) -> ShapedRows needs { std.sys.Clock } {
     match tf {
         .Base { db, name, alias } => {
             let db_k = resolve_db(db, sess)
@@ -5925,7 +5988,7 @@ priv fn eval_table_factor(
 
             // Virtual information_schema tables
             if db_k == "information_schema" {
-                return query_information_schema(eng, tbl_k, eff_alias)
+                return query_information_schema(eng, tbl_k, eff_alias).1
             }
 
             // Check views
@@ -5939,7 +6002,7 @@ priv fn eval_table_factor(
             if scan_table_visible(eng, sess, db_k, tbl_k) is .Some((tcols, lrows)) {
                 return build_joined_from_live(db_k, tbl_k, eff_alias, tcols, lrows, outer_row)
             }
-            []
+            ShapedRows { rows: [], col_names: [], col_quals: [] }
         }
         .Subquery { query, alias } => {
             let (scols, srows) = run_select_readonly_scoped(eng, mut sess, query, outer_row, clone_cte_map(cte_map), params)
@@ -5951,7 +6014,13 @@ priv fn eval_table_factor(
             let ji: u64 = 0u64
             while ji < joins.len() {
                 let r = eval_table_factor(eng, mut sess, joins[ji].right, cte_map, outer_row, params)
-                acc = exec_join(eng, mut sess, acc, r, joins[ji].kind, joins[ji].on_expr, params)
+                if pad_empty_outer_join(eng, acc, r, joins[ji].kind, joins[ji].on_expr) is .Some(padded) {
+                    acc = padded
+                } else {
+                    let (jn, jq) = concat_shape(acc.col_names.view_of(), acc.col_quals.view_of(), r.col_names.view_of(), r.col_quals.view_of())
+                    let jrows = exec_join(eng, mut sess, acc.rows.view_of(), r.rows.view_of(), joins[ji].kind, joins[ji].on_expr, params)
+                    acc = ShapedRows { rows: jrows, col_names: move jn, col_quals: move jq }
+                }
                 ji = ji + 1u64
             }
             acc
@@ -5959,7 +6028,7 @@ priv fn eval_table_factor(
     }
 }
 
-priv fn build_joined_from_result(eff_alias: str, cols: [ResultCol], rows: [Vec<Value>]) -> Vec<JoinedRow> {
+priv fn build_joined_from_result(eff_alias: str, cols: [ResultCol], rows: [Vec<Value>]) -> ShapedRows {
     let base_names: Vec<str> = []
     let base_quals: Vec<str> = []
     let ci: u64 = 0u64
@@ -5978,7 +6047,7 @@ priv fn build_joined_from_result(eff_alias: str, cols: [ResultCol], rows: [Vec<V
         })
         ri = ri + 1u64
     }
-    out
+    ShapedRows { rows: out, col_names: base_names, col_quals: base_quals }
 }
 
 priv fn merge_joined_rows(l: JoinedRow, r: JoinedRow) -> JoinedRow {
@@ -6001,21 +6070,28 @@ priv fn merge_joined_rows(l: JoinedRow, r: JoinedRow) -> JoinedRow {
     JoinedRow { eval_row: EvalRow { col_names: cn, qual_names: qn, vals: vs }, targets: move tgts }
 }
 
-priv fn make_null_pad(sample: JoinedRow) -> JoinedRow {
+// Null-padded placeholder row for outer joins, built from the side's exact
+// schema shape so even a completely empty nullable side contributes its full
+// column set (as NULLs) instead of zero columns.
+priv fn make_null_pad_from_shape(col_names: [str], col_quals: [str]) -> JoinedRow {
     let vs: Vec<Value> = []
-    let i: u64 = 0u64
-    while i < sample.eval_row.col_names.len() {
+    let cn: Vec<str> = []
+    let qn: Vec<str> = []
+    let ci: u64 = 0u64
+    while ci < col_names.len {
         vs.push(.Null)
-        i = i + 1u64
+        cn.push(col_names[ci].clone())
+        qn.push(col_quals[ci].clone())
+        ci = ci + 1u64
     }
     JoinedRow {
-        eval_row: EvalRow {
-            col_names: sample.eval_row.col_names.clone(),
-            qual_names: sample.eval_row.qual_names.clone(),
-            vals: vs,
-        },
+        eval_row: EvalRow { col_names: cn, qual_names: qn, vals: vs },
         targets: [],
     }
+}
+
+priv fn make_null_pad(sample: JoinedRow) -> JoinedRow {
+    make_null_pad_from_shape(sample.eval_row.col_names.view_of(), sample.eval_row.qual_names.view_of())
 }
 
 priv fn cross_join(left: [JoinedRow], right: [JoinedRow]) -> Vec<JoinedRow> {
@@ -6361,7 +6437,7 @@ priv fn exec_join(
                 li = li + 1u64
             }
             if !matched {
-                out.push(merge_joined_rows(left_null, right[ri]))
+                out.push(merge_joined_rows(left_null.clone(), right[ri]))
             }
             ri = ri + 1u64
         }
@@ -6383,16 +6459,62 @@ priv fn exec_join(
             ri = ri + 1u64
         }
         if !matched && kind == .Left {
-            out.push(merge_joined_rows(left[li], right_null))
+            out.push(merge_joined_rows(left[li], right_null.clone()))
         }
         li = li + 1u64
     }
     out
 }
 
+// Empty-side outer-join padding, independent of engine/session state so it
+// never interferes with exec_join's signature. Returns .Some(padded) when the
+// nullable side of a LEFT/RIGHT join is completely empty (each row of the other
+// side padded with the empty side's exact schema columns as NULLs), .None otherwise.
+priv fn pad_empty_outer_join(
+    eng: Engine,
+    left: ShapedRows,
+    right: ShapedRows,
+    kind: JoinKind,
+    on_opt: Option<Expr>,
+) -> Option<ShapedRows> needs { std.sys.Clock } {
+    if on_opt is .None { return .None }
+    if kind == .Left && right.rows.len() == 0u64 {
+        let right_null = make_null_pad_from_shape(right.col_names.view_of(), right.col_quals.view_of())
+        let (names, quals) = concat_shape(left.col_names.view_of(), left.col_quals.view_of(), right.col_names.view_of(), right.col_quals.view_of())
+        let out: Vec<JoinedRow> = []
+        let li: u64 = 0u64
+        while li < left.rows.len() {
+            // Mirror exec_join's snapshot-abort cancellation: a snapshot read
+            // racing a checkpoint rotation must bail out promptly instead of
+            // materializing the full padded result.
+            if (li & 255u64) == 0u64 && eng.is_snapshot_aborted() {
+                return .Some(ShapedRows { rows: [], col_names: move names, col_quals: move quals })
+            }
+            out.push(merge_joined_rows(left.rows[li], right_null.clone()))
+            li = li + 1u64
+        }
+        return .Some(ShapedRows { rows: out, col_names: names, col_quals: quals })
+    }
+    if kind == .Right && left.rows.len() == 0u64 {
+        let left_null = make_null_pad_from_shape(left.col_names.view_of(), left.col_quals.view_of())
+        let (names, quals) = concat_shape(left.col_names.view_of(), left.col_quals.view_of(), right.col_names.view_of(), right.col_quals.view_of())
+        let out: Vec<JoinedRow> = []
+        let ri: u64 = 0u64
+        while ri < right.rows.len() {
+            if (ri & 255u64) == 0u64 && eng.is_snapshot_aborted() {
+                return .Some(ShapedRows { rows: [], col_names: move names, col_quals: move quals })
+            }
+            out.push(merge_joined_rows(left_null.clone(), right.rows[ri]))
+            ri = ri + 1u64
+        }
+        return .Some(ShapedRows { rows: out, col_names: names, col_quals: quals })
+    }
+    .None
+}
+
 // ─── Virtual information_schema ───────────────────────────────────────────────
 
-priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec<JoinedRow> {
+priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Vec<ResultCol>, ShapedRows) {
     if tbl_k == "tables" {
         let cols: Vec<ResultCol> = [
             ResultCol { name: "TABLE_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
@@ -6427,7 +6549,7 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec
             }
             di = di + 1u64
         }
-        return build_joined_from_result(eff_alias, cols, rows)
+        return (cols.clone(), build_joined_from_result(eff_alias, cols, rows))
     }
     if tbl_k == "columns" {
         let cols: Vec<ResultCol> = [
@@ -6477,7 +6599,7 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec
             }
             di = di + 1u64
         }
-        return build_joined_from_result(eff_alias, cols, rows)
+        return (cols.clone(), build_joined_from_result(eff_alias, cols, rows))
     }
     if tbl_k == "statistics" {
         let cols: Vec<ResultCol> = [
@@ -6528,7 +6650,7 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec
             }
             di = di + 1u64
         }
-        return build_joined_from_result(eff_alias, cols, rows)
+        return (cols.clone(), build_joined_from_result(eff_alias, cols, rows))
     }
     if tbl_k == "schemata" {
         let cols: Vec<ResultCol> = [ResultCol { name: "SCHEMA_NAME", table: eff_alias.clone(), col_type: .Varchar }]
@@ -6541,9 +6663,9 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> Vec
             }
             di = di + 1u64
         }
-        return build_joined_from_result(eff_alias, cols, rows)
+        return (cols.clone(), build_joined_from_result(eff_alias, cols, rows))
     }
-    []
+    ([], ShapedRows { rows: [], col_names: [], col_quals: [] })
 }
 
 // ─── SHOW statements ──────────────────────────────────────────────────────────
@@ -7819,6 +7941,107 @@ pub fn release_select_snapshot_checked(
 }
 
 // ─── End-to-end Engine Test (OLTP order, rollback, FULLTEXT, WAL recovery) ──
+
+test "empty wildcard select keeps exact column metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_wildmeta", true)
+        defer eng.release()
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE app_test", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE app_test", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE t1 (x INT, y VARCHAR(32))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO t1 VALUES (1, 'a'), (2, 'b')", []) is .Ok { affected_rows: 2u64, .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE empty_tbl (a INT, b VARCHAR(16))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE t2 (x INT, z VARCHAR(8))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO t2 VALUES (1, 'p')", []) is .Ok { affected_rows: 1u64, .. }
+
+        // 1. Filtered empty base table: exact wildcard metadata, zero rows
+        let r1 = execute_sql(mut eng, mut sess, "SELECT * FROM t1 WHERE x > 100", [])
+        assert r1 is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 2u64
+        if r1 is .Rows { cols, .. } {
+            assert cols[0].name == "x" && cols[1].name == "y"
+        }
+
+        // 2. Empty table: exact metadata, zero rows
+        let r2 = execute_sql(mut eng, mut sess, "SELECT * FROM empty_tbl", [])
+        assert r2 is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 2u64
+        if r2 is .Rows { cols, .. } {
+            assert cols[0].name == "a" && cols[1].name == "b"
+        }
+
+        // 3. Qualified wildcards on empty results
+        let r3 = execute_sql(mut eng, mut sess, "SELECT t1.* FROM t1 WHERE x > 100", [])
+        assert r3 is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 2u64
+        if r3 is .Rows { cols, .. } {
+            assert cols[0].name == "x" && cols[1].name == "y"
+        }
+        let r3b = execute_sql(mut eng, mut sess, "SELECT a.* FROM t1 a WHERE a.x > 100", [])
+        assert r3b is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 2u64
+        if r3b is .Rows { cols, .. } {
+            assert cols[0].name == "x" && cols[1].name == "y"
+        }
+
+        // 4a. Inner join with impossible WHERE: combined metadata in join order
+        let r4 = execute_sql(mut eng, mut sess, "SELECT * FROM t1 JOIN t2 ON t1.x = t2.x WHERE 1=0", [])
+        assert r4 is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 4u64
+        if r4 is .Rows { cols, .. } {
+            assert cols[0].name == "x" && cols[1].name == "y" && cols[2].name == "x" && cols[3].name == "z"
+        }
+
+        // 4b. Qualified multi-wildcard over LEFT JOIN with empty result
+        let r5 = execute_sql(mut eng, mut sess, "SELECT t1.*, t2.* FROM t1 LEFT JOIN t2 ON t1.x = t2.x WHERE 1=0", [])
+        assert r5 is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 4u64
+        if r5 is .Rows { cols, .. } {
+            assert cols[0].name == "x" && cols[1].name == "y" && cols[2].name == "x" && cols[3].name == "z"
+        }
+
+        // 4c. Join where the ON matches nothing at all (zero working rows before WHERE)
+        let r6 = execute_sql(mut eng, mut sess, "SELECT * FROM t1 JOIN t2 ON t1.x = t2.x AND t1.x > 100", [])
+        assert r6 is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 4u64
+
+        // 5. LEFT JOIN with nonempty left and EMPTY right: right columns are exact-schema NULL pads
+        let rl = execute_sql(mut eng, mut sess, "SELECT r.* FROM t1 l LEFT JOIN empty_tbl r ON l.x = r.a WHERE l.x = 1", [])
+        assert rl is .Rows { cols, rows } && rows.len() == 1u64 && cols.len() == 2u64
+        if rl is .Rows { cols, rows } {
+            assert cols[0].name == "a" && cols[1].name == "b"
+            assert Value.is_null(rows[0][0]) && Value.is_null(rows[0][1])
+        }
+        let rl2 = execute_sql(mut eng, mut sess, "SELECT * FROM t1 l LEFT JOIN empty_tbl r ON l.x = r.a WHERE l.x = 1", [])
+        assert rl2 is .Rows { cols, rows } && rows.len() == 1u64 && cols.len() == 4u64
+        if rl2 is .Rows { rows, .. } {
+            assert rows[0][0] == .Int(1) && rows[0][1] == .Text("a")
+            assert Value.is_null(rows[0][2]) && Value.is_null(rows[0][3])
+        }
+
+        // 6. Aggregate with wildcard: header count matches row value count, aggregate lands under its own column
+        let ra = execute_sql(mut eng, mut sess, "SELECT *, COUNT(*) AS c FROM t1 WHERE x > 100", [])
+        assert ra is .Rows { cols, rows } && cols.len() == 3u64 && rows.len() == 1u64
+        if ra is .Rows { cols, rows } {
+            assert cols[0].name == "x" && cols[1].name == "y" && cols[2].name == "c"
+            assert rows[0].len() == 3u64
+            assert Value.is_null(rows[0][0]) && Value.is_null(rows[0][1])
+            assert rows[0][2] == .Int(0)
+        }
+
+        // 7. Nested empty derived tables: exact metadata, evaluated once per level
+        let rn = execute_sql(mut eng, mut sess, "SELECT * FROM (SELECT * FROM (SELECT * FROM t1 WHERE x > 100) d1) d2", [])
+        assert rn is .Rows { cols, rows } && rows.len() == 0u64 && cols.len() == 2u64
+        if rn is .Rows { cols, .. } {
+            assert cols[0].name == "x" && cols[1].name == "y"
+        }
+
+        // Non-empty wildcard results keep working unchanged
+        let r7 = execute_sql(mut eng, mut sess, "SELECT * FROM t1 WHERE x = 1", [])
+        assert r7 is .Rows { cols, rows } && rows.len() == 1u64 && cols.len() == 2u64
+        if r7 is .Rows { rows, .. } {
+            assert rows[0][0] == .Int(1) && rows[0][1] == .Text("a")
+        }
+
+        // Scalar select still fine afterwards (same session, no desync)
+        let r8 = execute_sql(mut eng, mut sess, "SELECT 42", [])
+        assert r8 is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(42)
+    }
+}
 
 test "exec end-to-end oltp order rollback fulltext and wal recovery" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
