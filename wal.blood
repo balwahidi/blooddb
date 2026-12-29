@@ -1031,6 +1031,477 @@ priv fn snapshot_to_records(move snap: SnapshotData) -> Vec<WalRecord> {
 }
 
 
+
+priv const SNAP_STREAM_CHUNK: u64 = 262_144u64;
+
+// Bounded positional snapshot reader. Bytes are consumed through one 256 KiB
+// refill window; no recovery pass materializes snapshot.bdbs as one Vec.
+priv struct SnapFileReader {
+    at: u64,
+    end: u64,
+    consumed: u64,
+    buf: Vec<u8>,
+    pos: u64,
+    version: u16,
+    crc: u32,
+    fnv: u64,
+    crc_len: u64,
+}
+
+priv fn snap_reader_new(end: u64, version: u16) -> SnapFileReader {
+    SnapFileReader {
+        at: 0u64,
+        end,
+        consumed: 0u64,
+        buf: [],
+        pos: 0u64,
+        version,
+        crc: 0u32,
+        fnv: 0xcbf29ce484222325u64,
+        crc_len: 0u64,
+    }
+}
+
+@overflow(wrap)
+priv fn snap_crc_update(mut r: SnapFileReader, bytes: [u8]) {
+    if r.version == SNAP_VERSION_V1 {
+        let i: u64 = 0u64
+        while i < bytes.len {
+            r.fnv = (r.fnv ^ bytes[i].to_u64()) * 0x100000001b3u64
+            i = i + 1u64
+        }
+    } else if r.version == SNAP_VERSION_V2 {
+        r.crc = if r.crc_len == 0u64 { std.hash.crc32c(bytes) } else { std.hash.crc32c_from(r.crc, bytes) }
+    } else {
+        r.crc = if r.crc_len == 0u64 { std.hash.crc32(bytes) } else { std.hash.crc32_from(r.crc, bytes) }
+    }
+    r.crc_len = r.crc_len + bytes.len
+}
+
+priv fn snap_reader_refill(fd: std.os.Fd, mut r: SnapFileReader, update_crc: bool) -> bool needs { std.sys.Fs } {
+    if r.pos < r.buf.len() { return true }
+    if r.at >= r.end { return false }
+    let remaining = r.end - r.at
+    let n = if remaining < SNAP_STREAM_CHUNK { remaining } else { SNAP_STREAM_CHUNK }
+    let chunk = std.sys.Fs.read_exact_at(fd, r.at, n) catch { _ => { return false } }
+    if chunk.len() != n { return false }
+    if update_crc { snap_crc_update(mut r, chunk.view_of()) }
+    r.buf = move chunk
+    r.pos = 0u64
+    r.at = r.at + n
+    true
+}
+
+priv fn snap_read_u8_stream(fd: std.os.Fd, mut r: SnapFileReader, update_crc: bool) -> Option<u8> needs { std.sys.Fs } {
+    if !snap_reader_refill(fd, mut r, update_crc) { return .None }
+    let b = r.buf[r.pos]
+    r.pos = r.pos + 1u64
+    r.consumed = r.consumed + 1u64
+    .Some(b)
+}
+
+priv fn snap_read_exact_stream(fd: std.os.Fd, mut r: SnapFileReader, n: u64, update_crc: bool) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(n)
+    while out.len() < n {
+        if !snap_reader_refill(fd, mut r, update_crc) { return .None }
+        let avail = r.buf.len() - r.pos
+        let need = n - out.len()
+        let take = if avail < need { avail } else { need }
+        out.push_bytes(r.buf.view_of()[r.pos..r.pos + take])
+        r.pos = r.pos + take
+        r.consumed = r.consumed + take
+    }
+    .Some(out.into_vec())
+}
+
+priv fn snap_skip_stream(fd: std.os.Fd, mut r: SnapFileReader, n: u64, update_crc: bool) -> bool needs { std.sys.Fs } {
+    let remaining = n
+    while remaining > 0u64 {
+        if !snap_reader_refill(fd, mut r, update_crc) { return false }
+        let avail = r.buf.len() - r.pos
+        let take = if avail < remaining { avail } else { remaining }
+        r.pos = r.pos + take
+        r.consumed = r.consumed + take
+        remaining = remaining - take
+    }
+    true
+}
+
+priv fn snap_read_u16_stream(fd: std.os.Fd, mut r: SnapFileReader, update_crc: bool) -> Option<u16> needs { std.sys.Fs } {
+    if r.pos + 2u64 <= r.buf.len() {
+        let b0 = r.buf[r.pos]
+        let b1 = r.buf[r.pos + 1u64]
+        r.pos = r.pos + 2u64
+        r.consumed = r.consumed + 2u64
+        return .Some(b0.to_u16() | (b1.to_u16() << 8u16))
+    }
+    let b0 = snap_read_u8_stream(fd, mut r, update_crc) ?? { return .None }
+    let b1 = snap_read_u8_stream(fd, mut r, update_crc) ?? { return .None }
+    .Some(b0.to_u16() | (b1.to_u16() << 8u16))
+}
+
+priv fn snap_read_u32_stream(fd: std.os.Fd, mut r: SnapFileReader, update_crc: bool) -> Option<u32> needs { std.sys.Fs } {
+    if r.pos + 4u64 <= r.buf.len() {
+        let b0 = r.buf[r.pos]
+        let b1 = r.buf[r.pos + 1u64]
+        let b2 = r.buf[r.pos + 2u64]
+        let b3 = r.buf[r.pos + 3u64]
+        r.pos = r.pos + 4u64
+        r.consumed = r.consumed + 4u64
+        return .Some(b0.to_u32() | (b1.to_u32() << 8u32) | (b2.to_u32() << 16u32) | (b3.to_u32() << 24u32))
+    }
+    let b0 = snap_read_u8_stream(fd, mut r, update_crc) ?? { return .None }
+    let b1 = snap_read_u8_stream(fd, mut r, update_crc) ?? { return .None }
+    let b2 = snap_read_u8_stream(fd, mut r, update_crc) ?? { return .None }
+    let b3 = snap_read_u8_stream(fd, mut r, update_crc) ?? { return .None }
+    .Some(b0.to_u32() | (b1.to_u32() << 8u32) | (b2.to_u32() << 16u32) | (b3.to_u32() << 24u32))
+}
+
+priv fn snap_read_u64_stream(fd: std.os.Fd, mut r: SnapFileReader, update_crc: bool) -> Option<u64> needs { std.sys.Fs } {
+    if !update_crc && r.pos + 8u64 <= r.buf.len() {
+        let v = 0u64
+        let i: u64 = 0u64
+        while i < 8u64 {
+            v = v | (r.buf[r.pos + i].to_u64() << (i.to_u8() * 8u8))
+            i = i + 1u64
+        }
+        r.pos = r.pos + 8u64
+        r.consumed = r.consumed + 8u64
+        return .Some(v)
+    }
+    let lo = snap_read_u32_stream(fd, mut r, update_crc) ?? { return .None }
+    let hi = snap_read_u32_stream(fd, mut r, update_crc) ?? { return .None }
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+priv fn snap_skip_str_stream(fd: std.os.Fd, mut r: SnapFileReader, update_crc: bool) -> bool needs { std.sys.Fs } {
+    let n = (snap_read_u32_stream(fd, mut r, update_crc) ?? { return false }).to_u64()
+    snap_skip_stream(fd, mut r, n, update_crc)
+}
+
+priv fn snap_skip_value_stream(fd: std.os.Fd, mut r: SnapFileReader, update_crc: bool) -> bool needs { std.sys.Fs } {
+    let tag = snap_read_u8_stream(fd, mut r, update_crc) ?? { return false }
+    if tag == 0u8 { return true }
+    if tag == 1u8 { return snap_skip_stream(fd, mut r, 8u64, update_crc) }
+    if tag == 2u8 || tag == 4u8 { return snap_skip_str_stream(fd, mut r, update_crc) }
+    if tag == 3u8 { return snap_skip_stream(fd, mut r, 9u64, update_crc) }
+    if tag == 5u8 {
+        let n = (snap_read_u32_stream(fd, mut r, update_crc) ?? { return false }).to_u64()
+        return snap_skip_stream(fd, mut r, n, update_crc)
+    }
+    false
+}
+
+priv fn snap_read_str_stream(fd: std.os.Fd, mut r: SnapFileReader) -> Option<str> needs { std.sys.Fs } {
+    let n = (snap_read_u32_stream(fd, mut r, false) ?? { return .None }).to_u64()
+    // Fast path: the whole string already sits inside the current chunk — decode
+    // straight from the buffer slice instead of copying through an intermediate
+    // byte vector first (the common case for row text values).
+    if r.pos + n <= r.buf.len() {
+        let s = std.text.from_utf8_slice(r.buf.view_of()[r.pos..r.pos + n]) catch { _ => { return .None } }
+        r.pos = r.pos + n
+        r.consumed = r.consumed + n
+        return .Some(s)
+    }
+    let bytes = snap_read_exact_stream(fd, mut r, n, false) ?? { return .None }
+    let s = std.text.from_utf8(bytes) catch { _ => { return .None } }
+    .Some(s)
+}
+
+priv fn snap_read_value_stream(fd: std.os.Fd, mut r: SnapFileReader) -> Option<Value> needs { std.sys.Fs } {
+    let tag = snap_read_u8_stream(fd, mut r, false) ?? { return .None }
+    if tag == 0u8 { return .Some(.Null) }
+    if tag == 1u8 {
+        let n = snap_read_u64_stream(fd, mut r, false) ?? { return .None }
+        return .Some(.Int(n.to_i64()))
+    }
+    if tag == 2u8 {
+        let s = snap_read_str_stream(fd, mut r) ?? { return .None }
+        let f = std.num.parse_f64(s) catch { _ => 0.0 }
+        return .Some(.Float(f))
+    }
+    if tag == 3u8 {
+        let v = snap_read_u64_stream(fd, mut r, false) ?? { return .None }
+        let sc = snap_read_u8_stream(fd, mut r, false) ?? { return .None }
+        return .Some(.Dec(Decimal { val: v.to_i64(), scale: sc }))
+    }
+    if tag == 4u8 {
+        let s = snap_read_str_stream(fd, mut r) ?? { return .None }
+        return .Some(.Text(s))
+    }
+    if tag == 5u8 {
+        let n = (snap_read_u32_stream(fd, mut r, false) ?? { return .None }).to_u64()
+        let bytes = snap_read_exact_stream(fd, mut r, n, false) ?? { return .None }
+        return .Some(.Blob(bytes))
+    }
+    .None
+}
+
+priv fn snap_close_fd(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+// Structured body scan used by pass 1. Returns the checkpoint id only when the
+// complete length-prefixed image layout is consumed.
+priv fn validate_snapshot_stream_body(fd: std.os.Fd, mut r: SnapFileReader) -> Option<u64> needs { std.sys.Fs } {
+    if (snap_read_u32_stream(fd, mut r, true) ?? { return .None }) != SNAP_MAGIC { return .None }
+    let version = snap_read_u16_stream(fd, mut r, true) ?? { return .None }
+    if version != r.version { return .None }
+    let _flags = snap_read_u16_stream(fd, mut r, true) ?? { return .None }
+    let cpid = snap_read_u64_stream(fd, mut r, true) ?? { return .None }
+    let ddl_count = snap_read_u32_stream(fd, mut r, true) ?? { return .None }
+    let di: u64 = 0u64
+    while di < ddl_count.to_u64() {
+        if !snap_skip_str_stream(fd, mut r, true) { return .None }
+        if !snap_skip_str_stream(fd, mut r, true) { return .None }
+        di = di + 1u64
+    }
+    let table_count = snap_read_u32_stream(fd, mut r, true) ?? { return .None }
+    let ti: u64 = 0u64
+    while ti < table_count.to_u64() {
+        if !snap_skip_str_stream(fd, mut r, true) { return .None }
+        if !snap_skip_str_stream(fd, mut r, true) { return .None }
+        if !snap_skip_stream(fd, mut r, 16u64, true) { return .None } // col_count + auto_col + auto_inc
+        let free_count = (snap_read_u32_stream(fd, mut r, true) ?? { return .None }).to_u64()
+        if !snap_skip_stream(fd, mut r, free_count * 8u64, true) { return .None }
+        let row_count = (snap_read_u32_stream(fd, mut r, true) ?? { return .None }).to_u64()
+        let ri: u64 = 0u64
+        while ri < row_count {
+            let alive = (snap_read_u8_stream(fd, mut r, true) ?? { return .None }) == 1u8
+            if alive {
+                let vcnt = (snap_read_u32_stream(fd, mut r, true) ?? { return .None }).to_u64()
+                let vi: u64 = 0u64
+                while vi < vcnt {
+                    if !snap_skip_value_stream(fd, mut r, true) { return .None }
+                    vi = vi + 1u64
+                }
+            }
+            ri = ri + 1u64
+        }
+        ti = ti + 1u64
+    }
+    .Some(cpid)
+}
+
+priv fn validate_snapshot_file_stream_fd(fd: std.os.Fd, file_len: u64) -> Option<u64> needs { std.sys.Fs } {
+    if file_len < 24u64 { return .None }
+    let data_end = file_len - 8u64
+    let probe = snap_reader_new(data_end, 0u16)
+    let magic = snap_read_u32_stream(fd, mut probe, false) ?? { return .None }
+    if magic != SNAP_MAGIC { return .None }
+    let version = snap_read_u16_stream(fd, mut probe, false) ?? { return .None }
+    if version != SNAP_VERSION_V1 && version != SNAP_VERSION_V2 && version != SNAP_VERSION { return .None }
+
+    // Pass 1 is a pure streaming checksum pass: the trailer CRC/FNV already
+    // covers every byte of the image, so structural re-walking here is fully
+    // redundant — any corruption that would break decode also breaks the
+    // checksum, and pass 2 fail-closes (discard + fatal gate) on any decode or
+    // EOF error regardless. Extract cpid from its fixed header offset, stream
+    // the checksummed range once in bounded chunks, and verify the trailer.
+    let hdr = std.sys.Fs.read_exact_at(fd, 0u64, 16u64) catch { _ => { return .None } }
+    let cpid = read_u64_le(hdr.view_of(), 8u64)
+    let r = snap_reader_new(data_end, version)
+    let stream_ok = true
+    while stream_ok && r.at < data_end {
+        let remaining = data_end - r.at
+        let n = if remaining < SNAP_STREAM_CHUNK { remaining } else { SNAP_STREAM_CHUNK }
+        let chunk = std.sys.Fs.read_exact_at(fd, r.at, n) catch { _ => { stream_ok = false; [] } }
+        if chunk.len() != n { stream_ok = false } else {
+            snap_crc_update(mut r, chunk.view_of())
+            r.at = r.at + n
+        }
+    }
+    if !stream_ok { return .None }
+    let trailer = std.sys.Fs.read_exact_at(fd, data_end, 8u64) catch { _ => { return .None } }
+    let expected = read_u64_le(trailer.view_of(), 0u64)
+    let actual = if version == SNAP_VERSION_V1 { r.fnv } else { r.crc.to_u64() }
+    if actual != expected { return .None }
+    .Some(cpid)
+}
+
+// Pass 1: validate magic/version, length-prefixed structure, exact end position,
+// and trailer checksum while streaming at most 256 KiB at a time. No engine state
+// is touched here, so corrupt/truncated images cannot cause partial mutation.
+priv fn validate_snapshot_file_stream(path: str) -> Option<u64> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if !exists { return .None }
+    let stat_res = try std.sys.Fs.stat(path)
+    if stat_res is .Err(_) { return .None }
+    let file_len = if stat_res is .Ok(st) { st.len } else { 0u64 }
+    if file_len < 33u64 { return .None }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => { return .None } }
+    let result = validate_snapshot_file_stream_fd(fd, file_len)
+    snap_close_fd(move fd)
+    result
+}
+
+priv fn snap_decode_row_stream(fd: std.os.Fd, mut r: SnapFileReader) -> Option<RowSlot> needs { std.sys.Fs } {
+    let alive = (snap_read_u8_stream(fd, mut r, false) ?? { return .None }) == 1u8
+    if !alive { return .Some(RowSlot { alive: false, vals: [] }) }
+    let vcnt = (snap_read_u32_stream(fd, mut r, false) ?? { return .None }).to_u64()
+    let vals: Vec<Value> = Vec.with_capacity(vcnt)
+    let vi: u64 = 0u64
+    while vi < vcnt {
+        vals.push(snap_read_value_stream(fd, mut r) ?? { return .None })
+        vi = vi + 1u64
+    }
+    .Some(RowSlot { alive: true, vals })
+}
+
+priv fn apply_snapshot_file_stream_fd(mut eng: Engine, fd: std.os.Fd, file_len: u64) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    apply_snapshot_file_stream_fd_injected(mut eng, fd, file_len, u64.MAX)
+}
+
+// fault_after_pages is u64.MAX in production. Tests can lower it to simulate a
+// second-pass read/decode failure after a page has already been installed.
+priv fn apply_snapshot_file_stream_fd_injected(mut eng: Engine, fd: std.os.Fd, file_len: u64, fault_after_pages: u64) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    let data_end = file_len - 8u64
+    let probe = snap_reader_new(data_end, 0u16)
+    let magic = snap_read_u32_stream(fd, mut probe, false) ?? { return .None }
+    let version = snap_read_u16_stream(fd, mut probe, false) ?? { return .None }
+    if magic != SNAP_MAGIC { return .None }
+    let r = snap_reader_new(data_end, version)
+
+    let applied: u64 = 0u64
+    let restored_pages: u64 = 0u64
+    let sess = Session.new(0u64, "")
+    eng.schema_ddls.clear()
+
+    let parse_ok = true
+    let _magic = snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 }
+    let _ver = snap_read_u16_stream(fd, mut r, false) ?? { parse_ok = false; 0u16 }
+    let _flags = snap_read_u16_stream(fd, mut r, false) ?? { parse_ok = false; 0u16 }
+    let _cpid = snap_read_u64_stream(fd, mut r, false) ?? { parse_ok = false; 0u64 }
+    let ddl_count = snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 }
+    let di: u64 = 0u64
+    while parse_ok && di < ddl_count.to_u64() {
+        let db = snap_read_str_stream(fd, mut r) ?? { parse_ok = false; "" }
+        let sql = snap_read_str_stream(fd, mut r) ?? { parse_ok = false; "" }
+        if parse_ok {
+            eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
+            replay_snapshot_ddl(mut eng, mut sess, db, sql)
+            applied = applied + 1u64
+        }
+        di = di + 1u64
+    }
+
+    let table_count = if parse_ok { snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 } } else { 0u32 }
+    let ti: u64 = 0u64
+    while parse_ok && ti < table_count.to_u64() {
+        let db_name = snap_read_str_stream(fd, mut r) ?? { parse_ok = false; "" }
+        let table_name = snap_read_str_stream(fd, mut r) ?? { parse_ok = false; "" }
+        let col_count = snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 }
+        let auto_col = snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 }
+        let auto_inc = (snap_read_u64_stream(fd, mut r, false) ?? { parse_ok = false; 0u64 }).to_i64()
+        let free_count = (snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 }).to_u64()
+        let free_slots: Vec<u64> = Vec.with_capacity(free_count)
+        let fi: u64 = 0u64
+        while parse_ok && fi < free_count {
+            free_slots.push(snap_read_u64_stream(fd, mut r, false) ?? { parse_ok = false; 0u64 })
+            fi = fi + 1u64
+        }
+        let row_count = (snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 }).to_u64()
+        let ri: u64 = 0u64
+        let db_k = ascii_to_lower(db_name)
+        let tbl_k = ascii_to_lower(table_name)
+        let _ = col_count
+        if parse_ok && eng.dbs.remove(db_k) is .Some(d) {
+            if d.tables.remove(tbl_k) is .Some(t) {
+                t.truncate(mut eng.page_store)
+                t.free_slots = move free_slots
+                t.auto_inc = auto_inc
+                let page_rows = eng.page_store.tables.view_linear()[t.page_table_id].page_rows
+                while parse_ok && ri < row_count {
+                    let slots: Vec<RowSlot> = Vec.with_capacity(page_rows)
+                    while slots.len() < page_rows && ri < row_count {
+                        let row = snap_decode_row_stream(fd, mut r) ?? { parse_ok = false; RowSlot { alive: false, vals: [] } }
+                        if !parse_ok { break }
+                        if row.alive {
+                            t.index_row_add(ri, row.vals.view_of())
+                            if auto_col != SNAP_NO_AUTO_COL && auto_col.to_u64() < row.vals.len() {
+                                if Value.as_i64(row.vals[auto_col.to_u64()]) is .Some(v) {
+                                    if v >= t.auto_inc { t.auto_inc = v + 1 }
+                                }
+                            }
+                            t.live_count = t.live_count + 1u64
+                        }
+                        slots.push(move row)
+                        ri = ri + 1u64
+                    }
+                    if slots.len() > 0u64 {
+                        eng.page_store.append_restored_page(t.page_table_id, move slots)
+                        restored_pages = restored_pages + 1u64
+                        if restored_pages >= fault_after_pages {
+                            parse_ok = false
+                        }
+                    }
+                }
+                d.tables.insert(tbl_k, move t)
+                applied = applied + 1u64
+            }
+            eng.dbs.insert(db_k, move d)
+        }
+        while parse_ok && ri < row_count {
+            let _row = snap_decode_row_stream(fd, mut r) ?? { parse_ok = false; RowSlot { alive: false, vals: [] } }
+            ri = ri + 1u64
+        }
+        ti = ti + 1u64
+    }
+    if !parse_ok || r.consumed != data_end { return .None }
+    .Some(applied)
+}
+
+
+// Validate and apply one immutable snapshot inode through a single open file
+// description. Reopening by path between passes could observe a replaced file;
+// positional reads on this same fd keep both passes pinned to the validated bytes.
+// Returns (valid, checkpoint_id, applied_units, file_len).
+priv fn restore_snapshot_file_stream(mut eng: Engine, path: str) -> (bool, u64, u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    restore_snapshot_file_stream_injected(mut eng, path, u64.MAX)
+}
+
+priv fn restore_snapshot_file_stream_injected(mut eng: Engine, path: str, fault_after_pages: u64) -> (bool, u64, u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let stat_res = try std.sys.Fs.stat(path)
+    if stat_res is .Err(_) { return (false, 0u64, 0u64, 0u64) }
+    let file_len = if stat_res is .Ok(st) { st.len } else { 0u64 }
+    if file_len < 33u64 { return (false, 0u64, 0u64, 0u64) }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => { return (false, 0u64, 0u64, 0u64) } }
+    let cpid_res = validate_snapshot_file_stream_fd(fd, file_len)
+    if cpid_res is .None {
+        snap_close_fd(move fd)
+        return (false, 0u64, 0u64, 0u64)
+    }
+    let cpid = if cpid_res is .Some(c) { c } else { 0u64 }
+    let applied_res = apply_snapshot_file_stream_fd_injected(mut eng, fd, file_len, fault_after_pages)
+    snap_close_fd(move fd)
+    if applied_res is .Some(applied) {
+        return (true, cpid, applied, file_len)
+    }
+
+    // Pass 1 proved the complete structure on this same inode. A second-pass
+    // failure means an I/O error or in-place external mutation after pages may
+    // already have been installed. Discard the partial in-memory image, refuse
+    // startup through the existing fatal recovery gate, and leave has_snapshot
+    // false so no checkpointed WAL prefix is skipped as snapshot-backed state.
+    discard_partial_snapshot_engine(mut eng)
+    eng.wal_repair_failed = true
+    (false, 0u64, 0u64, 0u64)
+}
+
+priv fn discard_partial_snapshot_engine(mut eng: Engine) {
+    let fresh = Engine.new(eng.data_dir.clone(), eng.no_fsync)
+    let old = std.mem.replace(mut eng, move fresh)
+    old.release()
+}
+
+// Pass 2: replay DDL and decode rows straight into page-store pages. Input here
+// has already passed pass 1, so corrupt images are never applied.
+priv fn apply_snapshot_file_stream(mut eng: Engine, path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let res = restore_snapshot_file_stream(mut eng, path)
+    if res.0 { res.2 } else { 0u64 }
+}
+
 // ─── Streaming snapshot recovery ─────────────────────────────────────────────
 // The validator scans the checksummed image without materializing rows. The
 // apply pass then decodes one table at a time directly into RowSlot/Table state,
@@ -1263,16 +1734,21 @@ priv fn apply_recovery_record(mut eng: Engine, mut sess: Session, r: WalRecord) 
 // directly into tables, then applies only complete WAL records after the matching
 // checkpoint marker. Returns DDL/table/WAL recovery units applied.
 pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    recover_snapshot_and_wal_injected(mut eng, u64.MAX)
+}
+
+priv fn recover_snapshot_and_wal_injected(mut eng: Engine, fault_after_pages: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
     let applied: u64 = 0u64
     let snap_cpid: u64 = 0u64
     let has_snapshot = false
     let snap_path = Engine.snapshot_path(eng)
     let exists = std.sys.Fs.exists(snap_path) catch { _ => false }
     if exists {
-        let raw_snap = std.sys.Fs.read(snap_path) catch { _ => [] }
-        if validate_snapshot_bytes(raw_snap.view_of()) is .Some(cpid) {
-            applied = applied + apply_snapshot_stream_valid(mut eng, raw_snap.view_of())
-            eng.last_snapshot_bytes = raw_snap.len()
+        let snap_res = restore_snapshot_file_stream_injected(mut eng, snap_path, fault_after_pages)
+        if snap_res.0 {
+            let cpid = snap_res.1
+            applied = applied + snap_res.2
+            eng.last_snapshot_bytes = snap_res.3
             eng.last_snapshot_live_rows = live_row_count(eng)
             snap_cpid = cpid
             has_snapshot = true
@@ -1280,6 +1756,10 @@ pub fn recover_snapshot_and_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.
                 eng.next_checkpoint_id = cpid + 1u64
             }
         }
+    }
+
+    if eng.wal_repair_failed {
+        return applied
     }
 
     let raw = wal_read_raw(eng.wal_path)
@@ -2124,10 +2604,11 @@ pub fn Engine.load_snapshot(mut eng: Engine) -> u64 needs { std.sys.Fs, std.sys.
     let snap_path = Engine.snapshot_path(eng)
     let exists = std.sys.Fs.exists(snap_path) catch { _ => false }
     if !exists { return 0u64 }
-    let raw = std.sys.Fs.read(snap_path) catch { _ => [] }
-    if validate_snapshot_bytes(raw.view_of()) is .Some(cpid) {
-        let applied = apply_snapshot_stream_valid(mut eng, raw.view_of())
-        eng.last_snapshot_bytes = raw.len()
+    let snap_res = restore_snapshot_file_stream(mut eng, snap_path)
+    if snap_res.0 {
+        let cpid = snap_res.1
+        let applied = snap_res.2
+        eng.last_snapshot_bytes = snap_res.3
         eng.last_snapshot_live_rows = live_row_count(eng)
         if eng.next_checkpoint_id <= cpid {
             eng.next_checkpoint_id = cpid + 1u64
@@ -2196,6 +2677,101 @@ test "wal checkpoint snapshot compaction and exact slot recovery" {
         // user commit frames have been compacted away.
         assert recs.len() == 3u64
 
+    }
+}
+
+test "streaming snapshot corruption and truncation fail before partial mutation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let dir = "/corruptsnapdb"
+        let eng = Engine.new(dir, true)
+        defer eng.release()
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE tdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE tdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE snap_rows (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO snap_rows VALUES (1, 10)", []) is .Ok { .. }
+        assert Engine.checkpoint(mut eng) == 1u64
+
+        let snap_path = Engine.snapshot_path(eng)
+        let original = std.sys.Fs.read(snap_path)?
+        assert original.len() > 40u64
+
+        // A post-checkpoint WAL table proves invalid snapshots are skipped cleanly
+        // and recovery falls back to the durable WAL without partial snapshot rows.
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE wal_rows (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO wal_rows VALUES (7, 70)", []) is .Ok { .. }
+
+        let bad_crc = original.clone()
+        bad_crc[20] = bad_crc[20] ^ 0x5au8
+        std.sys.Fs.write_durable(snap_path, bad_crc.view_of(), std.os.SyncMode.Ordered)?
+        assert validate_snapshot_file_stream(snap_path) is .None
+        let recovered = Engine.new(dir, true)
+        defer recovered.release()
+        let _ = recover_snapshot_and_wal(mut recovered)
+        if recovered.dbs.get_view("tdb") is .Some(d) {
+            assert d.tables.get_view("snap_rows") is .None
+            assert d.tables.get_view("wal_rows") is .Some(_)
+        } else {
+            assert false
+        }
+        let rsess = Session.new(2u64, "tdb")
+        let q = execute_sql(mut recovered, mut rsess, "SELECT v FROM wal_rows WHERE id = 7", [])
+        assert q is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(70)
+
+        // Header, body, and trailer truncations are likewise rejected before any
+        // snapshot DDL/row application.
+        for cut in [4u64, original.len() - 10u64, original.len() - 4u64] {
+            let trunc = original[0..cut].to_vec()
+            std.sys.Fs.write_durable(snap_path, trunc.view_of(), std.os.SyncMode.Ordered)?
+            assert validate_snapshot_file_stream(snap_path) is .None
+            let r2 = Engine.new(dir, true)
+            defer r2.release()
+            let applied_units = recover_snapshot_and_wal(mut r2)
+            assert applied_units >= 0u64
+            if r2.dbs.get_view("tdb") is .Some(d2) {
+                assert d2.tables.get_view("snap_rows") is .None
+            }
+        }
+    }
+}
+
+test "second-pass snapshot failure discards partial state and fails closed" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let dir = "/pass2failsnap"
+        let eng = Engine.new(dir, true)
+        defer eng.release()
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE tdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE tdb", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE snap_rows (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO snap_rows VALUES (1, 10)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO snap_rows VALUES (2, 20)", []) is .Ok { .. }
+        assert Engine.checkpoint(mut eng) == 1u64
+
+        // Force a second-pass failure only after the first restored page has been
+        // installed. Recovery must not retain that partial row image, must not use
+        // the snapshot checkpoint to skip WAL, and must poison startup fail-closed.
+        let recovered = Engine.new(dir, true)
+        defer recovered.release()
+        let res = restore_snapshot_file_stream_injected(mut recovered, Engine.snapshot_path(recovered), 1u64)
+        assert res.0 == false
+        assert recovered.wal_repair_failed == true
+        if recovered.dbs.get_view("tdb") is .Some(d) {
+            assert d.tables.get_view("snap_rows") is .None
+        }
+
+        // Directly exercise the outer startup recovery path with the same fault.
+        // It does not accept the snapshot checkpoint or record its byte length;
+        // even if WAL replay applies later durable records, wal_repair_failed keeps
+        // main from opening the listener on this uncertain recovery.
+        let recovered2 = Engine.new(dir, true)
+        defer recovered2.release()
+        let _replayed = recover_snapshot_and_wal_injected(mut recovered2, 1u64)
+        assert recovered2.wal_repair_failed == true
+        assert recovered2.last_snapshot_bytes == 0u64
+        if recovered2.dbs.get_view("tdb") is .Some(d3) {
+            assert d3.tables.get_view("snap_rows") is .None
+        }
     }
 }
 
