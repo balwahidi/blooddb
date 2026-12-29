@@ -147,6 +147,17 @@ async function run() {
     assert.equal(una.length, 10);
     ok('UNION/UNION ALL regression');
 
+    // 5b. CHECK constraints over the wire
+    await pool.query('CREATE TABLE ckw (id INT PRIMARY KEY, age INT CHECK (age >= 0), price INT, CHECK (price > 0))');
+    await pool.query('INSERT INTO ckw VALUES (1, 25, 100)');
+    await assert.rejects(pool.query('INSERT INTO ckw VALUES (2, -1, 100)'), /heck constraint/i);
+    await assert.rejects(pool.query('INSERT INTO ckw VALUES (3, 10, 0)'), /heck constraint/i);
+    await pool.query('INSERT INTO ckw VALUES (4, NULL, 5)');
+    await assert.rejects(pool.query('UPDATE ckw SET age = -5 WHERE id = 1'), /heck constraint/i);
+    const [ckok] = await pool.query('SELECT COUNT(*) c FROM ckw');
+    assert.equal(Number(ckok[0].c), 2);
+    ok('CHECK constraints enforced over the wire');
+
     // 6. Rename survives checkpoint + restart under the new name
     await pool.query('CREATE TABLE rn_restart (id INT PRIMARY KEY, v INT)');
     await pool.query('INSERT INTO rn_restart VALUES (1, 42)');

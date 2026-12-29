@@ -537,6 +537,7 @@ priv fn Parser.parse_create_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         let cols: Vec<ColDef> = []
         let indexes: Vec<IndexDef> = []
         let foreign_keys: Vec<ForeignKeyDef> = []
+        let checks: Vec<Expr> = []
         let select_as: Option<SelectStmt> = .None
         if p.eat_kw("LIKE") {
             let src = p.parse_db_table()?
@@ -545,7 +546,7 @@ priv fn Parser.parse_create_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         }
         if p.eat_kind(.LParen) {
             while p.peek().kind != .RParen && p.peek().kind != .Eof {
-                p.parse_table_element(mut cols, mut indexes, mut foreign_keys)?
+                p.parse_table_element(mut cols, mut indexes, mut foreign_keys, mut checks)?
                 if !p.eat_kind(.Comma) { break }
             }
             p.expect_kind(.RParen, ")")?
@@ -559,7 +560,7 @@ priv fn Parser.parse_create_stmt(mut p: Parser) -> Stmt fails { ParseError } {
             }
             p.advance()
         }
-        return .CreateTable { db: dt.0, name: dt.1, if_not_exists, temporary, cols, indexes, foreign_keys, select_as }
+        return .CreateTable { db: dt.0, name: dt.1, if_not_exists, temporary, cols, indexes, foreign_keys, select_as, checks }
     }
     if p.eat_kw("TRIGGER") {
         let name = p.parse_ident()?
@@ -655,6 +656,7 @@ priv fn Parser.parse_table_element(
     mut cols: Vec<ColDef>,
     mut indexes: Vec<IndexDef>,
     mut fks: Vec<ForeignKeyDef>,
+    mut checks: Vec<Expr>,
 ) fails { ParseError } {
     let constraint_name = ""
     if p.eat_kw("CONSTRAINT") {
@@ -745,12 +747,9 @@ priv fn Parser.parse_table_element(
     }
     if p.eat_kw("CHECK") {
         if p.eat_kind(.LParen) {
-            let depth: u64 = 1u64
-            while depth > 0u64 && p.peek().kind != .Eof {
-                if p.peek().kind == .LParen { depth = depth + 1u64 }
-                else if p.peek().kind == .RParen { depth = depth - 1u64 }
-                p.advance()
-            }
+            let cexpr = p.parse_expr()?
+            p.expect_kind(.RParen, ")")?
+            checks.push(cexpr)
         }
         return
     }
@@ -868,6 +867,7 @@ priv fn Parser.parse_col_def(mut p: Parser) -> ColDef fails { ParseError } {
     let default_expr: Option<Expr> = .None
     let on_update_now = false
     let generated_expr: Option<Expr> = .None
+    let check_expr: Option<Expr> = .None
 
     while p.peek().kind != .Comma && p.peek().kind != .RParen && p.peek().kind != .Semi && p.peek().kind != .Eof {
         if p.eat_kw("NOT") {
@@ -907,12 +907,8 @@ priv fn Parser.parse_col_def(mut p: Parser) -> ColDef fails { ParseError } {
             let _ = p.advance()
         } else if p.eat_kw("CHECK") {
             if p.eat_kind(.LParen) {
-                let depth: u64 = 1u64
-                while depth > 0u64 && p.peek().kind != .Eof {
-                    if p.peek().kind == .LParen { depth = depth + 1u64 }
-                    else if p.peek().kind == .RParen { depth = depth - 1u64 }
-                    p.advance()
-                }
+                check_expr = .Some(p.parse_expr()?)
+                p.expect_kind(.RParen, ")")?
             }
         } else if p.eat_kw("AFTER") || p.eat_kw("FIRST") {
             if p.peek().kind == .Ident || p.peek().kind == .QuotedIdent {
@@ -935,6 +931,7 @@ priv fn Parser.parse_col_def(mut p: Parser) -> ColDef fails { ParseError } {
         on_update_now,
         generated_expr,
         enum_vals: ct.2,
+        check_expr,
     }
 }
 
@@ -992,9 +989,10 @@ priv fn Parser.parse_alter_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         if p.eat_kw("ADD") {
             if p.is_kw("CONSTRAINT") || p.is_kw("PRIMARY") || p.is_kw("UNIQUE") || p.is_kw("KEY") || p.is_kw("INDEX") || p.is_kw("FULLTEXT") || p.is_kw("FOREIGN") || p.is_kw("CHECK") {
                 let dummy_cols: Vec<ColDef> = []
+                let dummy_checks: Vec<Expr> = []
                 let idxs: Vec<IndexDef> = []
                 let fks: Vec<ForeignKeyDef> = []
-                p.parse_table_element(mut dummy_cols, mut idxs, mut fks)?
+                p.parse_table_element(mut dummy_cols, mut idxs, mut fks, mut dummy_checks)?
                 for idx in idxs { ops.push(.AddIndex(idx.clone())) }
                 for fk in fks { ops.push(.AddForeignKey(fk.clone())) }
             } else {

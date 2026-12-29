@@ -52,6 +52,7 @@ pub struct Table {
     pub indexes: Vec<TableIndex>,
     pub fulltext: Vec<FulltextIndex>,
     pub foreign_keys: Vec<ForeignKeyDef>,
+    pub checks: Vec<Expr>,
 }
 
 pub struct ViewDef {
@@ -285,6 +286,13 @@ pub fn Table.new(name: str, cols: Vec<ColDef>, indexes: Vec<IndexDef>, fks: Vec<
         k = k + 1u64
     }
 
+    let col_checks: Vec<Expr> = []
+    let cck: u64 = 0u64
+    while cck < cols.len() {
+        if cols[cck].check_expr is .Some(ce) { col_checks.push(ce.clone()) }
+        cck = cck + 1u64
+    }
+
     Table {
         name: name.clone(),
         cols: cols.clone(),
@@ -298,6 +306,7 @@ pub fn Table.new(name: str, cols: Vec<ColDef>, indexes: Vec<IndexDef>, fks: Vec<
         indexes: built_idxs,
         fulltext: built_ft,
         foreign_keys: fks.clone(),
+        checks: col_checks,
     }
 }
 
@@ -1388,9 +1397,9 @@ test "storage row update delete and slot reuse preserve indexes" {
     assert encode_index_key_compact([.Int(-42), .Text("MixedCASE"), .Null, .Dec(Decimal.parse("12.50") ?? Decimal.zero(2u8))]) ==
         encode_index_key([.Int(-42), .Text("MixedCASE"), .Null, .Dec(Decimal.parse("12.50") ?? Decimal.zero(2u8))])
     let cols: Vec<ColDef> = [
-        ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
-        ColDef { name: "grp", ty: .Int, raw_type: "INT", nullable: false, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
-        ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(64)", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+        ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
+        ColDef { name: "grp", ty: .Int, raw_type: "INT", nullable: false, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
+        ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(64)", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
     ]
     let idxs: Vec<IndexDef> = [IndexDef { name: "grp_idx", kind: .Normal, cols: ["grp"] }]
     let ps = PageStore.new(RetentionPolicy.default())
@@ -1421,8 +1430,8 @@ test "storage row update delete and slot reuse preserve indexes" {
 
 test "storage table indexes fulltext and deadlock detection" {
     let cols: Vec<ColDef> = [
-        ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
-        ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(255)", nullable: false, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+        ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
+        ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(255)", nullable: false, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
     ]
     let idxs: Vec<IndexDef> = [IndexDef { name: "ft_name", kind: .Fulltext, cols: ["name"] }]
     let ps = PageStore.new(RetentionPolicy.default())

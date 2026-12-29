@@ -398,7 +398,7 @@ pub fn execute_stmt(
             .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
         }
 
-        .CreateTable { db, name, if_not_exists, cols, indexes, foreign_keys, .. } => {
+        .CreateTable { db, name, if_not_exists, cols, indexes, foreign_keys, checks, .. } => {
             let target_db = resolve_db(db, sess)
             if target_db.is_empty() {
                 return .Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" }
@@ -414,6 +414,11 @@ pub fn execute_stmt(
                     return .Err { code: 1050u16, sqlstate: "42S01", msg: "Table '$name' already exists" }
                 }
                 let t = Table.new(name.clone(), cols.clone(), indexes.clone(), foreign_keys.clone())
+                let cki: u64 = 0u64
+                while cki < checks.len() {
+                    t.checks.push(checks[cki].clone())
+                    cki = cki + 1u64
+                }
                 t.page_table_id = eng.page_store.alloc_table(choose_page_rows(t.cols.view_of()))
                 d.tables.insert(tbl_k, move t)
                 eng.dbs.insert(target_db.clone(), move d)
@@ -7528,11 +7533,13 @@ priv fn exec_insert(
     let tcols: Vec<ColDef> = []
     let t_auto_inc: i64 = 1
     let t_fks: Vec<ForeignKeyDef> = []
+    let t_checks: Vec<Expr> = []
     if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
             tcols = t.cols.clone()
             t_auto_inc = t.auto_inc
             t_fks = t.foreign_keys.clone()
+            t_checks = t.checks.clone()
         } else {
             return .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" }
         }
@@ -7626,6 +7633,12 @@ priv fn exec_insert(
             if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
             return .Err { code: dec_code, sqlstate: "22003", msg: dec_msg }
         }
+        let cck = check_constraints_error(eng, sess, tcols, t_checks.view_of(), full_vals.view_of(), params)
+        if !cck.is_empty() {
+            while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+            if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+            return .Err { code: 3819u16, sqlstate: "HY000", msg: cck }
+        }
         if before_trigger_error(eng, db_k, tbl_k, .Insert, tcols, full_vals) is .Some((trg_code, trg_state, trg_msg)) {
             while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
             if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
@@ -7713,6 +7726,12 @@ priv fn exec_insert(
                     while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
                     if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
                     return .Err { code: dec_code, sqlstate: "22003", msg: dec_msg }
+                }
+                let occk = check_constraints_error(eng, sess, tcols, t_checks.view_of(), updated.view_of(), params)
+                if !occk.is_empty() {
+                    while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                    if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                    return .Err { code: 3819u16, sqlstate: "HY000", msg: occk }
                 }
                 let oi: u64 = 0u64
                 while oi < on_dup.len {
@@ -7901,6 +7920,42 @@ priv fn recompute_generated_cols(
         }
         ci = ci + 1u64
     }
+}
+
+// Evaluate a table's CHECK constraints against a fully-formed row image.
+// SQL semantics: a constraint passes when it evaluates TRUE or NULL; it fails
+// only when it evaluates FALSE. Returns the failing constraint index as an
+// error message, or "" when all constraints pass.
+priv fn check_constraints_error(
+    eng: Engine,
+    sess: Session,
+    tcols: [ColDef],
+    checks: [Expr],
+    vals: [Value],
+    params: [Value],
+) -> str needs { std.sys.Clock } {
+    if checks.len() == 0u64 { return "" }
+    let cnames: Vec<str> = []
+    let qnames: Vec<str> = []
+    let ci: u64 = 0u64
+    while ci < tcols.len {
+        cnames.push(ascii_to_lower(tcols[ci].name))
+        qnames.push("")
+        ci = ci + 1u64
+    }
+    let vvec: Vec<Value> = []
+    let vi: u64 = 0u64
+    while vi < vals.len { vvec.push(vals[vi].clone()); vi = vi + 1u64 }
+    let er = EvalRow { col_names: cnames, qual_names: qnames, vals: move vvec }
+    let ki: u64 = 0u64
+    while ki < checks.len() {
+        let cv = eval_expr(eng, sess, checks[ki], er, params)
+        if !Value.is_null(cv) && !Value.is_truthy(cv) {
+            return "Check constraint #${ki + 1u64} is violated"
+        }
+        ki = ki + 1u64
+    }
+    ""
 }
 
 // True when two row images share any primary/unique key value (exact index-key equality).
@@ -8296,6 +8351,12 @@ priv fn exec_update(
         return .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" }
     }
     let (tcols, lrows): (Vec<ColDef>, Vec<LiveRow>) = if scan_res is .Some(p) { p } else { ([], []) }
+    let upd_checks: Vec<Expr> = []
+    if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(tbl_k) is .Some(t) {
+            upd_checks = t.checks.clone()
+        }
+    }
 
     let lim_opt: Option<u64> = if limit is .Some(le) {
         let v = Value.as_i64(eval_expr(eng, sess, le, EvalRow.empty(), params)) ?? 0
@@ -8389,6 +8450,12 @@ priv fn exec_update(
                 while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
                 if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
                 return .Err { code: dec_code, sqlstate: "22003", msg: dec_msg }
+            }
+            let ucck = check_constraints_error(eng, sess, tcols, upd_checks.view_of(), new_vals.view_of(), params)
+            if !ucck.is_empty() {
+                while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                return .Err { code: 3819u16, sqlstate: "HY000", msg: ucck }
             }
             if before_trigger_error(eng, db_k, tbl_k, .Update, tcols, new_vals) is .Some((trg_code, trg_state, trg_msg)) {
                 while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
@@ -8790,6 +8857,7 @@ pub fn try_pin_select_snapshot(
                         indexes: [],
                         fulltext: [],
                         foreign_keys: [],
+                        checks: [],
                     }
                     sd.tables.insert(tbl_k.clone(), move shell)
                     snap_eng.dbs.insert(db_k.clone(), move sd)
@@ -10794,3 +10862,33 @@ test "rename table, intersect/except set operations, timestamp units end to end"
     }
 }
 
+test "check constraints enforced on insert update and upsert" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_check_constraints", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        // column-level and table-level checks both enforced
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ck (id INT PRIMARY KEY, age INT CHECK (age >= 0), price INT, CONSTRAINT positive_price CHECK (price > 0))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ck VALUES (1, 25, 100)", []) is .Ok { .. }
+        let bad1 = execute_sql(mut eng, mut sa, "INSERT INTO ck VALUES (2, -1, 100)", [])
+        assert bad1 is .Err { code: 3819u16, .. }
+        let bad2 = execute_sql(mut eng, mut sa, "INSERT INTO ck VALUES (3, 10, 0)", [])
+        assert bad2 is .Err { code: 3819u16, .. }
+        // NULL passes per SQL semantics
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ck VALUES (4, NULL, 5)", []) is .Ok { .. }
+        // UPDATE enforcement
+        assert execute_sql(mut eng, mut sa, "UPDATE ck SET age = 30 WHERE id = 1", []) is .Ok { .. }
+        let bad3 = execute_sql(mut eng, mut sa, "UPDATE ck SET age = -5 WHERE id = 1", [])
+        assert bad3 is .Err { code: 3819u16, .. }
+        let still = execute_sql(mut eng, mut sa, "SELECT age FROM ck WHERE id = 1", [])
+        if still is .Rows { rows, .. } { assert rows[0][0] == .Int(30) } else { assert false }
+        // ON DUPLICATE KEY UPDATE enforcement
+        let bad4 = execute_sql(mut eng, mut sa, "INSERT INTO ck VALUES (1, 10, 10) ON DUPLICATE KEY UPDATE price = -3", [])
+        assert bad4 is .Err { code: 3819u16, .. }
+        // multi-row insert is atomic: no partial rows survive a violated check
+        let bad5 = execute_sql(mut eng, mut sa, "INSERT INTO ck VALUES (10, 1, 1), (11, -1, 1)", [])
+        assert bad5 is .Err { .. }
+        let cnt = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM ck WHERE id >= 10", [])
+        if cnt is .Rows { rows, .. } { assert rows[0][0] == .Int(0) } else { assert false }
+    }
+}
