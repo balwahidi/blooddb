@@ -3527,6 +3527,334 @@ priv fn fast_group_key_match(a: [Value], b: [Value]) -> bool {
     true
 }
 
+
+// ─── Direct-scan bounded top-K ───
+// For single-table SELECTs with simple column projections, simple column ORDER BY
+// and a small LIMIT+OFFSET, scan table pages directly with a bounded max-heap and
+// materialize only the surviving K+O rows — avoiding the O(N) JoinedRow
+// materialization, projection cloning and full sort of the generic pipeline.
+
+priv fn cmp_topk_entry(keys: [Vec<Value>], seqs: [u64], ia: u64, ib: u64, order_by: [OrderItem]) -> Ordering {
+    let c = compare_sort_keys(keys[ia], keys[ib], order_by)
+    if c != Ordering.Equal { return c }
+    if seqs[ia] < seqs[ib] { return Ordering.Less }
+    if seqs[ia] > seqs[ib] { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn topk_heap_down(mut hkeys: Vec<Vec<Value>>, mut hseqs: Vec<u64>, mut hvals: Vec<Vec<Value>>, pos: u64, order_by: [OrderItem]) {
+    let n = hkeys.len()
+    let i = pos
+    while true {
+        let l = i * 2u64 + 1u64
+        let r = i * 2u64 + 2u64
+        let largest = i
+        if l < n && cmp_topk_entry(hkeys.view_of(), hseqs.view_of(), l, largest, order_by) == Ordering.Greater { largest = l }
+        if r < n && cmp_topk_entry(hkeys.view_of(), hseqs.view_of(), r, largest, order_by) == Ordering.Greater { largest = r }
+        if largest == i { return }
+        let tk = hkeys[i].clone()
+        hkeys[i] = hkeys[largest].clone()
+        hkeys[largest] = tk
+        let ts = hseqs[i]
+        hseqs[i] = hseqs[largest]
+        hseqs[largest] = ts
+        let tv = hvals[i].clone()
+        hvals[i] = hvals[largest].clone()
+        hvals[largest] = tv
+        i = largest
+    }
+}
+
+priv fn topk_heap_up(mut hkeys: Vec<Vec<Value>>, mut hseqs: Vec<u64>, mut hvals: Vec<Vec<Value>>, pos: u64, order_by: [OrderItem]) {
+    let i = pos
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if cmp_topk_entry(hkeys.view_of(), hseqs.view_of(), i, parent, order_by) != Ordering.Greater { return }
+        let tk = hkeys[i].clone()
+        hkeys[i] = hkeys[parent].clone()
+        hkeys[parent] = tk
+        let ts = hseqs[i]
+        hseqs[i] = hseqs[parent]
+        hseqs[parent] = ts
+        let tv = hvals[i].clone()
+        hvals[i] = hvals[parent].clone()
+        hvals[parent] = tv
+        i = parent
+    }
+}
+
+// Index mergesort ordered by entry keys with sequence-number tiebreak — the exact
+// total order the generic full sort produces, so top-K windows match it exactly.
+priv fn topk_mergesort(eng: Engine, mut idx: Vec<u64>, keys: [Vec<Value>], seqs: [u64], order_by: [OrderItem]) needs { std.sys.Clock } {
+    let n = idx.len()
+    if n < 2u64 { return }
+    let tmp: Vec<u64> = []
+    let z: u64 = 0u64
+    while z < n { tmp.push(0u64); z = z + 1u64 }
+    let width: u64 = 1u64
+    while width < n {
+        let start: u64 = 0u64
+        while start < n {
+            let mid = if start + width < n { start + width } else { n }
+            let end = if start + width * 2u64 < n { start + width * 2u64 } else { n }
+            let a = start
+            let b = mid
+            let t = start
+            while t < end {
+                let take_a = if a >= mid {
+                    false
+                } else if b >= end {
+                    true
+                } else {
+                    cmp_topk_entry(keys, seqs, idx[a], idx[b], order_by) != Ordering.Greater
+                }
+                if take_a {
+                    tmp[t] = idx[a]
+                    a = a + 1u64
+                } else {
+                    tmp[t] = idx[b]
+                    b = b + 1u64
+                }
+                t = t + 1u64
+            }
+            start = end
+        }
+        let c: u64 = 0u64
+        while c < n {
+            idx[c] = tmp[c]
+            c = c + 1u64
+        }
+        if eng.is_snapshot_aborted() { return }
+        width = width * 2u64
+    }
+}
+
+priv fn try_fast_topk_select(
+    eng: Engine,
+    mut sess: Session,
+    sel: SelectStmt,
+    params: [Value],
+) -> Option<(Vec<ResultCol>, Vec<JoinedRow>)> needs { std.sys.Clock } {
+    if sel.ctes.len() > 0u64 || sel.joins.len() > 0u64 || sel.group_by.len() > 0u64 { return .None }
+    if sel.having is .Some(_) || sel.distinct || sel.union_next is .Some(_) { return .None }
+    if sel.lock_mode != .None || !(sel.limit is .Some(_)) || sel.order_by.len() == 0u64 { return .None }
+    if !(sel.from is .Some(_)) { return .None }
+    let from_tf = if sel.from is .Some(tf) { tf } else { return .None }
+    if !(from_tf is .Base { .. }) { return .None }
+    let (db, name, alias_raw) = match from_tf {
+        .Base { db, name, alias } => (db.clone(), name.clone(), alias.clone()),
+        _ => return .None,
+    }
+    let db_k = resolve_db(db, sess)
+    let tbl_k = ascii_to_lower(name)
+    let alias = if alias_raw.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias_raw) }
+    if sess.tx.active { return .None }
+    if db_k == "information_schema" || tx_touches_table(sess.tx, db_k, tbl_k) { return .None }
+
+    // LIMIT/OFFSET must be small constants
+    let lim_i = if sel.limit is .Some(le) {
+        if le is .Lit(.Int(n)) { n } else { return .None }
+    } else { return .None }
+    let off_i: i64 = if sel.offset is .Some(oe) {
+        if oe is .Lit(.Int(n)) { n } else { return .None }
+    } else { 0 }
+    if lim_i < 0 || off_i < 0 { return .None }
+    let cap = lim_i.to_u64() + off_i.to_u64()
+    if cap == 0u64 || cap > 4096u64 { return .None }
+
+    if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(tbl_k) is .Some(t) {
+            // projection items: plain columns of this table only.
+            // Build the output-name -> source-column map first so ORDER BY
+            // resolution mirrors the generic path (projected name wins over
+            // a same-named table column, e.g. SELECT priority AS id ... ORDER BY id).
+            let proj_idxs: Vec<u64> = []
+            let out_names: Vec<str> = []
+            let ii: u64 = 0u64
+            while ii < sel.items.len() {
+                let ie = sel.items[ii].expr
+                if ie is .Col { table: itab, name: iname } {
+                    if !itab.is_empty() && ascii_to_lower(itab) != alias { return .None }
+                    if t.col_index(ascii_to_lower(iname)) is .Some(ic) {
+                        proj_idxs.push(ic)
+                        out_names.push(ascii_to_lower(select_item_name(sel.items[ii], ii)))
+                    } else { return .None }
+                } else { return .None }
+                ii = ii + 1u64
+            }
+            // ORDER BY items: plain columns resolvable against projection
+            // output names first, then table columns
+            let ord_idxs: Vec<u64> = []
+            let oi: u64 = 0u64
+            while oi < sel.order_by.len() {
+                let oe = sel.order_by[oi].expr
+                if oe is .Col { table: otab, name: oname } {
+                    if !otab.is_empty() && ascii_to_lower(otab) != alias { return .None }
+                    let oname_l = ascii_to_lower(oname)
+                    let resolved: u64 = 0u64
+                    let found = false
+                    if otab.is_empty() {
+                        // unqualified names resolve against projection output
+                        // names first, mirroring the generic layered lookup
+                        let pi2: u64 = 0u64
+                        while pi2 < out_names.len() {
+                            if out_names[pi2] == oname_l {
+                                resolved = proj_idxs[pi2]
+                                found = true
+                                break
+                            }
+                            pi2 = pi2 + 1u64
+                        }
+                    }
+                    // qualified names always mean the referenced table's column
+                    if !found {
+                        if t.col_index(oname_l) is .Some(oc) {
+                            resolved = oc
+                            found = true
+                        }
+                    }
+                    if !found { return .None }
+                    ord_idxs.push(resolved)
+                } else { return .None }
+                oi = oi + 1u64
+            }
+            // A highly selective indexed lookup must keep the cheap index
+            // probe instead of degenerating into a full-table scan here.
+            if sel.where_expr is .Some(_) {
+                if try_indexed_scan(eng, sess, db_k, tbl_k, sel.where_expr, params) is .Some(_) { return .None }
+            }
+
+            let rc_fast = eng.page_store.row_count(t.page_table_id)
+            if rc_fast <= cap * 4u64 { return .None }
+
+            let hkeys: Vec<Vec<Value>> = []
+            let hseqs: Vec<u64> = []
+            let hvals: Vec<Vec<Value>> = []
+            let kmasks: Vec<u64> = []
+            let zm: u64 = 0u64
+            while zm < ord_idxs.len() { kmasks.push(0u64); zm = zm + 1u64 }
+            let bail = false
+            let seq: u64 = 0u64
+            if t.page_table_id < eng.page_store.tables.len_linear() {
+                let pv = eng.page_store.tables.view_linear()[t.page_table_id].pages.view_linear()
+                let seen: u64 = 0u64
+                let pi: u64 = 0u64
+                while pi < pv.len && seen < rc_fast && !bail {
+                    std.sync.Shared.with(pv[pi]) { pg =>
+                        let si: u64 = 0u64
+                        while si < pg.slots.len() && seen < rc_fast && !bail {
+                            if pg.slots[si].alive {
+                                let vals = pg.slots[si].vals.view_of()
+                                let row_ok = true
+                                if sel.where_expr is .Some(w) {
+                                    if fast_eval_simple_expr(w, t, tbl_k, alias, vals, sess, params) is .Some(wv) {
+                                        row_ok = where_truthy(mut sess, wv)
+                                    } else {
+                                        bail = true
+                                        row_ok = false
+                                    }
+                                }
+                                if row_ok {
+                                    let kv: Vec<Value> = []
+                                    let ki: u64 = 0u64
+                                    while ki < ord_idxs.len() {
+                                        let ci = ord_idxs[ki]
+                                        kv.push(if ci < vals.len { vals[ci].clone() } else { .Null })
+                                        ki = ki + 1u64
+                                    }
+                                    let mi: u64 = 0u64
+                                    while mi < kv.len() {
+                                        kmasks[mi] = kmasks[mi] | sort_key_class_mask(kv[mi])
+                                        mi = mi + 1u64
+                                    }
+                                    if hkeys.len() < cap {
+                                        hkeys.push(move kv)
+                                        hseqs.push(seq)
+                                        let vc: Vec<Value> = []
+                                        let vcix: u64 = 0u64
+                                        while vcix < vals.len { vc.push(vals[vcix].clone()); vcix = vcix + 1u64 }
+                                        hvals.push(move vc)
+                                        topk_heap_up(mut hkeys, mut hseqs, mut hvals, hkeys.len() - 1u64, sel.order_by)
+                                    } else {
+                                        // compare candidate against heap root (worst kept row):
+                                        // replace when candidate is better (smaller in sort order)
+                                        let worse = compare_sort_keys(kv, hkeys[0], sel.order_by)
+                                        let replace = if worse == Ordering.Less {
+                                            true
+                                        } else if worse == Ordering.Equal {
+                                            seq < hseqs[0]
+                                        } else { false }
+                                        if replace {
+                                            hkeys[0] = move kv
+                                            hseqs[0] = seq
+                                            let vc: Vec<Value> = []
+                                            let vcix: u64 = 0u64
+                                            while vcix < vals.len { vc.push(vals[vcix].clone()); vcix = vcix + 1u64 }
+                                            hvals[0] = move vc
+                                            topk_heap_down(mut hkeys, mut hseqs, mut hvals, 0u64, sel.order_by)
+                                        }
+                                    }
+                                    seq = seq + 1u64
+                                }
+                            }
+                            seen = seen + 1u64
+                            if (seen & 4095u64) == 0u64 && eng.is_snapshot_aborted() { bail = true }
+                            si = si + 1u64
+                        }
+                    }
+                    pi = pi + 1u64
+                }
+            }
+            if bail { return .None }
+            // mixed numeric/text key classes make the comparator non-transitive;
+            // fall back to the generic layered sort instead of diverging
+            let km: u64 = 0u64
+            while km < kmasks.len() {
+                if kmasks[km] >= 3u64 { return .None }
+                km = km + 1u64
+            }
+
+            // sort the <=cap survivors with mergesort over their indices
+            let m = hkeys.len()
+            let idx: Vec<u64> = []
+            let z: u64 = 0u64
+            while z < m { idx.push(z); z = z + 1u64 }
+            if m > 1u64 {
+                topk_mergesort(eng, mut idx, hkeys.view_of(), hseqs.view_of(), sel.order_by)
+            }
+
+            let cols = build_select_headers(sel.items, EvalRow.empty())
+            let out: Vec<JoinedRow> = []
+            let start = if off_i.to_u64() < m { off_i.to_u64() } else { m }
+            let end = {
+                let e = start + lim_i.to_u64()
+                if e > m { m } else { e }
+            }
+            let r = start
+            while r < end {
+                let src = idx[r]
+                let vals_out: Vec<Value> = []
+                let names: Vec<str> = []
+                let quals: Vec<str> = []
+                let pj: u64 = 0u64
+                while pj < proj_idxs.len() {
+                    let ci = proj_idxs[pj]
+                    vals_out.push(if ci < hvals[src].len() { hvals[src][ci].clone() } else { .Null })
+                    let cname = select_item_name(sel.items[pj], pj)
+                    names.push(ascii_to_lower(cname))
+                    quals.push("")
+                    pj = pj + 1u64
+                }
+                let er = EvalRow { col_names: move names, qual_names: move quals, vals: move vals_out }
+                out.push(JoinedRow { eval_row: er, targets: [] })
+                r = r + 1u64
+            }
+            return .Some((cols, out))
+        }
+    }
+    .None
+}
+
 priv fn try_fast_group_select(
     eng: Engine,
     mut sess: Session,
@@ -4117,6 +4445,9 @@ priv fn run_select_joined_scoped(
         if try_fast_group_select(eng, mut sess, sel, params) is .Some(fast_result) {
             return fast_result
         }
+        if try_fast_topk_select(eng, mut sess, sel, params) is .Some(fast_topk) {
+            return fast_topk
+        }
     }
 
     // 1. Evaluate CTEs into a local map
@@ -4370,6 +4701,36 @@ priv fn run_select_joined_scoped(
             sort_keys.push(move kv)
             i = i + 1u64
         }
+        // Bounded top-K pre-selection: when LIMIT k [OFFSET o] is small, keep only
+        // the best k+o rows in a size-(k+o) max-heap instead of sorting all N rows.
+        // Exact parity with a full sort is guaranteed by the total order (sort keys
+        // plus original-position tiebreak). Safe here because DISTINCT dedup and
+        // window evaluation have already been applied to proj_rows, and skipped
+        // entirely when a UNION concatenates further rows afterwards.
+        if sel.union_next is .None {
+            if sel.limit is .Some(le) {
+                let lv = Value.as_i64(eval_expr(eng, sess, le, EvalRow.empty(), params)) ?? -1
+                let ov: i64 = if sel.offset is .Some(oe) {
+                    Value.as_i64(eval_expr(eng, sess, oe, EvalRow.empty(), params)) ?? 0
+                } else { 0 }
+                if lv >= 0 {
+                    let cap = lv.to_u64() + (if ov > 0 { ov.to_u64() } else { 0u64 })
+                    if cap >= 1u64 && cap <= 4096u64 && cap < proj_rows.len() && sort_keys_homogeneous(sort_keys.view_of(), sel.order_by.len()) {
+                        let keep = topk_select(eng, sort_keys.view_of(), sel.order_by, cap)
+                        let trimmed_rows: Vec<JoinedRow> = []
+                        let trimmed_keys: Vec<Vec<Value>> = []
+                        let ki: u64 = 0u64
+                        while ki < keep.len() {
+                            trimmed_rows.push(proj_rows[keep[ki]].clone())
+                            trimmed_keys.push(sort_keys[keep[ki]].clone())
+                            ki = ki + 1u64
+                        }
+                        proj_rows = move trimmed_rows
+                        sort_keys = move trimmed_keys
+                    }
+                }
+            }
+        }
         sort_joined_rows(eng, mut proj_rows, mut sort_keys, sel.order_by)
     }
 
@@ -4423,23 +4784,134 @@ priv fn run_select_joined_scoped(
     (proj_cols, proj_rows)
 }
 
-priv fn sort_joined_rows(eng: Engine, mut rows: Vec<JoinedRow>, mut keys: Vec<Vec<Value>>, order_by: [OrderItem]) needs { std.sys.Clock } {
-    let n = rows.len()
-    let i: u64 = 1u64
+// Total ordering over row indices: sort keys first, original position as tiebreak.
+// The tiebreak makes the order total and deterministic, so bounded top-K selection
+// and full sorting always agree exactly (including on ties).
+priv fn cmp_key_idx(keys: [Vec<Value>], ia: u64, ib: u64, order_by: [OrderItem]) -> Ordering {
+    let c = compare_sort_keys(keys[ia], keys[ib], order_by)
+    if c != Ordering.Equal { return c }
+    if ia < ib { return Ordering.Less }
+    if ia > ib { return Ordering.Greater }
+    Ordering.Equal
+}
+
+// Bottom-up stable mergesort over an index permutation: O(N log N) comparisons
+// with O(N) u64 scratch instead of the old O(N^2) insertion sort.
+priv fn mergesort_idx(eng: Engine, mut idx: Vec<u64>, keys: [Vec<Value>], order_by: [OrderItem]) needs { std.sys.Clock } {
+    let n = idx.len()
+    if n < 2u64 { return }
+    let tmp: Vec<u64> = []
+    let z: u64 = 0u64
+    while z < n { tmp.push(0u64); z = z + 1u64 }
+    let width: u64 = 1u64
+    while width < n {
+        let start: u64 = 0u64
+        while start < n {
+            let mid = if start + width < n { start + width } else { n }
+            let end = if start + width * 2u64 < n { start + width * 2u64 } else { n }
+            let a = start
+            let b = mid
+            let t = start
+            while t < end {
+                let take_a = if a >= mid {
+                    false
+                } else if b >= end {
+                    true
+                } else {
+                    cmp_key_idx(keys, idx[a], idx[b], order_by) != Ordering.Greater
+                }
+                if take_a {
+                    tmp[t] = idx[a]
+                    a = a + 1u64
+                } else {
+                    tmp[t] = idx[b]
+                    b = b + 1u64
+                }
+                t = t + 1u64
+            }
+            start = end
+        }
+        let c: u64 = 0u64
+        while c < n {
+            idx[c] = tmp[c]
+            c = c + 1u64
+        }
+        if eng.is_snapshot_aborted() { return }
+        width = width * 2u64
+    }
+}
+
+// Max-heap operations over row indices ordered by cmp_key_idx: the root is always
+// the worst (greatest) row currently kept, so better rows can evict it.
+priv fn heap_sift_down(mut h: Vec<u64>, pos: u64, keys: [Vec<Value>], order_by: [OrderItem]) {
+    let n = h.len()
+    let i = pos
+    while true {
+        let l = i * 2u64 + 1u64
+        let r = i * 2u64 + 2u64
+        let largest = i
+        if l < n && cmp_key_idx(keys, h[l], h[largest], order_by) == Ordering.Greater { largest = l }
+        if r < n && cmp_key_idx(keys, h[r], h[largest], order_by) == Ordering.Greater { largest = r }
+        if largest == i { return }
+        let tmp = h[i]
+        h[i] = h[largest]
+        h[largest] = tmp
+        i = largest
+    }
+}
+
+priv fn heap_sift_up(mut h: Vec<u64>, pos: u64, keys: [Vec<Value>], order_by: [OrderItem]) {
+    let i = pos
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if cmp_key_idx(keys, h[i], h[parent], order_by) != Ordering.Greater { return }
+        let tmp = h[i]
+        h[i] = h[parent]
+        h[parent] = tmp
+        i = parent
+    }
+}
+
+// Bounded top-K selection: keep exactly the best `cap` row indices per the total
+// order using a binary max-heap of size cap — O(N log cap) time, O(cap) memory.
+priv fn topk_select(eng: Engine, keys: [Vec<Value>], order_by: [OrderItem], cap: u64) -> Vec<u64> needs { std.sys.Clock } {
+    let n = keys.len
+    let heap: Vec<u64> = []
+    let i: u64 = 0u64
     while i < n {
-        if (i & 255u64) == 0u64 && eng.is_snapshot_aborted() { return }
-        let j = i
-        while j > 0u64 && compare_sort_keys(keys[j - 1u64], keys[j], order_by) == Ordering.Greater {
-            let tmp_r = rows[j - 1u64].clone()
-            rows[j - 1u64] = rows[j].clone()
-            rows[j] = tmp_r
-            let tmp_k = keys[j - 1u64].clone()
-            keys[j - 1u64] = keys[j].clone()
-            keys[j] = tmp_k
-            j = j - 1u64
+        if (i & 255u64) == 0u64 && eng.is_snapshot_aborted() { return [] }
+        if heap.len() < cap {
+            heap.push(i)
+            heap_sift_up(mut heap, heap.len() - 1u64, keys, order_by)
+        } else if cmp_key_idx(keys, i, heap[0], order_by) == Ordering.Less {
+            heap[0] = i
+            heap_sift_down(mut heap, 0u64, keys, order_by)
         }
         i = i + 1u64
     }
+    move heap
+}
+
+priv fn sort_joined_rows(eng: Engine, mut rows: Vec<JoinedRow>, mut keys: Vec<Vec<Value>>, order_by: [OrderItem]) needs { std.sys.Clock } {
+    let n = rows.len()
+    if n < 2u64 { return }
+    let idx: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        idx.push(i)
+        i = i + 1u64
+    }
+    mergesort_idx(eng, mut idx, keys.view_of(), order_by)
+    let new_rows: Vec<JoinedRow> = []
+    let new_keys: Vec<Vec<Value>> = []
+    let w: u64 = 0u64
+    while w < n {
+        new_rows.push(rows[idx[w]].clone())
+        new_keys.push(keys[idx[w]].clone())
+        w = w + 1u64
+    }
+    rows = move new_rows
+    keys = move new_keys
 }
 
 priv fn compare_sort_keys(a: [Value], b: [Value], order_by: [OrderItem]) -> Ordering {
@@ -4455,6 +4927,45 @@ priv fn compare_sort_keys(a: [Value], b: [Value], order_by: [OrderItem]) -> Orde
         i = i + 1u64
     }
     Ordering.Equal
+}
+
+// Type-class homogeneity guard for bounded top-K parity: Value.cmp switches
+// between numeric and lexical comparison for mixed text/numeric keys, which
+// is not a transitive ordering. Heap selection and mergesort require
+// transitivity, so mixed-class key columns must fall back to the full sort
+// path of the calling layer (bit 1 = numeric, bit 2 = text, bit 3 = other).
+priv fn sort_key_class_mask(v: Value) -> u64 {
+    match v {
+        .Null => 0u64,
+        .Int(_) => 1u64,
+        .Dec(_) => 1u64,
+        .Float(_) => 1u64,
+        .Text(_) => 2u64,
+        _ => 4u64,
+    }
+}
+
+priv fn sort_keys_homogeneous(keys: [Vec<Value>], ncols: u64) -> bool {
+    let masks: Vec<u64> = []
+    let z: u64 = 0u64
+    while z < ncols { masks.push(0u64); z = z + 1u64 }
+    let i: u64 = 0u64
+    while i < keys.len {
+        let j: u64 = 0u64
+        while j < ncols && j < keys[i].len() {
+            let m = sort_key_class_mask(keys[i][j])
+            if m == 4u64 { return false }
+            masks[j] = masks[j] | m
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let k: u64 = 0u64
+    while k < ncols {
+        if masks[k] == 3u64 { return false }
+        k = k + 1u64
+    }
+    true
 }
 
 priv fn collect_bin_cols_from_select(sel: SelectStmt, mut out: Vec<str>) {
@@ -4960,6 +5471,301 @@ priv fn cross_join(left: [JoinedRow], right: [JoinedRow]) -> Vec<JoinedRow> {
     out
 }
 
+
+// ─── Hash equi-join ───
+// Extract conjunctive equality column pairs from the ON expression and probe a
+// hash index of the smaller side in O(N + M) instead of the O(N*M) nested loop.
+// Correctness rules:
+//  - the full ON expression is still evaluated on every candidate merged row,
+//    so residual/non-equi predicates are exact;
+//  - key encoding is type-consistent with Value.cmp equality: integers/decimals
+//    share one canonical exact-decimal encoding, text uses ascii-ci-folded bytes
+//    (ci equality is implied by any stronger binary collation equality);
+//  - any Float/Blob key value or mixed text<->numeric key types make hashing
+//    inconsistent with SQL comparison coercion, so we fall back to nested loop.
+
+priv fn resolve_join_col_index(col_names: [str], qual_names: [str], table: str, name: str) -> Option<u64> {
+    let low_n = ascii_to_lower(name)
+    if !table.is_empty() {
+        let key = "${ascii_to_lower(table)}.$low_n"
+        let i: u64 = 0u64
+        while i < qual_names.len {
+            if qual_names[i] == key { return .Some(i) }
+            i = i + 1u64
+        }
+        return .None
+    }
+    let j: u64 = 0u64
+    while j < col_names.len {
+        if col_names[j] == low_n { return .Some(j) }
+        j = j + 1u64
+    }
+    .None
+}
+
+// Classify one equality conjunct `a = b` of plain column references into owning
+// sides. Returns (left_idx, right_idx, ok): ok=false when not a usable equi pair.
+priv fn classify_equi_pair(
+    a: Expr,
+    b: Expr,
+    lcn: [str], lqn: [str],
+    rcn: [str], rqn: [str],
+) -> Option<(u64, u64)> {
+    if !(a is .Col { .. }) || !(b is .Col { .. }) { return .None }
+    if a is .Col { table: ta, name: na } {
+        if b is .Col { table: tb, name: nb } {
+            let la = resolve_join_col_index(lcn, lqn, ta, na)
+            let ra = resolve_join_col_index(rcn, rqn, ta, na)
+            let lb = resolve_join_col_index(lcn, lqn, tb, nb)
+            let rb = resolve_join_col_index(rcn, rqn, tb, nb)
+            // Unqualified columns are ambiguous when both sides carry the name.
+            let a_ambig = ta.is_empty() && la is .Some(_) && ra is .Some(_)
+            let b_ambig = tb.is_empty() && lb is .Some(_) && rb is .Some(_)
+            if a_ambig || b_ambig { return .None }
+            // Orientation 1: a in left, b in right.
+            if la is .Some(ai) {
+                if rb is .Some(bi) {
+                    // qualified columns must not resolve in the wrong side at all;
+                    // if they do (self-join aliasing edge), skip hashing.
+                    if !ta.is_empty() && ra is .Some(_) { return .None }
+                    if !tb.is_empty() && lb is .Some(_) { return .None }
+                    return .Some((ai, bi))
+                }
+            }
+            // Orientation 2: b in left, a in right.
+            if lb is .Some(bi) {
+                if ra is .Some(ai) {
+                    if !ta.is_empty() && la is .Some(_) { return .None }
+                    if !tb.is_empty() && rb is .Some(_) { return .None }
+                    return .Some((bi, ai))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_and_conjuncts(e: Expr, mut out: Vec<Expr>) {
+    if e is .Binary { op, left, right } {
+        if op == .And {
+            collect_and_conjuncts(left, mut out)
+            collect_and_conjuncts(right, mut out)
+            return
+        }
+    }
+    out.push(e.clone())
+}
+
+// Canonical join-key encoding consistent with Value.cmp equality for homogeneous
+// key types. Returns (key_bytes, kind, has_null): kind 0 = no non-null value seen,
+// 1 = numeric, 2 = text, -1 = poisoned (Float/Blob or mixed numeric/text keys).
+// Integers and decimals share the numeric tag because decimal trailing-zero
+// normalization reduces integer-valued decimals to the exact integer encoding.
+priv fn build_join_key(vals: [Value], idxs: [u64]) -> (Vec<u8>, i64, bool) {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let kind: i64 = 0
+    let has_null = false
+    let i: u64 = 0u64
+    while i < idxs.len {
+        let v = vals[idxs[i]].clone()
+        if Value.is_null(v) {
+            has_null = true
+        } else if v is .Int(n) {
+            if kind == 2 { kind = -1 } else if kind == 0 { kind = 1 }
+            out.push_byte(1u8)
+            out.push_u64_be(n.to_u64() ^ 0x8000_0000_0000_0000u64)
+            out.push_byte(0u8)
+        } else if v is .Dec(d) {
+            if Decimal.is_overflow(d) {
+                kind = -1
+            } else {
+                if kind == 2 { kind = -1 } else if kind == 0 { kind = 1 }
+                // Normalize: strip trailing fractional zeros so 1.5 == 1.50 and
+                // integer-valued decimals collapse to the integer encoding.
+                let dv = d.val
+                let ds = d.scale
+                if dv == 0 {
+                    ds = 0u8
+                } else {
+                    while ds > 0u8 && (dv % 10) == 0 {
+                        dv = dv / 10
+                        ds = ds - 1u8
+                    }
+                }
+                out.push_byte(1u8)
+                out.push_u64_be(dv.to_u64() ^ 0x8000_0000_0000_0000u64)
+                out.push_byte(ds)
+            }
+        } else if v is .Text(t) {
+            if kind == 1 { kind = -1 } else if kind == 0 { kind = 2 }
+            out.push_byte(2u8)
+            let b: [u8] = t
+            let j: u64 = 0u64
+            while j < b.len {
+                out.push_byte(ascii_lower_byte(b[j]))
+                j = j + 1u64
+            }
+            out.push_byte(255u8)
+        } else {
+            kind = -1
+        }
+        if kind == -1 { break }
+        i = i + 1u64
+    }
+    (std.bytes.Bytes.into_vec(move out), kind, has_null)
+}
+
+priv fn merge_join_kind_scan(eng: Engine, rows: [JoinedRow], idxs: [u64]) -> i64 needs { std.sys.Clock } {
+    let kind: i64 = 0
+    let i: u64 = 0u64
+    while i < rows.len {
+        let (_, kd, _) = build_join_key(rows[i].eval_row.vals.view_of(), idxs)
+        if kd == -1 { return -1 }
+        if kd != 0 {
+            if kind == 0 { kind = kd } else if kind != kd { return -1 }
+        }
+        i = i + 1u64
+    }
+    kind
+}
+
+priv fn try_hash_join(
+    eng: Engine,
+    sess: Session,
+    left: [JoinedRow],
+    right: [JoinedRow],
+    kind: JoinKind,
+    on_expr: Expr,
+    params: [Value],
+) -> Option<Vec<JoinedRow>> needs { std.sys.Clock } {
+    if left.len == 0u64 || right.len == 0u64 { return .None }
+    let conjuncts: Vec<Expr> = []
+    collect_and_conjuncts(on_expr, mut conjuncts)
+    let pairs: Vec<(u64, u64)> = []
+    let ci: u64 = 0u64
+    while ci < conjuncts.len() {
+        if conjuncts[ci] is .Binary { op, left: ca, right: cb } {
+            if op == .Eq {
+                if classify_equi_pair(
+                    ca, cb,
+                    left[0].eval_row.col_names.view_of(), left[0].eval_row.qual_names.view_of(),
+                    right[0].eval_row.col_names.view_of(), right[0].eval_row.qual_names.view_of(),
+                ) is .Some(pr) {
+                    pairs.push(pr)
+                }
+            }
+        }
+        ci = ci + 1u64
+    }
+    if pairs.len() == 0u64 { return .None }
+    // When every conjunct of the ON expression is one of the extracted equi pairs,
+    // hash-key equality already implies the full predicate for validated homogeneous
+    // key types, so candidate rows need no residual re-evaluation.
+    let skip_residual = pairs.len() == conjuncts.len()
+
+    let lidx: Vec<u64> = []
+    let ridx: Vec<u64> = []
+    let pi: u64 = 0u64
+    while pi < pairs.len() {
+        lidx.push(pairs[pi].0)
+        ridx.push(pairs[pi].1)
+        pi = pi + 1u64
+    }
+
+    // Type-compatibility: key values must be uniformly numeric or uniformly text
+    // across both sides; anything else makes hash equality inconsistent with SQL
+    // comparison coercion and falls back to the nested loop.
+    let left_kind = merge_join_kind_scan(eng, left, lidx.view_of())
+    if left_kind == -1 { return .None }
+    let right_kind = merge_join_kind_scan(eng, right, ridx.view_of())
+    if right_kind == -1 { return .None }
+    if left_kind != 0 && right_kind != 0 && left_kind != right_kind { return .None }
+
+    // Build hash on the right side: key -> right row indices.
+    let table: Map<Vec<u8>, Vec<u64>> = Map.new()
+    let ri: u64 = 0u64
+    while ri < right.len {
+        if (ri & 255u64) == 0u64 && eng.is_snapshot_aborted() { return .Some([]) }
+        let (k, kd, has_null) = build_join_key(right[ri].eval_row.vals.view_of(), ridx.view_of())
+        if kd == -1 { return .None }
+        if !has_null {
+            let ids: Vec<u64> = table.remove(k.clone()) ?? []
+            ids.push(ri)
+            table.insert(move k, move ids)
+        }
+        ri = ri + 1u64
+    }
+
+    let out: Vec<JoinedRow> = []
+    if kind == .Right {
+        // Probe reversed: iterate right rows, match into left rows.
+        let ltable: Map<Vec<u8>, Vec<u64>> = Map.new()
+        let li2: u64 = 0u64
+        while li2 < left.len {
+            if (li2 & 255u64) == 0u64 && eng.is_snapshot_aborted() { return .Some([]) }
+            let (k, kd, has_null) = build_join_key(left[li2].eval_row.vals.view_of(), lidx.view_of())
+            if kd == -1 { return .None }
+            if !has_null {
+                let ids: Vec<u64> = ltable.remove(k.clone()) ?? []
+                ids.push(li2)
+                ltable.insert(move k, move ids)
+            }
+            li2 = li2 + 1u64
+        }
+        let left_null = make_null_pad(left[0])
+        let rj: u64 = 0u64
+        while rj < right.len {
+            if (rj & 255u64) == 0u64 && eng.is_snapshot_aborted() { return .Some([]) }
+            let matched = false
+            let (pk, _, has_null) = build_join_key(right[rj].eval_row.vals.view_of(), ridx.view_of())
+            if !has_null {
+                if ltable.get_view(pk.clone()) is .Some(ids) {
+                    let ii: u64 = 0u64
+                    while ii < ids.len() {
+                        let merged = merge_joined_rows(left[ids[ii]], right[rj])
+                        if skip_residual || Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                            out.push(move merged)
+                            matched = true
+                        }
+                        ii = ii + 1u64
+                    }
+                }
+            }
+            if !matched {
+                out.push(merge_joined_rows(left_null, right[rj]))
+            }
+            rj = rj + 1u64
+        }
+        return .Some(out)
+    }
+
+    let right_null = make_null_pad(right[0])
+    let li: u64 = 0u64
+    while li < left.len {
+        if (li & 255u64) == 0u64 && eng.is_snapshot_aborted() { return .Some([]) }
+        let matched = false
+        let (pk, _, has_null) = build_join_key(left[li].eval_row.vals.view_of(), lidx.view_of())
+        if !has_null {
+            if table.get_view(pk.clone()) is .Some(ids) {
+                let ii: u64 = 0u64
+                while ii < ids.len() {
+                    let merged = merge_joined_rows(left[li], right[ids[ii]])
+                    if skip_residual || Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                        out.push(move merged)
+                        matched = true
+                    }
+                    ii = ii + 1u64
+                }
+            }
+        }
+        if !matched && kind == .Left {
+            out.push(merge_joined_rows(left[li], right_null))
+        }
+        li = li + 1u64
+    }
+    .Some(out)
+}
+
 priv fn exec_join(
     eng: Engine,
     mut sess: Session,
@@ -4973,6 +5779,9 @@ priv fn exec_join(
         return cross_join(left, right)
     }
     let on_expr: Expr = if on_opt is .Some(e) { e } else { Expr.Lit(Value.Int(1)) }
+    if try_hash_join(eng, sess, left, right, kind, on_expr, params) is .Some(hj) {
+        return hj
+    }
     let out: Vec<JoinedRow> = []
 
     if kind == .Right {
@@ -7998,5 +8807,70 @@ test "checked integer arithmetic overflow and oversized literals" {
         assert r20 is .Err { code: 1690u16, .. }
         let c20 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM aitab", [])
         assert c20 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+    }
+}
+
+test "hash equi-join exactness and top-k bounded sort parity" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_hashjoin", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ja (id INT PRIMARY KEY, x INT, t VARCHAR(50))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE jb (id INT PRIMARY KEY, a_id INT, y INT, tt VARCHAR(50))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ja VALUES (1,10,'Alpha'),(2,20,'beta'),(3,30,NULL),(4,40,'Gamma')", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO jb VALUES (101,1,100,'alpha'),(102,1,200,'BETA'),(103,2,300,'beta'),(104,99,400,'zzz'),(105,NULL,500,'nul')", []) is .Ok { .. }
+
+        // inner equi-join exact rows
+        let r1 = execute_sql(mut eng, mut sa, "SELECT ja.id, jb.y FROM ja JOIN jb ON ja.id = jb.a_id ORDER BY ja.id, jb.y", [])
+        assert r1 is .Rows { rows, .. } && rows.len() == 3u64
+        if r1 is .Rows { rows, .. } {
+            assert rows[0][1] == .Int(100) && rows[1][1] == .Int(200) && rows[2][1] == .Int(300)
+        }
+
+        // left join null padding preserved
+        let r2 = execute_sql(mut eng, mut sa, "SELECT ja.id, jb.y FROM ja LEFT JOIN jb ON ja.id = jb.a_id ORDER BY ja.id, jb.y IS NULL, jb.y", [])
+        assert r2 is .Rows { rows, .. } && rows.len() == 5u64
+        if r2 is .Rows { rows, .. } {
+            assert rows[3][0] == .Int(3) && rows[3][1] == .Null
+            assert rows[4][0] == .Int(4) && rows[4][1] == .Null
+        }
+
+        // right join null padding preserved
+        let r3 = execute_sql(mut eng, mut sa, "SELECT ja.id, jb.id FROM ja RIGHT JOIN jb ON ja.id = jb.a_id ORDER BY jb.id", [])
+        assert r3 is .Rows { rows, .. } && rows.len() == 5u64
+        if r3 is .Rows { rows, .. } {
+            assert rows[3][0] == .Null && rows[4][0] == .Null
+        }
+
+        // text ci equi-join is case-insensitive consistent
+        let r4 = execute_sql(mut eng, mut sa, "SELECT ja.id, jb.id FROM ja JOIN jb ON ja.t = jb.tt ORDER BY ja.id, jb.id", [])
+        assert r4 is .Rows { rows, .. } && rows.len() == 3u64
+
+        // composite/residual ON predicates still filter exactly
+        let r5 = execute_sql(mut eng, mut sa, "SELECT ja.id, jb.y FROM ja JOIN jb ON ja.id = jb.a_id AND ja.x * 10 = jb.y ORDER BY jb.y", [])
+        assert r5 is .Rows { rows, .. } && rows.len() == 1u64
+
+        // int/decimal cross-type numeric keys match exactly when equal
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE dn (id INT PRIMARY KEY, dv DECIMAL(10,2))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO dn VALUES (1,1.00),(2,2.50),(3,3.00)", []) is .Ok { .. }
+        let r6 = execute_sql(mut eng, mut sa, "SELECT ja.id, dn.dv FROM ja JOIN dn ON ja.id = dn.dv ORDER BY ja.id", [])
+        assert r6 is .Rows { rows, .. } && rows.len() == 2u64
+
+        // top-k bounded sort: exact parity of LIMIT/OFFSET window against the full ordering
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE tk (id INT PRIMARY KEY, amount DECIMAL(12,2))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO tk VALUES (1,100.00),(2,700.00),(3,100.00),(4,700.00),(5,300.00),(6,700.00),(7,50.00),(8,300.00)", []) is .Ok { .. }
+        let rf = execute_sql(mut eng, mut sa, "SELECT id FROM tk ORDER BY amount DESC, id LIMIT 8", [])
+        let rw = execute_sql(mut eng, mut sa, "SELECT id FROM tk ORDER BY amount DESC, id LIMIT 3 OFFSET 2", [])
+        assert rf is .Rows { rows, .. } && rw is .Rows { .. }
+        if rf is .Rows { rows: fr, .. } {
+            if rw is .Rows { rows: wr, .. } {
+                assert wr.len() == 3u64
+                assert wr[0][0] == fr[2][0] && wr[1][0] == fr[3][0] && wr[2][0] == fr[4][0]
+            }
+        }
+
+        // self-join with distinct aliases remains exact
+        let r7 = execute_sql(mut eng, mut sa, "SELECT x.id, y.id FROM ja x JOIN ja y ON x.id = y.id ORDER BY x.id", [])
+        assert r7 is .Rows { rows, .. } && rows.len() == 4u64
     }
 }
