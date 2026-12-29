@@ -4715,6 +4715,27 @@ priv fn try_fast_join_group_probe(
     }
     if agg_count == 0u64 { return .None }
 
+    // probe-side accumulation happens in probe-row order; the generic executor
+    // always accumulates in left-row order. Exact integer/decimal addition is
+    // order-independent, but float and text-numeric SUM/AVG are not — so a
+    // right-side probe (reversed scan order) is only safe when no inexact
+    // SUM/AVG participates.
+    if probe_side == 2u64 {
+        let chk: u64 = 0u64
+        while chk < naggs {
+            let (ck_kind, ck_col) = jaggs[chk]
+            if ck_kind == .Sum || ck_kind == .Avg {
+                if ck_col == 1_844_674_407_370_000_000u64 { return .None }
+                let exact = match pt.cols[ck_col].ty {
+                    .TinyInt | .SmallInt | .Int | .BigInt | .Decimal { .. } => true,
+                    _ => false,
+                }
+                if !exact { return .None }
+            }
+            chk = chk + 1u64
+        }
+    }
+
     // ORDER BY: ordinals, aliases, or output column names only
     let ocols: Vec<u64> = []
     let odesc: Vec<bool> = []
