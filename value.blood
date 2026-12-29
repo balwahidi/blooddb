@@ -28,7 +28,10 @@ pub fn Value.is_truthy(v: Value) -> bool {
             let t = s.trim()
             if t.is_empty() { return false }
             if Decimal.parse(t) is .Some(d) { return d.val != 0 }
-            false
+            // out-of-range but syntactically numeric text is still nonzero:
+            // fall back to f64 so '99999999999999999999' stays truthy
+            let f = std.num.parse_f64(t) catch { _ => { return false } }
+            f != 0.0
         }
         .Blob(b) => b.len() > 0u64,
     }
@@ -337,15 +340,29 @@ pub enum ColType {
 // Coerce a Value into a target column type (enforcing DECIMAL scale, INT conversion, etc.)
 pub fn coerce_value(v: Value, ty: ColType) -> Value {
     if Value.is_null(v) { return .Null }
+    // an arithmetic-overflow sentinel propagates through every coercion target
+    // (including non-decimal ones like DOUBLE) so pending 1690 errors survive
+    // nested casts instead of being laundered to 0
+    if v is .Dec(d) && Decimal.is_overflow(d) { return v.clone() }
     match ty {
         .TinyInt | .SmallInt | .Int | .BigInt => {
             if v is .Dec(d) && Decimal.is_overflow(d) { return v.clone() }
             if Value.as_i64(v) is .Some(n) { return .Int(n) }
+            if v is .Text(s) && Decimal.syntax_valid(s.trim()) {
+                if Decimal.parse_rounded(s, 0u8) is .Some(rd) { return .Int(rd.val) }
+                return .Dec(Decimal.overflow())
+            }
             .Int(0)
         }
         .Decimal { prec: _, scale } => {
             if Value.as_decimal(v) is .Some(d) {
                 return .Dec(Decimal.rescale(d, scale))
+            }
+            // numeric text rounds to the column scale first; only a genuine
+            // magnitude overflow becomes a range error (1264), never zero
+            if v is .Text(s) && Decimal.syntax_valid(s.trim()) {
+                if Decimal.parse_rounded(s, scale) is .Some(rd) { return .Dec(rd) }
+                return .Dec(Decimal.overflow())
             }
             .Dec(Decimal.zero(scale))
         }

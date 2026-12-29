@@ -267,6 +267,26 @@ priv fn take_pending_text(mut sess: Session, key: str) -> Option<str> {
     .None
 }
 
+// WHERE/HAVING/ON predicates have no error channel: an arithmetic overflow
+// yields the decimal sentinel deep inside scan loops that return rows, not
+// Results. Filtering on it would silently drop rows, so filter sites funnel
+// through here: the sentinel is never truthy, and a pending-overflow marker
+// is recorded on the session (same channel as trigger pending state) for the
+// statement-level boundary to surface as error 1690.
+priv fn where_truthy(mut sess: Session, v: Value) -> bool {
+    if v is .Dec(d) && Decimal.is_overflow(d) {
+        sess.where_overflow = true
+        return false
+    }
+    Value.is_truthy(v)
+}
+
+priv fn take_where_overflow(mut sess: Session) -> bool {
+    let r = sess.where_overflow
+    sess.where_overflow = false
+    r
+}
+
 priv fn trigger_event_sql_name(event: TriggerEvent) -> str {
     match event {
         .Insert => "INSERT",
@@ -1028,7 +1048,11 @@ pub fn execute_stmt(
         .Describe { table, .. } => exec_show(eng, sess, "COLUMNS", table),
 
         .Select(sel) => {
+            let _ = take_where_overflow(mut sess)
             let sr = exec_select(mut eng, mut sess, sel, params)
+            if take_where_overflow(mut sess) {
+                return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+            }
             if sr is .Rows { rows, .. } {
                 let ri: u64 = 0u64
                 while ri < rows.len() {
@@ -1606,6 +1630,15 @@ pub fn apply_single_set_var(
 ) -> Result<bool, ExecResult> needs { std.sys.Clock } {
     let empty = EvalRow.empty()
     let v = eval_expr(eng, sess, it.expr, empty, params)
+    // an overflowing expression is an error at assignment time (1690), not a
+    // stored sentinel that only fails later when the variable is read
+    if v is .Dec(svd) && Decimal.is_overflow(svd) {
+        return .Err(.Err {
+            code: 1690u16,
+            sqlstate: "22003",
+            msg: "DECIMAL value is out of range in arithmetic",
+        })
+    }
     let low = ascii_to_lower(it.name)
     if it.is_user {
         sess.user_vars.insert(low, move v)
@@ -2424,6 +2457,10 @@ priv fn try_indexed_scan(
                         }
                         if !(is_text_col && is_num_val) {
                             let lookup_val = coerce_value(val, t.cols[ci].ty)
+                            // an overflow sentinel must never become an index probe key:
+                            // the lookup would silently miss every row, hiding the pending
+                            // 1690. Bail to full evaluation, which surfaces the error.
+                            if lookup_val is .Dec(ovd) && Decimal.is_overflow(ovd) { return .None }
                             if t.lookup_by_col(ci, lookup_val) is .Some(rids) {
                                 let out: Vec<LiveRow> = []
                                 let i: u64 = 0u64
@@ -2645,12 +2682,14 @@ pub fn eval_expr(
             let v = eval_expr(eng, sess, expr, row, params)
             match op {
                 .Not => {
-                    if Value.is_null(v) { .Null } else { .Int(if Value.is_truthy(v) { 0 } else { 1 }) }
+                    if Value.is_null(v) { .Null }
+                    else if v is .Dec(nd) && Decimal.is_overflow(nd) { v }
+                    else { .Int(if Value.is_truthy(v) { 0 } else { 1 }) }
                 }
                 .Neg => {
                     match v {
                         .Null => .Null,
-                        .Int(n) => .Int(0 - n),
+                        .Int(n) => int_or_overflow(checked_neg_int(n)),
                         .Dec(d) => .Dec(Decimal.neg(d)),
                         .Float(f) => .Float(0.0 - f),
                         _ => {
@@ -2667,16 +2706,20 @@ pub fn eval_expr(
         .Binary { op, left, right } => {
             if op == .And {
                 let lv = eval_expr(eng, sess, left, row, params)
+                if lv is .Dec(ad) && Decimal.is_overflow(ad) { return lv }
                 if !Value.is_null(lv) && !Value.is_truthy(lv) { return .Int(0) }
                 let rv = eval_expr(eng, sess, right, row, params)
+                if rv is .Dec(bd) && Decimal.is_overflow(bd) { return rv }
                 if !Value.is_null(rv) && !Value.is_truthy(rv) { return .Int(0) }
                 if Value.is_null(lv) || Value.is_null(rv) { return .Null }
                 return .Int(1)
             }
             if op == .Or {
                 let lv = eval_expr(eng, sess, left, row, params)
+                if lv is .Dec(ad) && Decimal.is_overflow(ad) { return lv }
                 if !Value.is_null(lv) && Value.is_truthy(lv) { return .Int(1) }
                 let rv = eval_expr(eng, sess, right, row, params)
+                if rv is .Dec(bd) && Decimal.is_overflow(bd) { return rv }
                 if !Value.is_null(rv) && Value.is_truthy(rv) { return .Int(1) }
                 if Value.is_null(lv) || Value.is_null(rv) { return .Null }
                 return .Int(0)
@@ -2735,7 +2778,8 @@ pub fn eval_expr(
         .InSubquery { expr, query, negated } => {
             let v = eval_expr(eng, sess, expr, row, params)
             if Value.is_null(v) { return .Null }
-            let sub_rows = eval_subquery_rows(eng, sess, query, row, params)
+            let (sub_rows, pred_ovf, out_ovf) = eval_subquery_rows(eng, sess, query, row, params)
+            if pred_ovf || out_ovf { return .Dec(Decimal.overflow()) }
             let matched = false
             let i: u64 = 0u64
             while i < sub_rows.len() {
@@ -2748,12 +2792,14 @@ pub fn eval_expr(
             .Int(if negated { if matched { 0 } else { 1 } } else { if matched { 1 } else { 0 } })
         }
         .Exists { query, negated } => {
-            let sub_rows = eval_subquery_rows(eng, sess, query, row, params)
+            let (sub_rows, pred_ovf, _) = eval_subquery_rows(eng, sess, query, row, params)
+            if pred_ovf { return .Dec(Decimal.overflow()) }
             let has = sub_rows.len() > 0u64
             .Int(if negated { if has { 0 } else { 1 } } else { if has { 1 } else { 0 } })
         }
         .Subquery(sub) => {
-            let sub_rows = eval_subquery_rows(eng, sess, sub, row, params)
+            let (sub_rows, pred_ovf, out_ovf) = eval_subquery_rows(eng, sess, sub, row, params)
+            if pred_ovf || out_ovf { return .Dec(Decimal.overflow()) }
             if sub_rows.len() > 0u64 && sub_rows[0].len() > 0u64 {
                 sub_rows[0][0].clone()
             } else {
@@ -2839,10 +2885,25 @@ priv fn eval_subquery_rows(
     sub: SelectStmt,
     outer_row: EvalRow,
     params: [Value],
-) -> Vec<Vec<Value>> needs { std.sys.Clock } {
-    // Evaluate read-only subquery (supports correlated outer columns via outer_row)
-    let (_, rows) = run_select_readonly(eng, sess, sub, outer_row, params)
-    rows
+) -> (Vec<Vec<Value>>, bool, bool) needs { std.sys.Clock } {
+    // Evaluate read-only subquery (supports correlated outer columns via outer_row).
+    // The subquery runs against a cloned session; its WHERE/HAVING overflow marker
+    // (and any sentinel reaching its output rows) must propagate to the caller as
+    // an error, never collapse into a boolean subquery result.
+    let sub_sess = sess.clone()
+    // never leak outer predicate state into the subquery evaluation
+    sub_sess.where_overflow = false
+    let (_, rows) = run_select_readonly(eng, mut sub_sess, sub, outer_row, params)
+    // predicate/HAVING overflow only: EXISTS tests row existence and must not
+    // reject unused projected values, so callers decide which kind matters
+    let pred_ovf = sub_sess.where_overflow
+    let out_ovf = false
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        if row_has_decimal_overflow(rows[ri]) { out_ovf = true; break }
+        ri = ri + 1u64
+    }
+    (rows, pred_ovf, out_ovf)
 }
 
 // coerce_value is defined in value.blood
@@ -2901,8 +2962,15 @@ priv fn exec_select(
             }
         }
     }
-    let (cols, jrows) = run_select_joined(eng, sess, sel, EvalRow.empty(), params)
+    let (cols, jrows) = run_select_joined(eng, mut sess, sel, EvalRow.empty(), params)
     sess.tx_current_read = prev_cr
+
+    // Overflow in the predicate must error BEFORE any row lock is acquired:
+    // a failed locking read that already held locks would block concurrent
+    // writers for the rest of the transaction.
+    if take_where_overflow(mut sess) {
+        return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+    }
 
     let kept_rows: Vec<Vec<Value>> = []
     if needs_lock {
@@ -3238,6 +3306,9 @@ priv fn fast_group_plan(sel: SelectStmt, t: Table, tbl_k: str, alias: str, param
 
 // Evaluate the small deterministic predicate subset needed by reporting scans without
 // materializing a joined row. Unsupported expressions return None and use the general path.
+priv fn fast_dec_ovf(lv: Value, rv: Value) -> bool {
+    (lv is .Dec(ld) && Decimal.is_overflow(ld)) || (rv is .Dec(rd) && Decimal.is_overflow(rd))
+}
 priv fn fast_eval_simple_expr(
     e: Expr,
     t: Table,
@@ -3258,11 +3329,15 @@ priv fn fast_eval_simple_expr(
         .Unary { op, expr } => {
             if fast_eval_simple_expr(expr, t, tbl_k, alias, vals, sess, params) is .Some(v) {
                 match op {
-                    .Not => .Some(if Value.is_null(v) { .Null } else { .Int(if Value.is_truthy(v) { 0 } else { 1 }) }),
+                    .Not => {
+                        if Value.is_null(v) { .Some(.Null) }
+                        else if v is .Dec(nd) && Decimal.is_overflow(nd) { .Some(v) }
+                        else { .Some(.Int(if Value.is_truthy(v) { 0 } else { 1 })) }
+                    }
                     .Neg => match v {
                         .Null => .Some(.Null),
-                        .Int(n) => .Some(.Int(0 - n)),
-                        .Dec(d) => .Some(.Dec(Decimal { val: 0 - d.val, scale: d.scale })),
+                        .Int(n) => .Some(int_or_overflow(checked_neg_int(n))),
+                        .Dec(d) => .Some(.Dec(Decimal.neg(d))),
                         .Float(f) => .Some(.Float(0.0 - f)),
                         _ => .None,
                     },
@@ -3271,38 +3346,42 @@ priv fn fast_eval_simple_expr(
             } else { .None }
         }
         .Binary { op, left, right } => {
+            // short-circuit AND/OR exactly like eval_expr: the right side is
+            // only evaluated when the left side does not decide the result
+            if op == .And || op == .Or {
+                if fast_eval_simple_expr(left, t, tbl_k, alias, vals, sess, params) is .Some(lv) {
+                    if lv is .Dec(ld) && Decimal.is_overflow(ld) { return .Some(lv) }
+                    let l_null = Value.is_null(lv)
+                    let l_truth = Value.is_truthy(lv)
+                    if op == .And && !l_null && !l_truth { return .Some(.Int(0)) }
+                    if op == .Or && !l_null && l_truth { return .Some(.Int(1)) }
+                    if fast_eval_simple_expr(right, t, tbl_k, alias, vals, sess, params) is .Some(rv) {
+                        if rv is .Dec(rd) && Decimal.is_overflow(rd) { return .Some(rv) }
+                        let r_null = Value.is_null(rv)
+                        let r_truth = Value.is_truthy(rv)
+                        if op == .And {
+                            if !r_null && !r_truth { return .Some(.Int(0)) }
+                            if l_null || r_null { return .Some(.Null) }
+                            return .Some(.Int(1))
+                        }
+                        if !r_null && r_truth { return .Some(.Int(1)) }
+                        if l_null || r_null { return .Some(.Null) }
+                        return .Some(.Int(0))
+                    }
+                    return .None
+                }
+                return .None
+            }
             if fast_eval_simple_expr(left, t, tbl_k, alias, vals, sess, params) is .Some(lv) {
                 if fast_eval_simple_expr(right, t, tbl_k, alias, vals, sess, params) is .Some(rv) {
                     match op {
-                        .NullSafeEq => .Some(.Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 })),
-                        .Eq => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) }),
-                        .Neq => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) }),
-                        .Lt => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) }),
-                        .Le => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) }),
-                        .Gt => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) }),
-                        .Ge => .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) }),
-                        .And => {
-                            let l_null = Value.is_null(lv)
-                            let r_null = Value.is_null(rv)
-                            if (!l_null && !Value.is_truthy(lv)) || (!r_null && !Value.is_truthy(rv)) {
-                                .Some(.Int(0))
-                            } else if l_null || r_null {
-                                .Some(.Null)
-                            } else {
-                                .Some(.Int(1))
-                            }
-                        }
-                        .Or => {
-                            let l_null = Value.is_null(lv)
-                            let r_null = Value.is_null(rv)
-                            if (!l_null && Value.is_truthy(lv)) || (!r_null && Value.is_truthy(rv)) {
-                                .Some(.Int(1))
-                            } else if l_null || r_null {
-                                .Some(.Null)
-                            } else {
-                                .Some(.Int(0))
-                            }
-                        }
+                        .NullSafeEq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(.Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 })) },
+                        .Eq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) }) },
+                        .Neq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) }) },
+                        .Lt => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) }) },
+                        .Le => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) }) },
+                        .Gt => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) }) },
+                        .Ge => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) }) },
                         .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor => .Some(eval_arith(op, lv, rv)),
                         _ => .None,
                     }
@@ -3360,7 +3439,16 @@ priv fn fast_eval_simple_expr(
         }
         .Cast { expr, target } => {
             if fast_eval_simple_expr(expr, t, tbl_k, alias, vals, sess, params) is .Some(v) {
-                .Some(coerce_value(v, target))
+                if Value.is_null(v) { return .Some(.Null) }
+                let cv = coerce_value(v, target)
+                // match eval_expr: a decimal CAST result exceeding the declared
+                // precision is the overflow sentinel (surfaced as 1690), not a value
+                if cv is .Dec(d) && !Decimal.is_overflow(d) {
+                    if target is .Decimal { prec, .. } {
+                        if Decimal.exceeds_precision(d, prec) { return .Some(.Dec(Decimal.overflow())) }
+                    }
+                }
+                .Some(cv)
             } else { .None }
         }
         .Func { name, args, .. } => {
@@ -3441,7 +3529,7 @@ priv fn fast_group_key_match(a: [Value], b: [Value]) -> bool {
 
 priv fn try_fast_group_select(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     params: [Value],
 ) -> Option<(Vec<ResultCol>, Vec<JoinedRow>)> needs { std.sys.Clock } {
@@ -3515,7 +3603,7 @@ priv fn try_fast_group_select(
                                     let row_ok = true
                                     if sel.where_expr is .Some(w) {
                                         if fast_eval_simple_expr(w, t, tbl_k, alias, vals, sess, params) is .Some(wv) {
-                                            row_ok = Value.is_truthy(wv)
+                                            row_ok = where_truthy(mut sess, wv)
                                         } else {
                                             bail = true
                                             row_ok = false
@@ -3973,23 +4061,23 @@ priv fn clone_cte_map(src: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>) -> Map<s
 
 priv fn run_select_readonly(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     outer_row: EvalRow,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<Vec<Value>>) needs { std.sys.Clock } {
-    run_select_readonly_scoped(eng, sess, sel, outer_row, Map.new(), params)
+    run_select_readonly_scoped(eng, mut sess, sel, outer_row, Map.new(), params)
 }
 
 priv fn run_select_readonly_scoped(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     outer_row: EvalRow,
     inherited_ctes: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<Vec<Value>>) needs { std.sys.Clock } {
-    let (cols, jrows) = run_select_joined_scoped(eng, sess, sel, outer_row, inherited_ctes, params)
+    let (cols, jrows) = run_select_joined_scoped(eng, mut sess, sel, outer_row, inherited_ctes, params)
     let out: Vec<Vec<Value>> = []
     let i: u64 = 0u64
     while i < jrows.len() {
@@ -4001,17 +4089,17 @@ priv fn run_select_readonly_scoped(
 
 priv fn run_select_joined(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     outer_row: EvalRow,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<JoinedRow>) needs { std.sys.Clock } {
-    run_select_joined_scoped(eng, sess, sel, outer_row, Map.new(), params)
+    run_select_joined_scoped(eng, mut sess, sel, outer_row, Map.new(), params)
 }
 
 priv fn run_select_joined_scoped(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     sel: SelectStmt,
     outer_row: EvalRow,
     inherited_ctes: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
@@ -4026,7 +4114,7 @@ priv fn run_select_joined_scoped(
         }
     }
     if !cte_shadows_from && outer_row.col_names.len() == 0u64 {
-        if try_fast_group_select(eng, sess, sel, params) is .Some(fast_result) {
+        if try_fast_group_select(eng, mut sess, sel, params) is .Some(fast_result) {
             return fast_result
         }
     }
@@ -4036,7 +4124,7 @@ priv fn run_select_joined_scoped(
     let ci: u64 = 0u64
     while ci < sel.ctes.len() {
         let cname = ascii_to_lower(sel.ctes[ci].name)
-        let (ccols, crows) = run_select_readonly_scoped(eng, sess, sel.ctes[ci].query, outer_row, clone_cte_map(cte_map), params)
+        let (ccols, crows) = run_select_readonly_scoped(eng, mut sess, sel.ctes[ci].query, outer_row, clone_cte_map(cte_map), params)
         cte_map.insert(cname, (ccols, crows))
         ci = ci + 1u64
     }
@@ -4062,12 +4150,12 @@ priv fn run_select_joined_scoped(
             }
         }
         if !used_fast {
-            working = eval_table_factor(eng, sess, from_tf, cte_map, outer_row, params)
+            working = eval_table_factor(eng, mut sess, from_tf, cte_map, outer_row, params)
             let ji: u64 = 0u64
             while ji < sel.joins.len() {
                 let jc = sel.joins[ji]
-                let right_rows = eval_table_factor(eng, sess, jc.right, cte_map, outer_row, params)
-                working = exec_join(eng, sess, working, right_rows, jc.kind, jc.on_expr, params)
+                let right_rows = eval_table_factor(eng, mut sess, jc.right, cte_map, outer_row, params)
+                working = exec_join(eng, mut sess, working, right_rows, jc.kind, jc.on_expr, params)
                 ji = ji + 1u64
             }
         }
@@ -4080,7 +4168,7 @@ priv fn run_select_joined_scoped(
         while i < working.len() {
             if (i & 255u64) == 0u64 && eng.is_snapshot_aborted() { return ([], []) }
             let v = eval_expr(eng, sess, w, working[i].eval_row, params)
-            if Value.is_truthy(v) {
+            if where_truthy(mut sess, v) {
                 filtered.push(working[i].clone())
             }
             i = i + 1u64
@@ -4116,7 +4204,12 @@ priv fn run_select_joined_scoped(
             let gvals: Vec<Value> = []
             let gi: u64 = 0u64
             while gi < sel.group_by.len() {
-                gvals.push(eval_group_key(eng, sess, sel.group_by[gi], filtered[ri].eval_row, params, bin_cols.view_of()))
+                let gk = eval_group_key(eng, sess, sel.group_by[gi], filtered[ri].eval_row, params, bin_cols.view_of())
+                // a group key decides membership before HAVING: if it overflowed,
+                // grouping on it would merge everything into one phantom group —
+                // this is predicate overflow and must surface as 1690
+                if gk is .Dec(gkd) && Decimal.is_overflow(gkd) { sess.where_overflow = true }
+                gvals.push(gk)
                 gi = gi + 1u64
             }
             let gkey = encode_all_vals_key(gvals)
@@ -4148,7 +4241,7 @@ priv fn run_select_joined_scoped(
             let pass_having = true
             if sel.having is .Some(hev) {
                 let hv = eval_agg_expr(eng, sess, hev, grp, params)
-                pass_having = Value.is_truthy(hv)
+                pass_having = where_truthy(mut sess, hv)
             }
             if pass_having {
                 let out_vals: Vec<Value> = []
@@ -4282,7 +4375,7 @@ priv fn run_select_joined_scoped(
 
     // 7. UNION / UNION ALL
     if sel.union_next is .Some(next_sel) {
-        let (_, next_rows) = run_select_joined_scoped(eng, sess, next_sel, outer_row, clone_cte_map(cte_map), params)
+        let (_, next_rows) = run_select_joined_scoped(eng, mut sess, next_sel, outer_row, clone_cte_map(cte_map), params)
         let ni: u64 = 0u64
         while ni < next_rows.len() {
             proj_rows.push(next_rows[ni].clone())
@@ -4626,6 +4719,28 @@ priv fn eval_agg_expr(
             if op == .Add || op == .Sub || op == .Mul || op == .Div || op == .Mod {
                 return eval_arith(op, lv, rv)
             }
+            // logical operators keep eval_expr's short-circuit value semantics:
+            // a decisive left side wins even when the right side overflowed
+            if op == .And {
+                if lv is .Dec(ad2) && Decimal.is_overflow(ad2) { return lv }
+                if !Value.is_null(lv) && !Value.is_truthy(lv) { return .Int(0) }
+                if rv is .Dec(bd2) && Decimal.is_overflow(bd2) { return rv }
+                if !Value.is_null(rv) && !Value.is_truthy(rv) { return .Int(0) }
+                if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+                return .Int(1)
+            }
+            if op == .Or {
+                if lv is .Dec(ad3) && Decimal.is_overflow(ad3) { return lv }
+                if !Value.is_null(lv) && Value.is_truthy(lv) { return .Int(1) }
+                if rv is .Dec(bd3) && Decimal.is_overflow(bd3) { return rv }
+                if !Value.is_null(rv) && Value.is_truthy(rv) { return .Int(1) }
+                if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+                return .Int(0)
+            }
+            // overflow propagates through comparisons exactly like eval_expr:
+            // collapsing the sentinel into a boolean here would hide 1690 in HAVING
+            if lv is .Dec(ld) && Decimal.is_overflow(ld) { return lv }
+            if rv is .Dec(rd) && Decimal.is_overflow(rd) { return rv }
             if Value.is_null(lv) || Value.is_null(rv) { return .Null }
             let c = Value.cmp(lv, rv)
             match op {
@@ -4635,8 +4750,6 @@ priv fn eval_agg_expr(
                 .Le => .Int(if c != Ordering.Greater { 1 } else { 0 }),
                 .Gt => .Int(if c == Ordering.Greater { 1 } else { 0 }),
                 .Ge => .Int(if c != Ordering.Less { 1 } else { 0 }),
-                .And => .Int(if Value.is_truthy(lv) && Value.is_truthy(rv) { 1 } else { 0 }),
-                .Or => .Int(if Value.is_truthy(lv) || Value.is_truthy(rv) { 1 } else { 0 }),
                 _ => .Null,
             }
         }
@@ -4721,7 +4834,7 @@ priv fn build_joined_from_live(
 
 priv fn eval_table_factor(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     tf: TableFactor,
     cte_map: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
     outer_row: EvalRow,
@@ -4746,7 +4859,7 @@ priv fn eval_table_factor(
             // Check views
             if eng.dbs.get_view(db_k) is .Some(d) {
                 if d.views.get_view(tbl_k) is .Some(vd) {
-                    let (vcols, vrows) = run_select_readonly(eng, sess, vd.query.clone(), outer_row, params)
+                    let (vcols, vrows) = run_select_readonly(eng, mut sess, vd.query.clone(), outer_row, params)
                     return build_joined_from_result(eff_alias, vcols, vrows)
                 }
             }
@@ -4757,16 +4870,16 @@ priv fn eval_table_factor(
             []
         }
         .Subquery { query, alias } => {
-            let (scols, srows) = run_select_readonly_scoped(eng, sess, query, outer_row, clone_cte_map(cte_map), params)
+            let (scols, srows) = run_select_readonly_scoped(eng, mut sess, query, outer_row, clone_cte_map(cte_map), params)
             let eff_alias = ascii_to_lower(alias)
             build_joined_from_result(eff_alias, scols, srows)
         }
         .Grouped { left, joins } => {
-            let acc = eval_table_factor(eng, sess, left, cte_map, outer_row, params)
+            let acc = eval_table_factor(eng, mut sess, left, cte_map, outer_row, params)
             let ji: u64 = 0u64
             while ji < joins.len() {
-                let r = eval_table_factor(eng, sess, joins[ji].right, cte_map, outer_row, params)
-                acc = exec_join(eng, sess, acc, r, joins[ji].kind, joins[ji].on_expr, params)
+                let r = eval_table_factor(eng, mut sess, joins[ji].right, cte_map, outer_row, params)
+                acc = exec_join(eng, mut sess, acc, r, joins[ji].kind, joins[ji].on_expr, params)
                 ji = ji + 1u64
             }
             acc
@@ -4849,7 +4962,7 @@ priv fn cross_join(left: [JoinedRow], right: [JoinedRow]) -> Vec<JoinedRow> {
 
 priv fn exec_join(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     left: [JoinedRow],
     right: [JoinedRow],
     kind: JoinKind,
@@ -4871,7 +4984,7 @@ priv fn exec_join(
             let li: u64 = 0u64
             while li < left.len {
                 let merged = merge_joined_rows(left[li], right[ri])
-                if Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                if where_truthy(mut sess, eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
                     out.push(move merged)
                     matched = true
                 }
@@ -4893,7 +5006,7 @@ priv fn exec_join(
         let ri: u64 = 0u64
         while ri < right.len {
             let merged = merge_joined_rows(left[li], right[ri])
-            if Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+            if where_truthy(mut sess, eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
                 out.push(move merged)
                 matched = true
             }
@@ -5162,7 +5275,13 @@ priv fn exec_insert(
     let raw_rows: Vec<Vec<Value>> = []
     let explicit_val_last_id: u64 = 0u64
     if select_src is .Some(sel) {
-        let (_, srows) = run_select_readonly(eng, sess, sel, EvalRow.empty(), params)
+        // Source-predicate overflow is an error before a single row is written:
+        // clear any stale marker, evaluate, and check before the tx even begins.
+        let _ = take_where_overflow(mut sess)
+        let (_, srows) = run_select_readonly(eng, mut sess, sel, EvalRow.empty(), params)
+        if take_where_overflow(mut sess) {
+            return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+        }
         raw_rows = srows
     } else {
         let ri: u64 = 0u64
@@ -5198,6 +5317,13 @@ priv fn exec_insert(
 
     let ri: u64 = 0u64
     while ri < raw_rows.len() {
+        // Reject arithmetic-overflow expressions BEFORE any coercion or auto-id
+        // allocation: coercion can launder the sentinel into ordinary data.
+        if row_has_decimal_overflow(raw_rows[ri]) {
+            while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+            if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+            return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+        }
         let full_vals = build_full_insert_row(eng, sess, tcols, cols, raw_rows[ri], mut next_ai, params)
         if validate_decimal_row_vals(full_vals, tcols) is .Some((dec_code, dec_msg)) {
             while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
@@ -5281,7 +5407,13 @@ priv fn exec_insert(
             if on_dup.len > 0u64 {
                 // Evaluate ON DUPLICATE KEY UPDATE assignments
                 let cur_vals = get_visible_row_vals(eng, sess, db_k, tbl_k, existing_rid) ?? full_vals.clone()
-                let updated = apply_assignments_with_new(eng, sess, tcols, cur_vals, full_vals, on_dup, params)
+                let updated_opt = apply_assignments_with_new(eng, sess, tcols, cur_vals, full_vals, on_dup, params)
+                if updated_opt is .None {
+                    while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                    if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                    return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+                }
+                let updated = updated_opt ?? []
                 if validate_decimal_row_vals(updated, tcols) is .Some((dec_code, dec_msg)) {
                     while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
                     if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
@@ -5351,7 +5483,10 @@ priv fn validate_decimal_row_vals(vals: [Value], tcols: [ColDef]) -> Option<(u16
     while i < vals.len && i < tcols.len {
         if vals[i] is .Dec(d) {
             if Decimal.is_overflow(d) {
-                return .Some((1690u16, "DECIMAL value is out of range in arithmetic"))
+                // arithmetic overflow in expressions is already rejected with 1690
+                // before coercion; a sentinel surviving to column assignment is an
+                // out-of-range value for that column (MySQL 1264)
+                return .Some((1264u16, "Out of range value for column '${tcols[i].name}'"))
             }
             if tcols[i].ty is .Decimal { prec, .. } {
                 if Decimal.exceeds_precision(d, prec) {
@@ -5622,7 +5757,7 @@ priv fn apply_assignments_with_new(
     new_vals: [Value],
     assigns: [Assignment],
     params: [Value],
-) -> Vec<Value> needs { std.sys.Clock } {
+) -> Option<Vec<Value>> needs { std.sys.Clock } {
     let out = cur_vals.to_vec()
     let cnames: Vec<str> = []
     let qnames: Vec<str> = []
@@ -5646,6 +5781,10 @@ priv fn apply_assignments_with_new(
         while j < tcols.len {
             if ascii_to_lower(tcols[j].name) == tk {
                 let v = eval_expr(eng, sess, assigns[ai].expr, er, params)
+                // arithmetic overflow in the raw assignment expression is 1690
+                // (like regular UPDATE), distinct from post-coercion column
+                // range overflow which the validators report as 1264
+                if v is .Dec(dv) && Decimal.is_overflow(dv) { return .None }
                 out[j] = coerce_value(v, tcols[j].ty)
                 break
             }
@@ -5654,7 +5793,7 @@ priv fn apply_assignments_with_new(
         ai = ai + 1u64
     }
     recompute_generated_cols(eng, sess, tcols, mut out, params)
-    out
+    .Some(out)
 }
 
 priv fn check_fk_parents(
@@ -5765,7 +5904,15 @@ priv fn exec_update(
         if lim_opt is .Some(lim) { if affected >= lim { break } }
         let er = EvalRow { col_names: cnames.clone(), qual_names: qnames.clone(), vals: lrows[ri].vals.clone() }
         let matched = if where_clause is .Some(w) {
-            Value.is_truthy(eval_expr(eng, sess, w, er, params))
+            let wv = eval_expr(eng, sess, w, er, params)
+            // Overflow in the predicate is an error, never a truth value:
+            // filtering on it would mutate the wrong rows.
+            if wv is .Dec(wd) && Decimal.is_overflow(wd) {
+                while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+            }
+            Value.is_truthy(wv)
         } else { true }
 
         if matched {
@@ -5792,6 +5939,13 @@ priv fn exec_update(
                 while j < tcols.len() {
                     if ascii_to_lower(tcols[j].name) == tk {
                         let v = eval_expr(eng, sess, sets[ai].expr, er, params)
+                        // Reject arithmetic overflow BEFORE coercion launders the
+                        // sentinel into ordinary data for float/text/blob columns.
+                        if v is .Dec(dv) && Decimal.is_overflow(dv) {
+                            while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                            if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                            return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+                        }
                         if sets[ai].expr is .Func { name, args, .. } {
                             if ascii_to_upper(name) == "LAST_INSERT_ID" && args.len() == 1u64 {
                                 let lid_i = Value.as_i64(v) ?? 0
@@ -5898,7 +6052,13 @@ priv fn exec_delete(
         if lim_opt is .Some(lim) { if affected >= lim { break } }
         let er = EvalRow { col_names: cnames.clone(), qual_names: qnames.clone(), vals: lrows[ri].vals.clone() }
         let matched = if where_clause is .Some(w) {
-            Value.is_truthy(eval_expr(eng, sess, w, er, params))
+            let wv = eval_expr(eng, sess, w, er, params)
+            if wv is .Dec(wd) && Decimal.is_overflow(wd) {
+                while sess.tx.ops.len() > del_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+            }
+            Value.is_truthy(wv)
         } else { true }
 
         if matched {
@@ -6234,7 +6394,11 @@ pub fn exec_select_on_snapshot(
     if snap.snap_eng.is_snapshot_aborted() {
         return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" }
     }
+    let _ = take_where_overflow(mut sess)
     let r = exec_select(mut snap.snap_eng, mut sess, sel, params)
+    if take_where_overflow(mut sess) {
+        return .Err { code: 1690u16, sqlstate: "22003", msg: "BIGINT value is out of range in arithmetic expression" }
+    }
     if snap.snap_eng.is_snapshot_aborted() {
         return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" }
     }
@@ -6349,7 +6513,7 @@ test "streaming aggregate fast path plan and exact totals" {
             if eng.dbs.get_view("aggdb") is .Some(d) {
                 if d.tables.get_view("sales") is .Some(t) {
                     assert fast_group_plan(sel, t, "sales", "sales", []) is .Some(_)
-                    assert try_fast_group_select(eng, sess, sel, []) is .Some(_)
+                    assert try_fast_group_select(eng, mut sess, sel, []) is .Some(_)
                 } else { assert false }
             } else { assert false }
         } else { assert false }
@@ -6364,7 +6528,7 @@ test "streaming aggregate fast path plan and exact totals" {
             if eng.dbs.get_view("aggdb") is .Some(d) {
                 if d.tables.get_view("sales") is .Some(t) {
                     assert fast_group_plan(osel, t, "sales", "sales", []) is .Some(_)
-                    if try_fast_group_select(eng, sess, osel, []) is .Some((_, fast_rows)) {
+                    if try_fast_group_select(eng, mut sess, osel, []) is .Some((_, fast_rows)) {
                         assert fast_rows.len() == 2u64
                         assert fast_rows[0].eval_row.vals[0] == .Text("south")
                         assert fast_rows[1].eval_row.vals[0] == .Text("north")
@@ -7732,5 +7896,107 @@ test "decimal SUM and AVG aggregates never wrap silently" {
         if r4 is .Rows { rows, .. } {
             assert Decimal.rescale(Value.as_decimal(rows[0][0]) ?? Decimal.zero(2u8), 2u8).val == 0
         }
+    }
+}
+
+test "checked integer arithmetic overflow and oversized literals" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_intovf", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+
+        // exact boundary values must compute exactly
+        let r0 = execute_sql(mut eng, mut sa, "SELECT -9223372036854775808", [])
+        assert r0 is .Rows { rows, .. } && rows[0][0] == .Int(-9223372036854775807 - 1)
+        let r0b = execute_sql(mut eng, mut sa, "SELECT 9223372036854775807", [])
+        assert r0b is .Rows { rows, .. } && rows[0][0] == .Int(9223372036854775807)
+        let r0c = execute_sql(mut eng, mut sa, "SELECT 9223372036854775807 - 1", [])
+        assert r0c is .Rows { rows, .. } && rows[0][0] == .Int(9223372036854775806)
+
+        // arithmetic overflow -> explicit 1690, never a wrapped value
+        let r1 = execute_sql(mut eng, mut sa, "SELECT 9223372036854775807 + 1", [])
+        assert r1 is .Err { code: 1690u16, .. }
+        let r2 = execute_sql(mut eng, mut sa, "SELECT -9223372036854775808 - 1", [])
+        assert r2 is .Err { code: 1690u16, .. }
+        let r3 = execute_sql(mut eng, mut sa, "SELECT -( -9223372036854775808 )", [])
+        assert r3 is .Err { code: 1690u16, .. }
+        let r4 = execute_sql(mut eng, mut sa, "SELECT 3037000500 * 3037000500", [])
+        assert r4 is .Err { code: 1690u16, .. }
+
+        // exact large multiplication just below the boundary must succeed
+        let r5 = execute_sql(mut eng, mut sa, "SELECT 3037000499 * 3037000499", [])
+        assert r5 is .Rows { rows, .. } && rows[0][0] == .Int(9223372030926249001)
+
+        // negative multiplication overflow
+        let r6 = execute_sql(mut eng, mut sa, "SELECT 0 - 3037000500 * 3037000500", [])
+        assert r6 is .Err { code: 1690u16, .. }
+
+        // oversized integer literal -> 1690
+        let r7 = execute_sql(mut eng, mut sa, "SELECT 99999999999999999999999", [])
+        assert r7 is .Err { code: 1690u16, .. }
+
+        // oversized fixed-point decimal literal -> 1690 (never silent f64)
+        let r8 = execute_sql(mut eng, mut sa, "SELECT 99999999999999999999.5", [])
+        assert r8 is .Err { code: 1690u16, .. }
+
+        // in-range decimal literal still exact
+        let r9 = execute_sql(mut eng, mut sa, "SELECT 123.456", [])
+        assert r9 is .Rows { .. }
+
+        // DML atomicity: multi-row INSERT with an overflowing expression -> zero rows written
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE nums (id INT PRIMARY KEY, v BIGINT)", []) is .Ok { .. }
+        let r10 = execute_sql(mut eng, mut sa, "INSERT INTO nums VALUES (1, 100), (2, 9223372036854775807 + 1)", [])
+        assert r10 is .Err { .. }
+        let c10 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM nums", [])
+        assert c10 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+
+        // UPDATE overflow -> zero mutation
+        assert execute_sql(mut eng, mut sa, "INSERT INTO nums VALUES (1, 9223372036854775807)", []) is .Ok { .. }
+        let r11 = execute_sql(mut eng, mut sa, "UPDATE nums SET v = v + 1 WHERE id = 1", [])
+        assert r11 is .Err { .. }
+        let c11 = execute_sql(mut eng, mut sa, "SELECT v FROM nums WHERE id = 1", [])
+        assert c11 is .Rows { rows, .. } && rows[0][0] == .Int(9223372036854775807)
+
+        // modulo edge cases: INT64_MIN % -1 == 0 exactly, x % -1 == 0, no traps
+        let r12 = execute_sql(mut eng, mut sa, "SELECT -9223372036854775808 % -1", [])
+        assert r12 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+        let r13 = execute_sql(mut eng, mut sa, "SELECT 7 % -1", [])
+        assert r13 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+
+        // boundary magnitudes just above signed max must error, never wrap negative
+        let r14 = execute_sql(mut eng, mut sa, "SELECT 9223372036854775808", [])
+        assert r14 is .Err { code: 1690u16, .. }
+        let r15 = execute_sql(mut eng, mut sa, "SELECT 9223372036854775809", [])
+        assert r15 is .Err { code: 1690u16, .. }
+
+        // overflow inside a DML predicate is an error, never a truth value:
+        // filtering on it would mutate the wrong rows
+        assert execute_sql(mut eng, mut sa, "DELETE FROM nums", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO nums VALUES (1, 9223372036854775807), (2, 5)", []) is .Ok { .. }
+        let r16 = execute_sql(mut eng, mut sa, "DELETE FROM nums WHERE NOT (v + 1 < 0)", [])
+        assert r16 is .Err { code: 1690u16, .. }
+        let c16 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM nums", [])
+        assert c16 is .Rows { rows, .. } && rows[0][0] == .Int(2)
+        let r17 = execute_sql(mut eng, mut sa, "UPDATE nums SET v = 0 WHERE v + 1 > 0", [])
+        assert r17 is .Err { code: 1690u16, .. }
+        let c17 = execute_sql(mut eng, mut sa, "SELECT v FROM nums WHERE id = 2", [])
+        assert c17 is .Rows { rows, .. } && rows[0][0] == .Int(5)
+
+        // coercion must not launder overflow into ordinary float/text data
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ftab (id INT PRIMARY KEY, amount DOUBLE)", []) is .Ok { .. }
+        let r18 = execute_sql(mut eng, mut sa, "INSERT INTO ftab VALUES (1, 9223372036854775807 + 1)", [])
+        assert r18 is .Err { code: 1690u16, .. }
+        let c18 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM ftab", [])
+        assert c18 is .Rows { rows, .. } && rows[0][0] == .Int(0)
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ftab VALUES (7, 1.5)", []) is .Ok { .. }
+        let r19 = execute_sql(mut eng, mut sa, "UPDATE ftab SET amount = 9223372036854775807 + 1 WHERE id = 7", [])
+        assert r19 is .Err { code: 1690u16, .. }
+
+        // overflow into an AUTO_INCREMENT column must not allocate an id
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE aitab (id BIGINT AUTO_INCREMENT PRIMARY KEY, x INT)", []) is .Ok { .. }
+        let r20 = execute_sql(mut eng, mut sa, "INSERT INTO aitab VALUES (9223372036854775807 + 1, 5)", [])
+        assert r20 is .Err { code: 1690u16, .. }
+        let c20 = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM aitab", [])
+        assert c20 is .Rows { rows, .. } && rows[0][0] == .Int(0)
     }
 }
