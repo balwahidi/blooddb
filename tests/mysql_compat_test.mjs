@@ -106,6 +106,34 @@ chk('check_constraints table_name col', cc.length >= 1 && cc[0].TABLE_NAME === '
 chk('check_constraints clause rendered', cc.length >= 1 && typeof cc[0].CHECK_CLAUSE === 'string' && cc[0].CHECK_CLAUSE.length > 0);
 chk('check_constraints schema col', cc.length >= 1 && cc[0].CONSTRAINT_SCHEMA === 'c1');
 
+// ── referential_constraints + COLUMNS metadata ──
+await conn.query('ALTER TABLE child ADD CONSTRAINT fk_child_upd FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE ON UPDATE SET NULL').catch(() => {});
+const [rc] = await conn.query("SELECT CONSTRAINT_SCHEMA, CONSTRAINT_NAME, TABLE_NAME, REFERENCED_TABLE_NAME, UPDATE_RULE, DELETE_RULE FROM information_schema.referential_constraints WHERE TABLE_NAME='child'");
+chk('referential_constraints rows', rc.length >= 1);
+const rcFk = rc.find(r => r.CONSTRAINT_NAME === 'fk_child_parent') || rc[0];
+chk('rc constraint_schema', rcFk && rcFk.CONSTRAINT_SCHEMA === 'c1');
+chk('rc referenced table', rcFk && rcFk.REFERENCED_TABLE_NAME === 'parent');
+chk('rc rules present', rcFk && typeof rcFk.UPDATE_RULE === 'string' && rcFk.UPDATE_RULE.length > 0 && typeof rcFk.DELETE_RULE === 'string');
+const rcCascade = rc.find(r => r.DELETE_RULE === 'CASCADE');
+if (rcCascade) {
+    chk('rc cascade rule mapping', rcCascade.DELETE_RULE === 'CASCADE' && rcCascade.UPDATE_RULE === 'SET NULL');
+}
+await conn.query('CREATE TABLE colmeta (id INT PRIMARY KEY, name VARCHAR(100), price DECIMAL(10,6) NOT NULL, flag TINYINT(1), big BIGINT, body TEXT, js JSON, st ENUM(\'a\',\'b\'), created DATETIME, g VARCHAR(20) GENERATED ALWAYS AS (concat(name, name)) VIRTUAL)');
+const [cm] = await conn.query("SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, EXTRA, GENERATION_EXPRESSION FROM information_schema.columns WHERE TABLE_NAME='colmeta'");
+const cmm = {}; cm.forEach(r => cmm[r.COLUMN_NAME] = r);
+chk('data_type lowercase base varchar', cmm.name && cmm.name.DATA_TYPE === 'varchar');
+chk('data_type lowercase base decimal', cmm.price && cmm.price.DATA_TYPE === 'decimal');
+chk('data_type tinyint', cmm.flag && cmm.flag.DATA_TYPE === 'tinyint');
+chk('data_type int', cmm.id && cmm.id.DATA_TYPE === 'int');
+chk('column_type full preserved lowercase', cmm.name && cmm.name.COLUMN_TYPE === 'varchar(100)');
+chk('charlen varchar', cmm.name && String(cmm.name.CHARACTER_MAXIMUM_LENGTH) === '100');
+chk('charlen text', cmm.body && String(cmm.body.CHARACTER_MAXIMUM_LENGTH) === '65535');
+chk('decimal precision scale', cmm.price && String(cmm.price.NUMERIC_PRECISION) === '10' && String(cmm.price.NUMERIC_SCALE) === '6');
+chk('int precision', cmm.id && String(cmm.id.NUMERIC_PRECISION) === '10' && String(cmm.id.NUMERIC_SCALE) === '0');
+chk('bigint precision', cmm.big && String(cmm.big.NUMERIC_PRECISION) === '19');
+chk('tinyint precision', cmm.flag && String(cmm.flag.NUMERIC_PRECISION) === '3');
+chk('generated extra+expression', cmm.g && cmm.g.EXTRA.indexOf('GENERATED') >= 0 && typeof cmm.g.GENERATION_EXPRESSION === 'string' && cmm.g.GENERATION_EXPRESSION.length > 0);
+
 // ── review-fix regression coverage ──
 [r] = await q1(`SELECT JSON_TYPE('null') t`);
 chk('json_type null literal is text NULL', r.t === 'NULL');

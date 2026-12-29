@@ -9330,6 +9330,54 @@ priv fn pad_empty_outer_join(
     .None
 }
 
+// Lowercase a type declaration outside quoted literals, so `VARCHAR(100)`
+// renders MySQL-style `varchar(100)` while enum('A','B') value case survives.
+priv fn lower_type_decl(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let b: [u8] = raw
+    let i: u64 = 0u64
+    let in_q = false
+    while i < b.len {
+        let c = b[i]
+        if c == 39u8 {
+            in_q = !in_q
+            out.push_byte(c)
+        } else if !in_q && c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? ascii_to_lower(raw)
+}
+
+priv fn fk_action_rule(act: FkAction) -> str {
+    match act {
+        .Cascade => "CASCADE",
+        .SetNull => "SET NULL",
+        .NoAction => "NO ACTION",
+        .Restrict => "RESTRICT",
+    }
+}
+
+// Split a raw column type like `varchar(100)` / `decimal(10,6)` /
+// `enum('a','b')` into its lowercase base name plus optional parameters.
+priv fn coltype_base_params(raw: str) -> (str, str) {
+    let low = ascii_to_lower(raw.trim())
+    let b: [u8] = low
+    let i: u64 = 0u64
+    while i < b.len && b[i] != 40u8 && b[i] != 32u8 { i = i + 1u64 }
+    let base = std.text.from_utf8_slice(b[0u64..i]) ?? ""
+    let params = ""
+    if i < b.len && b[i] == 40u8 {
+        let j = i + 1u64
+        while j < b.len && b[j] != 41u8 { j = j + 1u64 }
+        params = std.text.from_utf8_slice(b[i + 1u64..j]) ?? ""
+    }
+    (base, params)
+}
+
 // Best-effort SQL rendering of a check-constraint expression for
 // information_schema.check_constraints — covers the common comparison,
 // boolean, null-test, range and list shapes; anything else degrades to a
@@ -9452,6 +9500,10 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
             ResultCol { name: "COLUMN_DEFAULT", table: eff_alias.clone(), col_type: .Varchar },
             ResultCol { name: "EXTRA", table: eff_alias.clone(), col_type: .Varchar },
             ResultCol { name: "COLLATION_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "CHARACTER_MAXIMUM_LENGTH", table: eff_alias.clone(), col_type: .BigInt },
+            ResultCol { name: "NUMERIC_PRECISION", table: eff_alias.clone(), col_type: .BigInt },
+            ResultCol { name: "NUMERIC_SCALE", table: eff_alias.clone(), col_type: .BigInt },
+            ResultCol { name: "GENERATION_EXPRESSION", table: eff_alias.clone(), col_type: .Varchar },
         ]
         let rows: Vec<Vec<Value>> = []
         let db_names = eng.dbs.keys_view()
@@ -9468,17 +9520,64 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
                         let ci: u64 = 0u64
                         while ci < t.cols.len() {
                             let c = t.cols[ci]
+                            let (base_t, params_t) = coltype_base_params(c.raw_type.clone())
+                            // display widths / precision-scale metadata, MySQL-style:
+                            // char lengths come from the type parameter, integer
+                            // precisions from the type family, decimal from (prec,scale)
+                            let charlen: Value = .Null
+                            let numprec: Value = .Null
+                            let numscale: Value = .Null
+                            if base_t == "varchar" || base_t == "char" || base_t == "varbinary" || base_t == "binary" {
+                                if !params_t.is_empty() {
+                                    let cln = std.num.parse_i64(params_t) catch { _ => 0 }
+                                if cln > 0 { charlen = .Int(cln) }
+                                }
+                            } else if base_t == "tinytext" { charlen = .Int(255) }
+                            else if base_t == "text" { charlen = .Int(65535) }
+                            else if base_t == "mediumtext" { charlen = .Int(16777215) }
+                            else if base_t == "longtext" { charlen = .Int(4294967295) }
+                            if base_t == "decimal" || base_t == "numeric" {
+                                let comma_at = params_t.len()
+                                let pb: [u8] = params_t
+                                let pi2: u64 = 0u64
+                                while pi2 < pb.len {
+                                    if pb[pi2] == 44u8 { comma_at = pi2; break }
+                                    pi2 = pi2 + 1u64
+                                }
+                                let p1s = if comma_at < params_t.len() { std.text.from_utf8_slice(pb[0u64..comma_at]) ?? "" } else { params_t.clone() }
+                                let pvn = std.num.parse_i64(p1s) catch { _ => 0 }
+                                if pvn > 0 { numprec = .Int(pvn) }
+                                if comma_at < params_t.len() {
+                                    let p2s = std.text.from_utf8_slice(pb[comma_at + 1u64..pb.len]) ?? ""
+                                    let svn = std.num.parse_i64(p2s.trim()) catch { _ => -1 }
+                                    if svn >= 0 { numscale = .Int(svn) }
+                                } else {
+                                    numscale = .Int(0)
+                                }
+                            } else if base_t == "tinyint" { numprec = .Int(3); numscale = .Int(0) }
+                            else if base_t == "smallint" { numprec = .Int(5); numscale = .Int(0) }
+                            else if base_t == "mediumint" { numprec = .Int(7); numscale = .Int(0) }
+                            else if base_t == "int" || base_t == "integer" { numprec = .Int(10); numscale = .Int(0) }
+                            else if base_t == "bigint" { numprec = .Int(19); numscale = .Int(0) }
+                            else if base_t == "float" { numprec = .Int(12) }
+                            else if base_t == "double" { numprec = .Int(22) }
+                            let extra_s = if c.auto_increment { "auto_increment" } else if c.generated_expr is .Some(_) { "VIRTUAL GENERATED" } else { "" }
+                            let genexpr: Value = if c.generated_expr is .Some(ge) { .Text(expr_to_sql(ge.clone())) } else { .Text("") }
                             rows.push([
                                 .Text(dname.clone()),
                                 .Text(tname.clone()),
                                 .Int((ci + 1u64).to_i64()),
                                 .Text(c.name.clone()),
-                                .Text(c.raw_type.clone()),
-                                .Text(c.raw_type.clone()),
+                                .Text(base_t.clone()),
+                                .Text(lower_type_decl(c.raw_type.clone())),
                                 .Text(if c.nullable { "YES" } else { "NO" }),
                                 .Null,
-                                .Text(if c.auto_increment { "auto_increment" } else { "" }),
+                                .Text(extra_s),
                                 .Text("utf8mb4_unicode_ci"),
+                                charlen,
+                                numprec,
+                                numscale,
+                                genexpr,
                             ])
                             ci = ci + 1u64
                         }
@@ -9532,6 +9631,51 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
                                 ci = ci + 1u64
                             }
                             ii = ii + 1u64
+                        }
+                    }
+                    ti = ti + 1u64
+                }
+            }
+            di = di + 1u64
+        }
+        return (cols.clone(), build_joined_from_result(eff_alias, cols, rows))
+    }
+    if tbl_k == "referential_constraints" {
+        let cols: Vec<ResultCol> = [
+            ResultCol { name: "CONSTRAINT_CATALOG", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "CONSTRAINT_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "CONSTRAINT_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "TABLE_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "REFERENCED_TABLE_NAME", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "UPDATE_RULE", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "DELETE_RULE", table: eff_alias.clone(), col_type: .Varchar },
+        ]
+        let rows: Vec<Vec<Value>> = []
+        let db_names = eng.dbs.keys_view()
+        let di: u64 = 0u64
+        while di < db_names.len {
+            let dname = db_names[di].clone()
+            if dname == "__blooddb_meta" { di = di + 1u64; continue }
+            if eng.dbs.get_view(dname) is .Some(d) {
+                let tnames = d.tables.keys_view()
+                let ti: u64 = 0u64
+                while ti < tnames.len {
+                    let tname = tnames[ti].clone()
+                    if d.tables.get_view(tname) is .Some(t) {
+                        let fi: u64 = 0u64
+                        while fi < t.foreign_keys.len() {
+                            let fk = t.foreign_keys[fi]
+                            let fkname = if fk.name.is_empty() { "${tname}_ibfk_${fi + 1u64}" } else { fk.name.clone() }
+                            rows.push([
+                                .Text("def"),
+                                .Text(dname.clone()),
+                                .Text(fkname),
+                                .Text(tname.clone()),
+                                .Text(fk.ref_table.clone()),
+                                .Text(fk_action_rule(fk.on_update)),
+                                .Text(fk_action_rule(fk.on_delete)),
+                            ])
+                            fi = fi + 1u64
                         }
                     }
                     ti = ti + 1u64
