@@ -337,9 +337,11 @@ try {
     ok('correlated qualified predicate never probes the inner table index');
 
     // decimal index keys: values too large for scale-6 rescale still match exactly
-    await cr.query('CREATE TABLE bigdec (id INT PRIMARY KEY, amt DECIMAL(30,10), KEY ix_amt (amt))');
-    await cr.query("INSERT INTO bigdec VALUES (1, 9999999999999999999.5), (2, 0.5)");
-    const [bd] = await cr.query("SELECT id FROM bigdec WHERE amt = 9999999999999999999.5");
+    // valid at column scale 2 (9e15 stored exactly) but its scale-6 rescale
+    // overflows i64 — the exact case that collapsed into the zero key before
+    await cr.query('CREATE TABLE bigdec (id INT PRIMARY KEY, amt DECIMAL(20,2), KEY ix_amt (amt))');
+    await cr.query("INSERT INTO bigdec VALUES (1, 9000000000000000.00), (2, 0.5)");
+    const [bd] = await cr.query("SELECT id FROM bigdec WHERE amt = 9000000000000000.00");
     assert.equal(bd.length, 1);
     assert.equal(Number(bd[0].id), 1);
     const [bd0] = await cr.query("SELECT id FROM bigdec WHERE amt = 0.5");
