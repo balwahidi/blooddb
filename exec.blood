@@ -3213,6 +3213,12 @@ priv fn try_indexed_scan(
                                 }
                             }
                         }
+                        // NaN never compares equal to anything (including itself):
+                        // return an empty hit instead of falling back to a scan
+                        // whose loose NaN equality would match the whole table
+                        if val is .Float(nanf) && nanf != nanf {
+                            return .Some((t.cols.clone(), []))
+                        }
                         if !(is_text_col && is_num_val) && !float_int_unsafe {
                             let lookup_val = coerce_value(val, t.cols[ci].ty)
                             // an overflow sentinel must never become an index probe key:

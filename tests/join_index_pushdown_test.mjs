@@ -194,6 +194,21 @@ check("const-key LEFT JOIN padding on no kv match", rpad3.length === 1 && rpad3[
   await c.query(`DROP TABLE fp_bi`);
 }
 
+
+// regression: NaN probe keys return empty (never table-wide matches)
+{
+  await c.query(`CREATE TABLE IF NOT EXISTS nan_bi (id BIGINT PRIMARY KEY, v DOUBLE)`);
+  await c.query(`DELETE FROM nan_bi`);
+  await c.query(`INSERT INTO nan_bi VALUES (1, 1.5), (2, 2.5)`);
+  const [n1] = await c.execute(`SELECT v FROM nan_bi WHERE id = ?`, [NaN]);
+  check("NaN point probe returns empty", n1.length === 0, String(n1.length));
+  const [n2] = await c.execute(`SELECT x.v FROM nan_bi x JOIN nan_bi y ON y.id = x.id WHERE x.id = ?`, [NaN]);
+  check("NaN join probe returns empty", n2.length === 0, String(n2.length));
+  const [n3] = await c.execute(`SELECT v FROM nan_bi WHERE id = ?`, [1]);
+  check("normal probe unaffected by NaN guard", n3.length === 1, String(n3.length));
+  await c.query(`DROP TABLE nan_bi`);
+}
+
 // RIGHT JOIN must NOT push down (correctness guard): right join shape still correct
 await c.query(`INSERT INTO child (id, parent_id, item_id, qty) VALUES (99999, 8888, 1, 1)`);
 const [rr] = await c.query(`SELECT a.id aid, c.id cid FROM parent a RIGHT JOIN child c ON c.parent_id = a.id WHERE a.id = 9999 OR c.id = 99999 ORDER BY cid`);
