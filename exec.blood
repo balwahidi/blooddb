@@ -1728,7 +1728,7 @@ priv fn add_index_to_table(mut t: Table, ps: PageStore, idef: IndexDef) {
         }
         t.fulltext.push(move ft)
     } else {
-        let tidx = TableIndex { def: idef.clone(), col_idxs, entries: Map.new() }
+        let tidx = TableIndex { def: idef.clone(), col_idxs, entries: Map.new(), ordered: std.BTreeMap.new() }
         let ri: u64 = 0u64
         while ri < rc {
             if ps.read_slot(t.page_table_id, ri) is .Some(rs) {
@@ -1737,7 +1737,10 @@ priv fn add_index_to_table(mut t: Table, ps: PageStore, idef: IndexDef) {
                     let key = encode_index_key(kv.0.view_of())
                     let list = tidx.entries.remove(key) ?? []
                     list.push(ri)
-                    tidx.entries.insert(move key, move list)
+                    tidx.entries.insert(key.clone(), move list)
+                    let olist = tidx.ordered.remove(key.clone()) ?? []
+                    olist.push(ri)
+                    tidx.ordered.insert(move key, move olist)
                 }
             }
             ri = ri + 1u64
@@ -3170,6 +3173,258 @@ priv fn multi_pin_read_slot(snap: MultiPinnedSnapshot, table_id: u64, row_id: u6
 }
 
 // Fast indexed lookup when WHERE has simple `col = lit` or `MATCH(...) AGAINST(...)` on a single base table
+
+pub struct RangeBounds {
+    pub col: str,
+    pub lo: Option<Value>,
+    pub hi: Option<Value>,
+}
+
+// Extract range lower/upper bounds for one column from ANDed predicates.
+// Bounds are always scanned INCLUSIVELY: the scan only needs to be a superset
+// of the matching rows because the full WHERE is re-evaluated afterwards, and
+// inclusive bounds are a superset of their strict counterparts. Multiple
+// same-side conjuncts are likewise safe — the first one scanned already
+// covers the conjunction.
+priv fn range_col_binds(col_tbl: str, eff: str, strict: bool) -> bool {
+    if col_tbl.is_empty() { return !strict }
+    ascii_to_lower(col_tbl) == eff
+}
+
+priv fn extract_range_bounds(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value], strict: bool) -> Option<RangeBounds> needs { std.sys.Clock } {
+    let eff = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
+    let col_out: str = ""
+    let lo_out: Option<Value> = .None
+    let hi_out: Option<Value> = .None
+    collect_range_bounds(e, eff, strict, eng, sess, params, mut col_out, mut lo_out, mut hi_out)
+    if lo_out is .Some(_) || hi_out is .Some(_) {
+        return .Some(RangeBounds { col: col_out.clone(), lo: lo_out.clone(), hi: hi_out.clone() })
+    }
+    .None
+}
+
+// strict=true (join driving pushdown): only exact effective-alias-qualified
+// columns bind — an unqualified column could belong to another joined factor.
+// strict=false (single-table scan execution): unqualified columns are safe
+// because SQL resolves them to the innermost table whenever it has the column,
+// and extraction against a column the table lacks simply yields no scan.
+priv fn collect_range_bounds(e: Expr, eff: str, strict: bool, eng: Engine, sess: Session, params: [Value], mut col_out: str, mut lo_out: Option<Value>, mut hi_out: Option<Value>) needs { std.sys.Clock } {
+    if e is .Between { expr, lo, hi, negated } {
+        if !negated && col_out.is_empty() {
+            if expr is .Col { table: ct, name: cn } {
+                if range_col_binds(ct, eff, strict) && is_const_expr(lo) && is_const_expr(hi) {
+                    let lv = eval_expr(eng, sess, lo, EvalRow.empty(), params)
+                    let hv = eval_expr(eng, sess, hi, EvalRow.empty(), params)
+                    if !probe_val_overflows(lv.clone()) && !probe_val_overflows(hv.clone()) {
+                        col_out = ascii_to_lower(cn)
+                        lo_out = .Some(lv)
+                        hi_out = .Some(hv)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if e is .Binary { op, left, right } {
+        if op == .And {
+            collect_range_bounds(left, eff, strict, eng, sess, params, mut col_out, mut lo_out, mut hi_out)
+            collect_range_bounds(right, eff, strict, eng, sess, params, mut col_out, mut lo_out, mut hi_out)
+            return
+        }
+        if op == .Ge || op == .Gt || op == .Le || op == .Lt {
+            // col OP const  or  const OP col (mirrored)
+            if left is .Col { table: ct, name: cn } {
+                if range_col_binds(ct, eff, strict) && is_const_expr(right) {
+                    let cnl = ascii_to_lower(cn)
+                    // both bounds must bind the SAME column — mixing columns in one
+                    // scan would drop rows the conjunction actually matches
+                    let col_ok = col_out.is_empty() || col_out == cnl
+                    let v = eval_expr(eng, sess, right, EvalRow.empty(), params)
+                    if col_ok && !probe_val_overflows(v.clone()) {
+                        if op == .Ge || op == .Gt {
+                            if lo_out is .None {
+                                col_out = cnl.clone()
+                                lo_out = .Some(v)
+                            }
+                        } else if hi_out is .None {
+                            col_out = cnl.clone()
+                            hi_out = .Some(v)
+                        }
+                    }
+                    return
+                }
+            }
+            if right is .Col { table: ct2, name: cn2 } {
+                if range_col_binds(ct2, eff, strict) && is_const_expr(left) {
+                    let cn2l = ascii_to_lower(cn2)
+                    let col_ok2 = col_out.is_empty() || col_out == cn2l
+                    let v = eval_expr(eng, sess, left, EvalRow.empty(), params)
+                    if col_ok2 && !probe_val_overflows(v.clone()) {
+                        // const OP col mirrors the direction: const <= col means col >= const
+                        if op == .Le || op == .Lt {
+                            if lo_out is .None {
+                                col_out = cn2l.clone()
+                                lo_out = .Some(v)
+                            }
+                        } else if hi_out is .None {
+                            col_out = cn2l.clone()
+                            hi_out = .Some(v)
+                        }
+                    }
+                    return
+                }
+            }
+        }
+    }
+}
+
+// True when an integer-column probe/range bound float is exact: finite,
+// integral, and strictly inside +/-2^53. Beyond that several BIGINTs round to
+// the same double and coercion produces a wrong key.
+priv fn float_exact_for_int_probe(f: f64) -> bool {
+    std.f64.is_finite(f) && f == std.f64.trunc(f) && f > -9007199254740992.0 && f < 9007199254740992.0
+}
+
+// Single shared usability rule for the ordered btree range scan — used by
+// both try_indexed_scan_eff and is_fast_indexed_single_table_select so a
+// declined range never scans under Mutex<Engine> while the fast-path check
+// believes otherwise. Declines:
+//  - float/double columns (text-encoded keys are not order-preserving)
+//  - blob columns (keys sort by length before content, Value.cmp by content)
+//  - wide decimals whose scale-6 normalization can overflow into the tag-6
+//    text fallback (which sorts after ordinary decimals)
+//  - numeric bounds on text-ish/JSON columns (Value.cmp compares numeric
+//    text numerically; text keys cannot represent that ordering)
+//  - .Float bounds on integer columns unless exact (finite, integral, <2^53)
+priv fn range_scan_usable(ty: ColType, lo: Option<Value>, hi: Option<Value>) -> bool {
+    let base_ok = match ty {
+        .Float | .Double | .Blob => false,
+        _ => true,
+    }
+    if !base_ok { return false }
+    if ty is .Decimal { prec, scale } {
+        if scale < 6u8 && prec.to_i64() - scale.to_i64() + 6 > 18 {
+            return false
+        }
+    }
+    let int_col = match ty {
+        .TinyInt | .SmallInt | .Int | .BigInt => true,
+        _ => false,
+    }
+    if int_col {
+        if lo is .Some(lv) {
+            if lv is .Float(lf) && !float_exact_for_int_probe(lf) { return false }
+        }
+        if hi is .Some(hv) {
+            if hv is .Float(hf) && !float_exact_for_int_probe(hf) { return false }
+        }
+    }
+    let texty = match ty {
+        .Varchar | .Text | .Enum | .Json | .Date | .DateTime | .Timestamp => true,
+        _ => false,
+    }
+    if texty {
+        if lo is .Some(lv2) {
+            if lv2 is .Int(_) || lv2 is .Dec(_) || lv2 is .Float(_) { return false }
+        }
+        if hi is .Some(hv2) {
+            if hv2 is .Int(_) || hv2 is .Dec(_) || hv2 is .Float(_) { return false }
+        }
+    }
+    true
+}
+
+priv fn expr_subtree_has_col(e: Expr) -> bool {
+    match e {
+        .Col { .. } => true,
+        .Subquery(_) | .Exists { .. } | .InSubquery { .. } => true,
+        .Binary { left, right, .. } => expr_subtree_has_col(left) || expr_subtree_has_col(right),
+        .Unary { expr, .. } | .IsNull { expr, .. } | .Cast { expr, .. } | .Interval { expr, .. } => expr_subtree_has_col(expr),
+        .Between { expr, lo, hi, .. } => expr_subtree_has_col(expr) || expr_subtree_has_col(lo) || expr_subtree_has_col(hi),
+        .InList { expr, list, .. } => {
+            if expr_subtree_has_col(expr) { return true }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if expr_subtree_has_col(list[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Like { expr, pattern, .. } => expr_subtree_has_col(expr) || expr_subtree_has_col(pattern),
+        .Func { args, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                if expr_subtree_has_col(args[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(opx) && expr_subtree_has_col(opx) { return true }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if expr_subtree_has_col(branches[i].cond) || expr_subtree_has_col(branches[i].then_expr) { return true }
+                i = i + 1u64
+            }
+            if else_expr is .Some(el) && expr_subtree_has_col(el) { return true }
+            false
+        }
+        _ => false,
+    }
+}
+
+// Range writes must not skip predicate overflow: rows the range scan never
+// visits would have evaluated earlier WHERE conjuncts in the exact scan, and
+// column arithmetic in those conjuncts can overflow into error 1690. Any
+// column-referencing arithmetic in the WHERE declines the range scan.
+priv fn where_has_col_arith(e: Expr) -> bool {
+    match e {
+        .Binary { op, left, right } => {
+            if op == .Add || op == .Sub || op == .Mul || op == .Div || op == .IntDiv || op == .Mod {
+                if expr_subtree_has_col(e) { return true }
+            }
+            where_has_col_arith(left) || where_has_col_arith(right)
+        }
+        .Unary { expr, .. } => where_has_col_arith(expr),
+        .Between { expr, lo, hi, .. } => where_has_col_arith(expr) || where_has_col_arith(lo) || where_has_col_arith(hi),
+        .IsNull { expr, .. } => where_has_col_arith(expr),
+        .Func { args, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                if where_has_col_arith(args[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(opx) && where_has_col_arith(opx) { return true }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if where_has_col_arith(branches[i].cond) || where_has_col_arith(branches[i].then_expr) { return true }
+                i = i + 1u64
+            }
+            if else_expr is .Some(el) && where_has_col_arith(el) { return true }
+            false
+        }
+        .InList { expr, list, .. } => {
+            if where_has_col_arith(expr) { return true }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if where_has_col_arith(list[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Like { expr, pattern, .. } => where_has_col_arith(expr) || where_has_col_arith(pattern),
+        .Cast { expr, .. } | .Interval { expr, .. } => where_has_col_arith(expr),
+        _ => false,
+    }
+}
+
+// scan_eff is the effective alias range predicates may be qualified with;
+// physical-table qualification only binds when the factor is not aliased —
+// once aliased, that qualifier either is invalid SQL or names a correlated
+// outer row, never the scanned table.
 priv fn try_indexed_scan(
     eng: Engine,
     sess: Session,
@@ -3177,6 +3432,18 @@ priv fn try_indexed_scan(
     tbl_k: str,
     where_opt: Option<Expr>,
     params: [Value],
+) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
+    return try_indexed_scan_eff(eng, sess, db_k, tbl_k, where_opt, params, tbl_k)
+}
+
+priv fn try_indexed_scan_eff(
+    eng: Engine,
+    sess: Session,
+    db_k: str,
+    tbl_k: str,
+    where_opt: Option<Expr>,
+    params: [Value],
+    scan_eff: str,
 ) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
     // REPEATABLE READ consistent reads probe the live index but read row
     // images from the transaction's pinned snapshot, so they stay correct
@@ -3427,6 +3694,81 @@ priv fn try_indexed_scan(
                         }
                     }
                 }
+            }
+        }
+        // Generic ordered range scan over single-column secondary indexes:
+        // an O(log N + K) btree range walk instead of a full-table scan. Both
+        // bounds scan inclusively on purpose — the scan only needs to be a
+        // superset of the matching rows because the exact WHERE predicate is
+        // re-evaluated on the result rows afterwards.
+        if !rr_pin && !tx_touches_table(sess.tx, db_k, tbl_k) {
+            if extract_range_bounds(w, tbl_k, scan_eff, eng, sess, params, false) is .Some(rb) {
+                if eng.dbs.get_view(db_k) is .Some(d) {
+                    if d.tables.get_view(tbl_k) is .Some(t) {
+                        if t.col_index(rb.col.clone()) is .Some(ci) {
+                            // shared usability rule: not-order-preserving key
+                            // types, wide decimals, numeric-on-text/JSON bounds,
+                            // and lossy float-on-int bounds all decline to the
+                            // exact scan path
+                            if where_has_col_arith(w) { return .None }
+                            // constant arithmetic overflow in WHERE (even inside an
+                            // OR branch a scan would skip) must be decided by exact
+                            // per-row evaluation, not pre-empted by the index scan
+                            if const_overflow_scan(w, eng, sess, params) { return .None }
+                            if range_scan_usable(t.cols[ci].ty, rb.lo.clone(), rb.hi.clone()) {
+                                let idx_pos: u64 = 18446744073709551615u64
+                                let ii: u64 = 0u64
+                                while ii < t.indexes.len() {
+                                    // PRIMARY-kind indexes on int-pk-covered columns keep no
+                                    // entries at all (the pk fast path serves them), so their
+                                    // ordered mirror is empty — scanning it would drop every row
+                                    if t.indexes[ii].def.kind != .Primary && t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci {
+                                        idx_pos = ii
+                                        break
+                                    }
+                                    ii = ii + 1u64
+                                }
+                                if idx_pos != 18446744073709551615u64 {
+                                    let lo_b: std.Bound<Vec<u8>> = std.Bound.Unbounded
+                                    let hi_b: std.Bound<Vec<u8>> = std.Bound.Unbounded
+                                    if rb.lo is .Some(lv) {
+                                        let lvc = coerce_value(lv.clone(), t.cols[ci].ty)
+                                        if probe_val_overflows(lvc.clone()) { return .None }
+                                        lo_b = std.Bound.Included { value: encode_index_key([lvc]) }
+                                    }
+                                    if rb.hi is .Some(hv) {
+                                        let hvc = coerce_value(hv.clone(), t.cols[ci].ty)
+                                        if probe_val_overflows(hvc.clone()) { return .None }
+                                        hi_b = std.Bound.Included { value: encode_index_key([hvc]) }
+                                    }
+                                    let pairs = t.indexes[idx_pos].ordered.range_cloned(lo_b, hi_b)
+                                    let out: Vec<LiveRow> = []
+                                    let pi: u64 = 0u64
+                                    while pi < pairs.len() {
+                                        let rids = pairs[pi].1.clone()
+                                        let ri: u64 = 0u64
+                                        while ri < rids.len() {
+                                            let rid = rids[ri]
+                                            if eng.page_store.read_slot(t.page_table_id, rid) is .Some(rs) {
+                                                if rs.alive {
+                                                    let rg = eng.page_store.read_slot_gen(t.page_table_id, rid)
+                                                    out.push(LiveRow { row_id: rid, row_gen: rg, vals: rs.vals.clone() })
+                                                }
+                                            }
+                                            ri = ri + 1u64
+                                        }
+                                        pi = pi + 1u64
+                                    }
+                                    return .Some((t.cols.clone(), out))
+                                }
+                            }
+                        }
+                    }
+                }
+                // a range predicate was extracted but the ordered scan declined:
+                // bail out entirely instead of falling through to the MATCH
+                // fulltext block, whose candidates would miss range-only rows
+                return .None
             }
         }
         if !rr_pin && !tx_touches_table(sess.tx, db_k, tbl_k) && extract_match_query(w, eng, sess, params) is .Some(q_text) {
@@ -7808,6 +8150,398 @@ priv fn window_agg_values(
     .Null
 }
 
+
+// Batch-compute one window function for every row in a single pass:
+// partition keys and order keys are evaluated once per row, partitions are
+// grouped by hash, each partition is merge-sorted once, and default-frame
+// aggregates accumulate incrementally over peer groups — O(N log N) total
+// instead of the per-row O(N^2) repartitioning + insertion re-sorting.
+priv fn precompute_window_values(
+    eng: Engine,
+    sess: Session,
+    name: str,
+    args: [Expr],
+    spec: WindowSpec,
+    rows: [JoinedRow],
+    params: [Value],
+) -> Vec<Value> needs { std.sys.Clock } {
+    let n = rows.len()
+    let out: Vec<Value> = []
+    let z: u64 = 0u64
+    while z < n { out.push(.Null); z = z + 1u64 }
+    if n == 0u64 { return move out }
+
+    let pkeys: Vec<Vec<u8>> = []
+    let ri: u64 = 0u64
+    while ri < n {
+        let vals: Vec<Value> = []
+        let pi: u64 = 0u64
+        while pi < spec.partition_by.len() {
+            vals.push(eval_expr(eng, sess, spec.partition_by[pi], rows[ri].eval_row, params))
+            pi = pi + 1u64
+        }
+        pkeys.push(encode_all_vals_key(vals))
+        ri = ri + 1u64
+    }
+
+    let key_to_g: Map<Vec<u8>, u64> = Map.new()
+    let gmembers: Vec<Vec<u64>> = []
+    let ri2: u64 = 0u64
+    while ri2 < n {
+        if key_to_g.lookup(pkeys[ri2].clone()) is .Some(gix) {
+            gmembers[gix].push(ri2)
+        } else {
+            let gix = gmembers.len()
+            key_to_g.insert(pkeys[ri2].clone(), gix)
+            let gm: Vec<u64> = [ri2]
+            gmembers.push(move gm)
+        }
+        ri2 = ri2 + 1u64
+    }
+
+    let okeys: Vec<Vec<Value>> = []
+    if spec.order_by.len() > 0u64 {
+        let ri3: u64 = 0u64
+        while ri3 < n {
+            let kv: Vec<Value> = []
+            let oi: u64 = 0u64
+            while oi < spec.order_by.len() {
+                kv.push(eval_expr(eng, sess, spec.order_by[oi].expr, rows[ri3].eval_row, params))
+                oi = oi + 1u64
+            }
+            okeys.push(move kv)
+            ri3 = ri3 + 1u64
+        }
+    }
+
+    let gi: u64 = 0u64
+    while gi < gmembers.len() {
+        let members: Vec<u64> = gmembers[gi].clone()
+        if spec.order_by.len() > 0u64 && members.len() > 1u64 {
+            mergesort_idx(eng, mut members, okeys.view_of(), spec.order_by)
+        }
+        if name == "ROW_NUMBER" {
+            let mi: u64 = 0u64
+            while mi < members.len() {
+                out[members[mi]] = .Int((mi + 1u64).to_i64())
+                mi = mi + 1u64
+            }
+        } else if name == "COUNT" || name == "SUM" || name == "AVG" || name == "MIN" || name == "MAX" {
+            if spec.frame is .Some(_) {
+                // explicit frames are rare: exact per-row frame evaluation
+                let len_i = members.len().to_i64()
+                let mi: u64 = 0u64
+                while mi < members.len() {
+                    let pos_i = mi.to_i64()
+                    let start_pos: i64 = if spec.frame is .Some(fr) { window_frame_start(fr.start, pos_i, len_i) } else { 0 }
+                    let end_pos: i64 = if spec.frame is .Some(fr2) { window_frame_end(fr2.end, pos_i, len_i) } else { len_i - 1 }
+                    out[members[mi]] = window_agg_values(eng, sess, name, args, rows, members.view_of(), start_pos, end_pos, params)
+                    mi = mi + 1u64
+                }
+            } else {
+                // default frame: with ORDER BY, RANGE UNBOUNDED PRECEDING..CURRENT ROW
+                // (peers included); without ORDER BY, the whole partition. Both are
+                // computed by absorbing complete peer groups into the accumulator.
+                let argvals: Vec<Value> = []
+                if args.len() > 0u64 && !(args[0] is .Star { .. }) {
+                    let mi: u64 = 0u64
+                    while mi < members.len() {
+                        argvals.push(eval_expr(eng, sess, args[0], rows[members[mi]].eval_row, params))
+                        mi = mi + 1u64
+                    }
+                }
+                let cnt: i64 = 0
+                let sum_acc: Option<Value> = .None
+                let sum_d = Decimal.zero(0u8)
+                let avg_cnt: i64 = 0
+                let best: Option<Value> = .None
+                let mi: u64 = 0u64
+                while mi < members.len() {
+                    // locate the end of the current peer group (empty ORDER BY makes
+                    // every member a peer of every other)
+                    let pend = mi
+                    while pend + 1u64 < members.len() {
+                        let peers = if spec.order_by.len() == 0u64 {
+                            true
+                        } else {
+                            compare_sort_keys(okeys[members[pend]].view_of(), okeys[members[pend + 1u64]].view_of(), spec.order_by) == Ordering.Equal
+                        }
+                        if peers {
+                            pend = pend + 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    // absorb the peer group into the running accumulator
+                    let k = mi
+                    while true {
+                        let v: Value = if argvals.len() > 0u64 { argvals[k].clone() } else { .Null }
+                        if name == "COUNT" {
+                            if args.len() == 0u64 || (args.len() > 0u64 && args[0] is .Star { .. }) {
+                                cnt = cnt + 1
+                            } else if !Value.is_null(v) {
+                                cnt = cnt + 1
+                            }
+                        } else if !Value.is_null(v) {
+                            if name == "SUM" {
+                                sum_acc = if sum_acc is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v) }
+                            } else if name == "AVG" {
+                                if Value.as_decimal(v) is .Some(d) {
+                                    sum_d = Decimal.add(sum_d, d)
+                                    avg_cnt = avg_cnt + 1
+                                }
+                            } else {
+                                let is_max = name == "MAX"
+                                best = if best is .Some(prev) {
+                                    let c2 = Value.cmp(v.clone(), prev)
+                                    if (is_max && c2 == Ordering.Greater) || (!is_max && c2 == Ordering.Less) { .Some(v) } else { .Some(prev) }
+                                } else { .Some(v) }
+                            }
+                        }
+                        if k == pend { break }
+                        k = k + 1u64
+                    }
+                    let gv: Value = if name == "COUNT" {
+                        .Int(cnt)
+                    } else if name == "SUM" {
+                        if sum_acc is .Some(sv) { sv.clone() } else { .Null }
+                    } else if name == "AVG" {
+                        if avg_cnt == 0 { .Null } else { .Dec(avg_div_decimal(sum_d, avg_cnt)) }
+                    } else {
+                        if best is .Some(bv) { bv.clone() } else { .Null }
+                    }
+                    let k2 = mi
+                    while true {
+                        out[members[k2]] = gv.clone()
+                        if k2 == pend { break }
+                        k2 = k2 + 1u64
+                    }
+                    mi = pend + 1u64
+                }
+            }
+        }
+        gi = gi + 1u64
+    }
+    move out
+}
+
+// Window functions in GROUP BY queries operate over the grouped rows: each
+// input row is one group, and partition/order/argument expressions are
+// evaluated in the aggregate context of that group (so SUM(x) inside OVER
+// refers to the per-group aggregate). Same hash-partitioned O(N log N) batch
+// algorithm as the row-level path.
+priv fn precompute_window_values_agg(
+    eng: Engine,
+    sess: Session,
+    name: str,
+    args: [Expr],
+    spec: WindowSpec,
+    groups: [Vec<JoinedRow>],
+    pass: [u64],
+    params: [Value],
+) -> Vec<Value> needs { std.sys.Clock } {
+    let n = pass.len()
+    let out: Vec<Value> = []
+    let z: u64 = 0u64
+    while z < n { out.push(.Null); z = z + 1u64 }
+    if n == 0u64 { return move out }
+
+    let pkeys: Vec<Vec<u8>> = []
+    let ri: u64 = 0u64
+    while ri < n {
+        let vals: Vec<Value> = []
+        let pi: u64 = 0u64
+        while pi < spec.partition_by.len() {
+            vals.push(eval_agg_expr(eng, sess, spec.partition_by[pi], groups[pass[ri]], params))
+            pi = pi + 1u64
+        }
+        pkeys.push(encode_all_vals_key(vals))
+        ri = ri + 1u64
+    }
+
+    let key_to_g: Map<Vec<u8>, u64> = Map.new()
+    let gmembers: Vec<Vec<u64>> = []
+    let ri2: u64 = 0u64
+    while ri2 < n {
+        if key_to_g.lookup(pkeys[ri2].clone()) is .Some(gix) {
+            gmembers[gix].push(ri2)
+        } else {
+            let gix = gmembers.len()
+            key_to_g.insert(pkeys[ri2].clone(), gix)
+            let gm: Vec<u64> = [ri2]
+            gmembers.push(move gm)
+        }
+        ri2 = ri2 + 1u64
+    }
+
+    let okeys: Vec<Vec<Value>> = []
+    if spec.order_by.len() > 0u64 {
+        let ri3: u64 = 0u64
+        while ri3 < n {
+            let kv: Vec<Value> = []
+            let oi: u64 = 0u64
+            while oi < spec.order_by.len() {
+                kv.push(eval_agg_expr(eng, sess, spec.order_by[oi].expr, groups[pass[ri3]], params))
+                oi = oi + 1u64
+            }
+            okeys.push(move kv)
+            ri3 = ri3 + 1u64
+        }
+    }
+
+    let gi: u64 = 0u64
+    while gi < gmembers.len() {
+        let members: Vec<u64> = gmembers[gi].clone()
+        if spec.order_by.len() > 0u64 && members.len() > 1u64 {
+            mergesort_idx(eng, mut members, okeys.view_of(), spec.order_by)
+        }
+        if name == "ROW_NUMBER" {
+            let mi: u64 = 0u64
+            while mi < members.len() {
+                out[members[mi]] = .Int((mi + 1u64).to_i64())
+                mi = mi + 1u64
+            }
+        } else if name == "COUNT" || name == "SUM" || name == "AVG" || name == "MIN" || name == "MAX" {
+            // per-group argument values, indexed by position within members
+            let argvals: Vec<Value> = []
+            if args.len() > 0u64 && !(args[0] is .Star { .. }) {
+                let mi: u64 = 0u64
+                while mi < members.len() {
+                    argvals.push(eval_agg_expr(eng, sess, args[0], groups[pass[members[mi]]], params))
+                    mi = mi + 1u64
+                }
+            }
+            if spec.frame is .Some(_) {
+                // explicit frames: exact per-row frame evaluation over the
+                // pre-evaluated per-group argument values
+                let len_i = members.len().to_i64()
+                let mi: u64 = 0u64
+                while mi < members.len() {
+                    let pos_i = mi.to_i64()
+                    let start_pos: i64 = if spec.frame is .Some(fr) { window_frame_start(fr.start, pos_i, len_i) } else { 0 }
+                    let end_pos: i64 = if spec.frame is .Some(fr2) { window_frame_end(fr2.end, pos_i, len_i) } else { len_i - 1 }
+                    let fcnt: i64 = 0
+                    let fsum: Option<Value> = .None
+                    let fsum_d = Decimal.zero(0u8)
+                    let favg_cnt: i64 = 0
+                    let fbest: Option<Value> = .None
+                    // clamp a PRECEDING bound crossing the partition start to the
+                    // first row — an unclamped negative start voided the whole frame
+                    let fk_i = if start_pos < 0 { 0 } else { start_pos }
+                    while fk_i >= 0 && fk_i <= end_pos && fk_i < len_i {
+                        let fk = fk_i.to_u64()
+                        let v: Value = if argvals.len() > 0u64 { argvals[fk].clone() } else { .Null }
+                        if name == "COUNT" {
+                            if args.len() == 0u64 || (args.len() > 0u64 && args[0] is .Star { .. }) {
+                                fcnt = fcnt + 1
+                            } else if !Value.is_null(v) {
+                                fcnt = fcnt + 1
+                            }
+                        } else if !Value.is_null(v) {
+                            if name == "SUM" {
+                                fsum = if fsum is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v) }
+                            } else if name == "AVG" {
+                                if Value.as_decimal(v) is .Some(d) {
+                                    fsum_d = Decimal.add(fsum_d, d)
+                                    favg_cnt = favg_cnt + 1
+                                }
+                            } else {
+                                let is_max2 = name == "MAX"
+                                fbest = if fbest is .Some(prev) {
+                                    let c3 = Value.cmp(v.clone(), prev)
+                                    if (is_max2 && c3 == Ordering.Greater) || (!is_max2 && c3 == Ordering.Less) { .Some(v) } else { .Some(prev) }
+                                } else { .Some(v) }
+                            }
+                        }
+                        fk_i = fk_i + 1
+                    }
+                    let fv: Value = if name == "COUNT" {
+                        .Int(fcnt)
+                    } else if name == "SUM" {
+                        if fsum is .Some(sv2) { sv2.clone() } else { .Null }
+                    } else if name == "AVG" {
+                        if favg_cnt == 0 { .Null } else { .Dec(avg_div_decimal(fsum_d, favg_cnt)) }
+                    } else {
+                        if fbest is .Some(bv2) { bv2.clone() } else { .Null }
+                    }
+                    out[members[mi]] = fv
+                    mi = mi + 1u64
+                }
+            } else {
+                let cnt: i64 = 0
+                let sum_acc: Option<Value> = .None
+                let sum_d = Decimal.zero(0u8)
+                let avg_cnt: i64 = 0
+                let best: Option<Value> = .None
+                let mi: u64 = 0u64
+                while mi < members.len() {
+                    let pend = mi
+                    while pend + 1u64 < members.len() {
+                        let peers = if spec.order_by.len() == 0u64 {
+                            true
+                        } else {
+                            compare_sort_keys(okeys[members[pend]].view_of(), okeys[members[pend + 1u64]].view_of(), spec.order_by) == Ordering.Equal
+                        }
+                        if peers {
+                            pend = pend + 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    let k = mi
+                    while true {
+                        let v: Value = if argvals.len() > 0u64 { argvals[k].clone() } else { .Null }
+                        if name == "COUNT" {
+                            if args.len() == 0u64 || (args.len() > 0u64 && args[0] is .Star { .. }) {
+                                cnt = cnt + 1
+                            } else if !Value.is_null(v) {
+                                cnt = cnt + 1
+                            }
+                        } else if !Value.is_null(v) {
+                            if name == "SUM" {
+                                sum_acc = if sum_acc is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v) }
+                            } else if name == "AVG" {
+                                if Value.as_decimal(v) is .Some(d) {
+                                    sum_d = Decimal.add(sum_d, d)
+                                    avg_cnt = avg_cnt + 1
+                                }
+                            } else {
+                                let is_max = name == "MAX"
+                                best = if best is .Some(prev) {
+                                    let c2 = Value.cmp(v.clone(), prev)
+                                    if (is_max && c2 == Ordering.Greater) || (!is_max && c2 == Ordering.Less) { .Some(v) } else { .Some(prev) }
+                                } else { .Some(v) }
+                            }
+                        }
+                        if k == pend { break }
+                        k = k + 1u64
+                    }
+                    let gv: Value = if name == "COUNT" {
+                        .Int(cnt)
+                    } else if name == "SUM" {
+                        if sum_acc is .Some(sv) { sv.clone() } else { .Null }
+                    } else if name == "AVG" {
+                        if avg_cnt == 0 { .Null } else { .Dec(avg_div_decimal(sum_d, avg_cnt)) }
+                    } else {
+                        if best is .Some(bv) { bv.clone() } else { .Null }
+                    }
+                    let k2 = mi
+                    while true {
+                        out[members[k2]] = gv.clone()
+                        if k2 == pend { break }
+                        k2 = k2 + 1u64
+                    }
+                    mi = pend + 1u64
+                }
+            }
+        }
+        gi = gi + 1u64
+    }
+    move out
+}
+
+
+
 priv fn eval_window_func(
     eng: Engine,
     sess: Session,
@@ -8599,10 +9333,12 @@ priv fn run_select_joined_scoped(
                     if sel.where_expr is .Some(w0) {
                         if const_overflow_scan(w0, eng, sess, params) { scan_ovf = true }
                     }
-                    if !shadowed && !scan_ovf && try_indexed_scan(eng, sess, db_k, tbl_k, sel.where_expr, params) is .Some((tcols, lrows)) {
-                        let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
-                        working = build_joined_from_live(db_k, tbl_k, eff_alias, tcols, lrows, outer_row)
-                        used_fast = true
+                    if !shadowed && !scan_ovf {
+                        let eff_alias0 = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
+                        if try_indexed_scan_eff(eng, sess, db_k, tbl_k, sel.where_expr, params, eff_alias0) is .Some((tcols, lrows)) {
+                            working = build_joined_from_live(db_k, tbl_k, eff_alias0, tcols, lrows, outer_row)
+                            used_fast = true
+                        }
                     }
                 }
             }
@@ -8640,6 +9376,45 @@ priv fn run_select_joined_scoped(
                                 if try_indexed_scan(eng, sess, db_k, tbl_k, .Some(pushed), params) is .Some((tcols, lrows)) {
                                     working = build_joined_from_live(db_k, tbl_k, eff_alias, tcols, lrows, outer_row)
                                     drove_fast = true
+                                }
+                            }
+                            // Range pushdown on the driving table: same superset
+                            // reasoning as single-table scans — the extracted
+                            // inclusive bounds narrow the index scan while the
+                            // full WHERE is re-evaluated on joined rows.
+                            if !drove_fast && !w_ovf {
+                                if extract_range_bounds(w, tbl_k, eff_alias, eng, sess, params, true) is .Some(rbb) {
+                                    if eng.dbs.get_view(db_k) is .Some(dvr) {
+                                        if dvr.tables.get_view(tbl_k) is .Some(trv) {
+                                            if trv.col_index(rbb.col.clone()) is .Some(cir) {
+                                                let is_float_r = match trv.cols[cir].ty {
+                                                    .Float | .Double => true,
+                                                    _ => false,
+                                                }
+                                                if !is_float_r {
+                                                    let colref = Expr.Col { table: "", name: rbb.col.clone() }
+                                                    let pushed_r: Option<Expr> = .None
+                                                    if rbb.lo is .Some(lov) {
+                                                        pushed_r = .Some(Expr.Binary { op: .Ge, left: colref.clone(), right: Expr.Lit(lov.clone()) })
+                                                    }
+                                                    if rbb.hi is .Some(hiv) {
+                                                        let hpart = Expr.Binary { op: .Le, left: colref.clone(), right: Expr.Lit(hiv.clone()) }
+                                                        pushed_r = if pushed_r is .Some(lp) {
+                                                            .Some(Expr.Binary { op: .And, left: lp, right: hpart })
+                                                        } else {
+                                                            .Some(hpart)
+                                                        }
+                                                    }
+                                                    if pushed_r is .Some(pr) {
+                                                        if try_indexed_scan(eng, sess, db_k, tbl_k, .Some(pr), params) is .Some((tcols2, lrows2)) {
+                                                            working = build_joined_from_live(db_k, tbl_k, eff_alias, tcols2, lrows2, outer_row)
+                                                            drove_fast = true
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -8761,17 +9536,44 @@ priv fn run_select_joined_scoped(
         // Build result column headers
         proj_cols = build_select_headers(sel.items, shape_row)
 
+        // Determine which groups pass HAVING first: window functions in the
+        // select list operate over exactly these post-HAVING rows.
+        let pass_gidx: Vec<u64> = []
+        let hg: u64 = 0u64
+        while hg < groups.len() {
+            let pass_h = true
+            if sel.having is .Some(hev2) {
+                let hv2 = eval_agg_expr(eng, sess, hev2, groups[hg], params)
+                pass_h = where_truthy(mut sess, hv2)
+            }
+            if pass_h { pass_gidx.push(hg) }
+            hg = hg + 1u64
+        }
+
+        // Batch-compute window functions over the grouped rows (positions are
+        // indices into pass_gidx order).
+        let win_table_agg: Vec<Vec<Value>> = []
+        let ww: u64 = 0u64
+        while ww < sel.items.len() {
+            let pushed_w = false
+            if sel.items[ww].expr is .Func { name: wname, args: wargs, over: wover, .. } {
+                if wover is .Some(wspec2) {
+                    win_table_agg.push(precompute_window_values_agg(eng, sess, wname, wargs, wspec2, groups.view_of(), pass_gidx.view_of(), params))
+                    pushed_w = true
+                }
+            }
+            if !pushed_w {
+                let empty_wv2: Vec<Value> = []
+                win_table_agg.push(move empty_wv2)
+            }
+            ww = ww + 1u64
+        }
+
         // Evaluate each group
         let gi: u64 = 0u64
-        while gi < groups.len() {
-            let grp = groups[gi]
-            // HAVING check
-            let pass_having = true
-            if sel.having is .Some(hev) {
-                let hv = eval_agg_expr(eng, sess, hev, grp, params)
-                pass_having = where_truthy(mut sess, hv)
-            }
-            if pass_having {
+        while gi < pass_gidx.len() {
+            let grp = groups[pass_gidx[gi]]
+            if true {
                 let out_vals: Vec<Value> = []
                 let out_names: Vec<str> = []
                 let out_quals: Vec<str> = []
@@ -8793,7 +9595,12 @@ priv fn run_select_joined_scoped(
                             ci = ci + 1u64
                         }
                     } else {
-                        let v = eval_agg_expr(eng, sess, sel.items[ii].expr, grp, params)
+                        let is_win_item = sel.items[ii].expr is .Func { over: ov2, .. } && ov2 is .Some(_) && win_table_agg[ii].len() > 0u64
+                        let v: Value = if is_win_item {
+                            win_table_agg[ii][gi].clone()
+                        } else {
+                            eval_agg_expr(eng, sess, sel.items[ii].expr, grp, params)
+                        }
                         let cname = select_item_name(sel.items[ii], ii)
                         out_vals.push(move v)
                         out_names.push(ascii_to_lower(cname))
@@ -8814,6 +9621,27 @@ priv fn run_select_joined_scoped(
     } else {
         // Non-aggregate projection (handles *, t.*, aliases)
         proj_cols = build_select_headers(sel.items, shape_row)
+
+        // Window functions are batch-computed once per query (partitions hashed
+        // and merge-sorted in O(N log N)) instead of re-partitioning and
+        // insertion-sorting per row — the difference between milliseconds and
+        // tens of seconds on multi-thousand-row result sets.
+        let win_table: Vec<Vec<Value>> = []
+        let wi: u64 = 0u64
+        while wi < sel.items.len() {
+            let pushed_wv = false
+            if sel.items[wi].expr is .Func { name, args, over, .. } {
+                if over is .Some(wspec) {
+                    win_table.push(precompute_window_values(eng, sess, name, args, wspec, filtered.view_of(), params))
+                    pushed_wv = true
+                }
+            }
+            if !pushed_wv {
+                let empty_wv: Vec<Value> = []
+                win_table.push(move empty_wv)
+            }
+            wi = wi + 1u64
+        }
 
         let ri: u64 = 0u64
         while ri < filtered.len() {
@@ -8844,9 +9672,9 @@ priv fn run_select_joined_scoped(
                     }
                     _ => {
                         let v: Value = match sel.items[ii].expr {
-                            .Func { name, args, over, .. } => {
-                                if over is .Some(wspec) {
-                                    eval_window_func(eng, sess, name, args, wspec, filtered, ri, params)
+                            .Func { over, .. } => {
+                                if over is .Some(_) {
+                                    win_table[ii][ri].clone()
                                 } else {
                                     eval_expr(eng, sess, sel.items[ii].expr, src, params)
                                 }
@@ -11936,6 +12764,23 @@ priv fn is_fast_indexed_single_table_select(
                                     ii = ii + 1u64
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            // ordered range scans over usable secondary indexes are also fast
+            // single-table selects — the exact same usability rule the scan
+            // itself applies, so a declined range never full-scans under the
+            // engine mutex while this check believes otherwise
+            if extract_range_bounds(w, tbl_k, tbl_k, eng, sess, params, false) is .Some(rb2) {
+                if !where_has_col_arith(w) && !const_overflow_scan(w, eng, sess, params) && t.col_index(rb2.col.clone()) is .Some(ci2) {
+                    if range_scan_usable(t.cols[ci2].ty, rb2.lo.clone(), rb2.hi.clone()) {
+                        let ii: u64 = 0u64
+                        while ii < t.indexes.len() {
+                            if t.indexes[ii].def.kind != .Primary && t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci2 {
+                                return true
+                            }
+                            ii = ii + 1u64
                         }
                     }
                 }
