@@ -116,6 +116,28 @@ try {
     ) SELECT COUNT(*) AS n FROM rcte.shadowed`);
   check('db-qualified reference reads physical table not CTE', r8c[0].n === 2, r8c);
 
+  // 8d. failed locking read does not retain row locks
+  await c.query('CREATE TABLE lockt (id INT PRIMARY KEY, v INT)');
+  await c.query('INSERT INTO lockt VALUES (1, 10), (2, 20)');
+  const c2 = await mysql.createConnection({ host: '127.0.0.1', port: PORT, user: 'root', password: 'rootpw', database: 'rcte' });
+  await c2.query('START TRANSACTION');
+  let errL = null;
+  try {
+    await c2.query(`SELECT l.id FROM lockt l JOIN (
+        WITH RECURSIVE bad (a, b) AS (SELECT 1, 2 UNION ALL SELECT a + 1 FROM bad WHERE a < 3) SELECT a FROM bad
+      ) x ON x.a = l.id FOR UPDATE`);
+  } catch (e) { errL = e; }
+  // a concurrent writer must not block on locks the failed statement never took
+  const wt = Date.now();
+  let writeErr = null;
+  try {
+    await c.query('UPDATE lockt SET v = v + 1 WHERE id = 1');
+  } catch (e) { writeErr = e; }
+  const writeMs = Date.now() - wt;
+  await c2.query('ROLLBACK');
+  await c2.end();
+  check('failed FOR UPDATE with malformed recursive CTE retains no row locks', errL && !writeErr && writeMs < 2000, { errL: errL && errL.errno, writeErr: writeErr && writeErr.message, writeMs });
+
   // 9. non-recursive WITH RECURSIVE still works
   const [r9] = await c.query(`WITH RECURSIVE x (a) AS (SELECT 42) SELECT a FROM x`);
   check('non-recursive WITH RECURSIVE passthrough', r9[0].a === 42, r9);

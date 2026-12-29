@@ -8648,6 +8648,19 @@ priv fn run_select_joined_scoped(
         ci = ci + 1u64
     }
 
+    // A recursive-CTE failure latches during materialization — before any row
+    // iteration. Bail out immediately with empty results rather than running
+    // the outer query against partial anchor rows: besides being meaningless
+    // work, a locking read (FOR UPDATE / LOCK IN SHARE MODE) would otherwise
+    // acquire row locks for a statement that is about to fail, blocking other
+    // writers until the transaction ends. The error itself surfaces at the
+    // statement boundary via take_cte_exec_error.
+    if sess.cte_recursion_aborted || sess.cte_column_mismatch {
+        let empty_cols: Vec<ResultCol> = []
+        let empty_rows: Vec<JoinedRow> = []
+        return (move empty_cols, move empty_rows)
+    }
+
     // 2. Build FROM + JOINs
     let working_shaped: ShapedRows = if sel.from is .None {
         let single: Vec<JoinedRow> = [JoinedRow { eval_row: outer_row.clone(), targets: [] }]
