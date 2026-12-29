@@ -431,6 +431,32 @@ try {
     ok('indexed range ordered limit correct');
     await f8.end();
 
+    // ── part 9: review round 5 regressions ──
+    const f9 = await mysql.createConnection(cfg());
+
+    // lossy DOUBLE range bounds must not drop matching BIGINTs: both rows
+    // round to the same double and row semantics match them both
+    const [lr] = await f9.execute('SELECT id FROM bigf WHERE id >= ? AND id <= ? ORDER BY v', [9007199254740991.0, 9007199254740994.0]);
+    assert.ok(lr.length === 2, `lossy double range must match both rows, got ${lr.length}`);
+    ok('lossy double range falls back without dropping rows');
+
+    // exact DOUBLE range bounds stay correct
+    const [xr] = await f9.execute('SELECT id FROM fact WHERE id >= ? AND id <= ? ORDER BY id', [5.0, 7.0]);
+    assert.equal(xr.length, 3);
+    assert.equal(Number(xr[0].id), 5);
+    ok('exact double range probe correct');
+
+    // derived-table point lookup correct (routed to snapshot, not in-mutex)
+    const [dv] = await f9.query('SELECT * FROM (SELECT id FROM fact) d WHERE d.id = 7');
+    assert.equal(dv.length, 1);
+    ok('derived-table point lookup correct');
+
+    // dense non-unique range with ORDER BY LIMIT correct
+    const [dn] = await f9.query('SELECT id FROM fact WHERE grp >= 1 AND grp <= 3 ORDER BY id ASC LIMIT 2');
+    assert.equal(dn.length, 2);
+    ok('dense non-unique range topk correct');
+    await f9.end();
+
     await sh.end();
     await hw.end();
 

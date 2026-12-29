@@ -3085,6 +3085,16 @@ priv fn extract_match_query(w: Expr, eng: Engine, sess: Session, params: [Value]
 }
 
 // Fast indexed lookup when WHERE has simple `col = lit` or `MATCH(...) AGAINST(...)` on a single base table
+// A float may probe an integer index exactly only when it is finite, integral,
+// and strictly inside the exact integer range of a double — the mysql2
+// prepared-statement hot path where JS numbers bind as DOUBLE.
+priv fn float_exact_for_int_probe(v: Value) -> bool {
+    if v is .Float(f) {
+        return f == f && f > -9007199254740992.0 && f < 9007199254740992.0 && f.to_i64().to_f64() == f
+    }
+    true
+}
+
 priv fn try_indexed_scan(
     eng: Engine,
     sess: Session,
@@ -3127,11 +3137,12 @@ priv fn try_indexed_scan(
                         // Anything else (NaN, fractional, or |f| >= 2^53 where
                         // distinct integers round to one double) must fall back
                         // to full evaluation, which uses row comparison semantics.
-                        if val is .Float(fp) && is_int_col_ty {
-                            let exact = fp == fp && fp > -9007199254740992.0 && fp < 9007199254740992.0 && fp.to_i64().to_f64() == fp
-                            if !exact { return .None }
-                        }
-                        if !(is_text_col && is_num_val) {
+                        let float_inexact = is_int_col_ty && !float_exact_for_int_probe(val)
+                        // An unusable equality only skips the equality probe —
+                        // candidates are always re-filtered by the full WHERE
+                        // downstream, so a usable range elsewhere in the same
+                        // predicate may still serve (mirrors the classifier 1:1).
+                        if !(is_text_col && is_num_val) && !float_inexact {
                             let lookup_val = coerce_value(val, t.cols[ci].ty)
                             // an overflow sentinel must never become an index probe key:
                             // the lookup would silently miss every row, hiding the pending
@@ -3158,7 +3169,13 @@ priv fn try_indexed_scan(
             }
         }
         if extract_range_pred(w, tbl_k, tbl_k, eng, sess, params) is .Some((col_name, lo_val, hi_val)) {
-            if Value.as_i64(lo_val) is .Some(lo_i) && Value.as_i64(hi_val) is .Some(hi_i) {
+            // DOUBLE bounds must be finite, integral, and inside 2^53 — i64
+            // truncation of fractional or lossy-range floats can exclude keys
+            // the row comparison would have matched (e.g. negative fractional
+            // upper bounds), and candidates omitted by the probe cannot be
+            // recovered by the downstream filter.
+            let bounds_exact = float_exact_for_int_probe(lo_val) && float_exact_for_int_probe(hi_val)
+            if bounds_exact && Value.as_i64(lo_val) is .Some(lo_i) && Value.as_i64(hi_val) is .Some(hi_i) {
                 let width_u: u64 = if hi_i >= lo_i { hi_i.to_u64() - lo_i.to_u64() } else { 9999u64 }
                 if hi_i >= lo_i && width_u <= 4096u64 {
                     if eng.dbs.get_view(db_k) is .Some(d) {
@@ -4931,12 +4948,19 @@ priv fn try_fast_topk_select(
                                     _ => false,
                                 }
                                 if is_int_tr {
+                                    // Only a unique or primary-key index makes
+                                    // the range probe cheap regardless of data
+                                    // density — a dense non-unique range can
+                                    // match far more rows than a bounded top-k
+                                    // read, so keep top-k for those.
                                     let pk_tr = t.pk_int_col is .Some(pk_c2) && pk_c2 == ci_tr
                                     let idx_tr = false
                                     if !pk_tr {
                                         let yi: u64 = 0u64
                                         while yi < t.indexes.len() {
-                                            if t.indexes[yi].col_idxs.len() == 1u64 && t.indexes[yi].col_idxs[0] == ci_tr { idx_tr = true; break }
+                                            if t.indexes[yi].col_idxs.len() == 1u64 && t.indexes[yi].col_idxs[0] == ci_tr {
+                                                if t.indexes[yi].def.kind is .Unique { idx_tr = true; break }
+                                            }
                                             yi = yi + 1u64
                                         }
                                     }
@@ -11166,6 +11190,10 @@ priv fn is_fast_indexed_single_table_select(
     // outside-mutex pinned snapshot, or a heavy sibling branch scans under the
     // global mutex.
     if sel.union_next is .Some(_) || sel.ctes.len() > 0u64 { return false }
+    // A derived table is not a base-table point lookup: the inner query must
+    // be scanned regardless, so exempting it would run that scan under the
+    // engine mutex and block every other session.
+    if sel.from is .Some(.Subquery { .. }) { return false }
     // alias-qualified predicates (orders AS o WHERE o.id = 42) must keep the
     // fast in-mutex probe too — missing them pins the table and clones its
     // indexes under the global mutex for no reason
@@ -11193,9 +11221,7 @@ priv fn is_fast_indexed_single_table_select(
                         _ => false,
                     }
                     // exact-range integral floats probe exactly; other floats decline
-                    let float_inexact = if eq_val is .Float(fp) && eq_int_col {
-                        !(fp == fp && fp > -9007199254740992.0 && fp < 9007199254740992.0 && fp.to_i64().to_f64() == fp)
-                    } else { false }
+                    let float_inexact = eq_int_col && !float_exact_for_int_probe(eq_val)
                     let eq_usable = !(eq_text_col && eq_num_val) && !float_inexact
                     if eq_usable {
                         if t.pk_int_col is .Some(pk_ci) && pk_ci == ci { return true }
@@ -11213,7 +11239,8 @@ priv fn is_fast_indexed_single_table_select(
                 }
             }
             if extract_range_pred(w, tbl_k, tbl_k, eng, sess, params) is .Some((col_rg, lo_v, hi_v)) {
-                if Value.as_i64(lo_v) is .Some(lo_i) && Value.as_i64(hi_v) is .Some(hi_i) {
+                let rg_exact = float_exact_for_int_probe(lo_v) && float_exact_for_int_probe(hi_v)
+                if rg_exact && Value.as_i64(lo_v) is .Some(lo_i) && Value.as_i64(hi_v) is .Some(hi_i) {
                     if hi_i >= lo_i && (hi_i.to_u64() - lo_i.to_u64()) <= 4096u64 {
                         if t.col_index(ascii_to_lower(col_rg)) is .Some(ci) {
                             let is_int_col = match t.cols[ci].ty {
