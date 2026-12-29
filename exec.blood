@@ -5624,7 +5624,7 @@ priv fn try_fast_join_group_probe(
             if item_kind[pj3] == 0u64 {
                 let aix = item_aux[pj3]
                 let (akind, acol) = jaggs[aix]
-                let fspec = FastAggSpec { kind: akind, col_idx: if acol == 1_844_674_407_370_000_000u64 { .None } else { .Some(acol) }, arg_expr: .None, item_ix: pj3 }
+                let fspec = FastAggSpec { kind: akind, col_idx: if acol == 1_844_674_407_370_000_000u64 { .None } else { .Some(acol) }, arg_expr: .None, arg_src: .None, distinct: false, item_ix: pj3 }
                 vals_out.push(fast_agg_result(fspec, gstates[gi2][aix]))
             } else if item_kind[pj3] == 1u64 {
                 let gpos = item_aux[pj3]
