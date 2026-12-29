@@ -3278,6 +3278,110 @@ priv fn collect_range_bounds(e: Expr, eff: str, strict: bool, eng: Engine, sess:
     }
 }
 
+// True when an integer-column probe/range bound float is exact: finite,
+// integral, and strictly inside +/-2^53. Beyond that several BIGINTs round to
+// the same double and coercion produces a wrong key.
+priv fn float_exact_for_int_probe(f: f64) -> bool {
+    std.f64.is_finite(f) && f == std.f64.trunc(f) && f > -9007199254740992.0 && f < 9007199254740992.0
+}
+
+// Single shared usability rule for the ordered btree range scan — used by
+// both try_indexed_scan_eff and is_fast_indexed_single_table_select so a
+// declined range never scans under Mutex<Engine> while the fast-path check
+// believes otherwise. Declines:
+//  - float/double columns (text-encoded keys are not order-preserving)
+//  - blob columns (keys sort by length before content, Value.cmp by content)
+//  - wide decimals whose scale-6 normalization can overflow into the tag-6
+//    text fallback (which sorts after ordinary decimals)
+//  - numeric bounds on text-ish/JSON columns (Value.cmp compares numeric
+//    text numerically; text keys cannot represent that ordering)
+//  - .Float bounds on integer columns unless exact (finite, integral, <2^53)
+priv fn range_scan_usable(ty: ColType, lo: Option<Value>, hi: Option<Value>) -> bool {
+    let base_ok = match ty {
+        .Float | .Double | .Blob => false,
+        _ => true,
+    }
+    if !base_ok { return false }
+    if ty is .Decimal { prec, scale } {
+        if scale < 6u8 && prec.to_i64() - scale.to_i64() + 6 > 18 {
+            return false
+        }
+    }
+    let int_col = match ty {
+        .TinyInt | .SmallInt | .Int | .BigInt => true,
+        _ => false,
+    }
+    if int_col {
+        if lo is .Some(lv) {
+            if lv is .Float(lf) && !float_exact_for_int_probe(lf) { return false }
+        }
+        if hi is .Some(hv) {
+            if hv is .Float(hf) && !float_exact_for_int_probe(hf) { return false }
+        }
+    }
+    let texty = match ty {
+        .Varchar | .Text | .Enum | .Json | .Date | .DateTime | .Timestamp => true,
+        _ => false,
+    }
+    if texty {
+        if lo is .Some(lv2) {
+            if lv2 is .Int(_) || lv2 is .Dec(_) || lv2 is .Float(_) { return false }
+        }
+        if hi is .Some(hv2) {
+            if hv2 is .Int(_) || hv2 is .Dec(_) || hv2 is .Float(_) { return false }
+        }
+    }
+    true
+}
+
+// Range writes must not skip predicate overflow: rows the range scan never
+// visits would have evaluated earlier WHERE conjuncts in the exact scan, and
+// column arithmetic in those conjuncts can overflow into error 1690. Any
+// column-referencing arithmetic in the WHERE declines the range scan.
+priv fn where_has_col_arith(e: Expr) -> bool {
+    match e {
+        .Binary { op, left, right } => {
+            if op == .Add || op == .Sub || op == .Mul || op == .Div || op == .IntDiv || op == .Mod {
+                if !is_const_expr(e) { return true }
+            }
+            where_has_col_arith(left) || where_has_col_arith(right)
+        }
+        .Unary { expr, .. } => where_has_col_arith(expr),
+        .Between { expr, lo, hi, .. } => where_has_col_arith(expr) || where_has_col_arith(lo) || where_has_col_arith(hi),
+        .IsNull { expr, .. } => where_has_col_arith(expr),
+        .Func { args, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                if where_has_col_arith(args[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(opx) && where_has_col_arith(opx) { return true }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if where_has_col_arith(branches[i].cond) || where_has_col_arith(branches[i].then_expr) { return true }
+                i = i + 1u64
+            }
+            if else_expr is .Some(el) && where_has_col_arith(el) { return true }
+            false
+        }
+        .InList { expr, list, .. } => {
+            if where_has_col_arith(expr) { return true }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if where_has_col_arith(list[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Like { expr, pattern, .. } => where_has_col_arith(expr) || where_has_col_arith(pattern),
+        .Cast { expr, .. } | .Interval { expr, .. } => where_has_col_arith(expr),
+        _ => false,
+    }
+}
+
 // scan_eff is the effective alias range predicates may be qualified with;
 // physical-table qualification only binds when the factor is not aliased —
 // once aliased, that qualifier either is invalid SQL or names a correlated
@@ -3563,44 +3667,12 @@ priv fn try_indexed_scan_eff(
                 if eng.dbs.get_view(db_k) is .Some(d) {
                     if d.tables.get_view(tbl_k) is .Some(t) {
                         if t.col_index(rb.col.clone()) is .Some(ci) {
-                            // key bytes are not order-preserving for every
-                            // type/value combination — decline those to the exact scan:
-                            //  - float/double: text-encoded keys
-                            //  - blob: keys sort by length before content, Value.cmp by content
-                            //  - wide decimals: values beyond scale-6 i64 normalization fall
-                            //    back to tag-6 text keys which sort after all ordinary decimals
-                            let scan_type_ok = match t.cols[ci].ty {
-                                .Float | .Double | .Blob => false,
-                                _ => true,
-                            }
-                            if t.cols[ci].ty is .Decimal { prec, scale } {
-                                // worst-case rescale-to-6 magnitude is 10^(prec-scale+6);
-                                // once that can exceed i64 the fallback text encoding
-                                // breaks range ordering, so only narrow decimals scan
-                                if scale < 6u8 && prec.to_i64() - scale.to_i64() + 6 > 18 {
-                                    scan_type_ok = false
-                                }
-                            }
-                            // a numeric bound on a text-ish column compares numerically
-                            // under Value.cmp (numeric text like '100' matches range 9..x)
-                            // but encodes as text — the btree scan cannot represent that
-                            if scan_type_ok {
-                                let texty = match t.cols[ci].ty {
-                                    .Varchar | .Text | .Enum | .Date | .DateTime | .Timestamp => true,
-                                    _ => false,
-                                }
-                                if texty {
-                                    let numeric_bound = false
-                                    if rb.lo is .Some(lv2) {
-                                        if lv2 is .Int(_) || lv2 is .Dec(_) || lv2 is .Float(_) { numeric_bound = true }
-                                    }
-                                    if rb.hi is .Some(hv2) {
-                                        if hv2 is .Int(_) || hv2 is .Dec(_) || hv2 is .Float(_) { numeric_bound = true }
-                                    }
-                                    if numeric_bound { scan_type_ok = false }
-                                }
-                            }
-                            if scan_type_ok {
+                            // shared usability rule: not-order-preserving key
+                            // types, wide decimals, numeric-on-text/JSON bounds,
+                            // and lossy float-on-int bounds all decline to the
+                            // exact scan path
+                            if where_has_col_arith(w) { return .None }
+                            if range_scan_usable(t.cols[ci].ty, rb.lo.clone(), rb.hi.clone()) {
                                 let idx_pos: u64 = 18446744073709551615u64
                                 let ii: u64 = 0u64
                                 while ii < t.indexes.len() {
@@ -12649,15 +12721,13 @@ priv fn is_fast_indexed_single_table_select(
                     }
                 }
             }
-            // ordered range scans over non-float secondary indexes are also fast
-            // single-table selects: they probe the live btree inside the mutex
+            // ordered range scans over usable secondary indexes are also fast
+            // single-table selects — the exact same usability rule the scan
+            // itself applies, so a declined range never full-scans under the
+            // engine mutex while this check believes otherwise
             if extract_range_bounds(w, tbl_k, tbl_k, eng, sess, params, false) is .Some(rb2) {
-                if t.col_index(rb2.col.clone()) is .Some(ci2) {
-                    let is_float_col2 = match t.cols[ci2].ty {
-                        .Float | .Double => true,
-                        _ => false,
-                    }
-                    if !is_float_col2 {
+                if !where_has_col_arith(w) && t.col_index(rb2.col.clone()) is .Some(ci2) {
+                    if range_scan_usable(t.cols[ci2].ty, rb2.lo.clone(), rb2.hi.clone()) {
                         let ii: u64 = 0u64
                         while ii < t.indexes.len() {
                             if t.indexes[ii].def.kind != .Primary && t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci2 {
