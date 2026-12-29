@@ -818,6 +818,9 @@ pub fn execute_stmt(
                             .AddColumn(cdef) => {
                                 let ck = ascii_to_lower(cdef.name)
                                 if !t.col_map.contains(ck) {
+                                    if cdef.check_expr is .Some(ce) {
+                                        t.checks.push(ce.clone())
+                                    }
                                     let idx = t.cols.len()
                                     t.col_map.insert(ck, idx)
                                     t.cols.push(cdef.clone())
@@ -846,6 +849,9 @@ pub fn execute_stmt(
                             }
                             .AddForeignKey(fk) => {
                                 t.foreign_keys.push(fk.clone())
+                            }
+                            .AddCheck(cexpr) => {
+                                t.checks.push(cexpr.clone())
                             }
                             .RenameTable(new_name) => {
                                 rename_to = ascii_to_lower(new_name)
@@ -7729,11 +7735,10 @@ priv fn exec_insert(
             if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
             return .Err { code: dec_code, sqlstate: "22003", msg: dec_msg }
         }
-        let cck = check_constraints_error(eng, sess, tcols, t_checks.view_of(), full_vals.view_of(), params)
-        if !cck.is_empty() {
+        if check_constraints_error(eng, sess, tcols, t_checks.view_of(), full_vals.view_of(), params) is .Some((cck_code, cck)) {
             while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
             if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
-            return .Err { code: 3819u16, sqlstate: "HY000", msg: cck }
+            return .Err { code: cck_code, sqlstate: if cck_code == 1690u16 { "22003" } else { "HY000" }, msg: cck }
         }
         if before_trigger_error(eng, db_k, tbl_k, .Insert, tcols, full_vals) is .Some((trg_code, trg_state, trg_msg)) {
             while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
@@ -7823,11 +7828,10 @@ priv fn exec_insert(
                     if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
                     return .Err { code: dec_code, sqlstate: "22003", msg: dec_msg }
                 }
-                let occk = check_constraints_error(eng, sess, tcols, t_checks.view_of(), updated.view_of(), params)
-                if !occk.is_empty() {
+                if check_constraints_error(eng, sess, tcols, t_checks.view_of(), updated.view_of(), params) is .Some((occk_code, occk)) {
                     while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
                     if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
-                    return .Err { code: 3819u16, sqlstate: "HY000", msg: occk }
+                    return .Err { code: occk_code, sqlstate: if occk_code == 1690u16 { "22003" } else { "HY000" }, msg: occk }
                 }
                 let oi: u64 = 0u64
                 while oi < on_dup.len {
@@ -8029,8 +8033,8 @@ priv fn check_constraints_error(
     checks: [Expr],
     vals: [Value],
     params: [Value],
-) -> str needs { std.sys.Clock } {
-    if checks.len() == 0u64 { return "" }
+) -> Option<(u16, str)> needs { std.sys.Clock } {
+    if checks.len() == 0u64 { return .None }
     let cnames: Vec<str> = []
     let qnames: Vec<str> = []
     let ci: u64 = 0u64
@@ -8046,12 +8050,17 @@ priv fn check_constraints_error(
     let ki: u64 = 0u64
     while ki < checks.len() {
         let cv = eval_expr(eng, sess, checks[ki], er, params)
+        // arithmetic overflow inside a CHECK must surface as error 1690 rather
+        // than silently passing via the truthy overflow sentinel
+        if cv is .Dec(cd) && Decimal.is_overflow(cd) {
+            return .Some((1690u16, "BIGINT value is out of range in check constraint"))
+        }
         if !Value.is_null(cv) && !Value.is_truthy(cv) {
-            return "Check constraint #${ki + 1u64} is violated"
+            return .Some((3819u16, "Check constraint #${ki + 1u64} is violated"))
         }
         ki = ki + 1u64
     }
-    ""
+    .None
 }
 
 // True when two row images share any primary/unique key value (exact index-key equality).
@@ -8547,11 +8556,10 @@ priv fn exec_update(
                 if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
                 return .Err { code: dec_code, sqlstate: "22003", msg: dec_msg }
             }
-            let ucck = check_constraints_error(eng, sess, tcols, upd_checks.view_of(), new_vals.view_of(), params)
-            if !ucck.is_empty() {
+            if check_constraints_error(eng, sess, tcols, upd_checks.view_of(), new_vals.view_of(), params) is .Some((ucck_code, ucck)) {
                 while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
                 if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
-                return .Err { code: 3819u16, sqlstate: "HY000", msg: ucck }
+                return .Err { code: ucck_code, sqlstate: if ucck_code == 1690u16 { "22003" } else { "HY000" }, msg: ucck }
             }
             if before_trigger_error(eng, db_k, tbl_k, .Update, tcols, new_vals) is .Some((trg_code, trg_state, trg_msg)) {
                 while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
@@ -11019,5 +11027,28 @@ test "explain output shape and access types" {
             assert rows.len() == 1u64
             assert rows[0][9] == .Text("No tables used")
         } else { assert false }
+    }
+}
+
+test "alter add check, column-level check, overflow in check expressions" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_check_alter", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        // ALTER TABLE ... ADD CHECK is enforced, not silently dropped
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ac (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "ALTER TABLE ac ADD CHECK (v < 100)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ac VALUES (1, 50)", []) is .Ok { .. }
+        let bad = execute_sql(mut eng, mut sa, "INSERT INTO ac VALUES (2, 150)", [])
+        assert bad is .Err { code: 3819u16, .. }
+        // ALTER TABLE ... ADD COLUMN with a column-level CHECK wires the constraint
+        assert execute_sql(mut eng, mut sa, "ALTER TABLE ac ADD COLUMN w INT CHECK (w >= 0)", []) is .Ok { .. }
+        let bad2 = execute_sql(mut eng, mut sa, "INSERT INTO ac VALUES (3, 10, -1)", [])
+        assert bad2 is .Err { code: 3819u16, .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ac VALUES (4, 10, 5)", []) is .Ok { .. }
+        // arithmetic overflow inside a CHECK surfaces as 1690, never a silent pass
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ov (id INT PRIMARY KEY, x BIGINT, CHECK (x + 1 > 0))", []) is .Ok { .. }
+        let ovf = execute_sql(mut eng, mut sa, "INSERT INTO ov VALUES (1, 9223372036854775807)", [])
+        assert ovf is .Err { code: 1690u16, .. }
     }
 }

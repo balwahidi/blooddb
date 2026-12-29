@@ -1007,6 +1007,7 @@ priv fn Parser.parse_alter_stmt(mut p: Parser) -> Stmt fails { ParseError } {
                 p.parse_table_element(mut dummy_cols, mut idxs, mut fks, mut dummy_checks)?
                 for idx in idxs { ops.push(.AddIndex(idx.clone())) }
                 for fk in fks { ops.push(.AddForeignKey(fk.clone())) }
+                for ck in dummy_checks { ops.push(.AddCheck(ck.clone())) }
             } else {
                 let _ = p.eat_kw("COLUMN")
                 let _ = p.eat_if_not_exists()

@@ -241,6 +241,7 @@ pub enum AlterOp {
     AddIndex(IndexDef),
     DropIndex(str),
     AddForeignKey(ForeignKeyDef),
+    AddCheck(Expr),
     DropForeignKey(str),
     RenameTable(str),
     Noop,

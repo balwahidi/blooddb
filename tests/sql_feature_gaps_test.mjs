@@ -183,6 +183,17 @@ async function run() {
       database: 'feat', connectionLimit: 2,
     });
     try {
+      // CHECK constraints survive checkpoint+restart (schema DDL is replayed as SQL text)
+      await assert.rejects(pool2.query('INSERT INTO ckw VALUES (20, -1, 100)'), /heck constraint/i);
+      // ALTER ADD CHECK + column-level CHECK via ALTER
+      await pool2.query('CREATE TABLE acw (id INT PRIMARY KEY, v INT)');
+      await pool2.query('ALTER TABLE acw ADD CHECK (v < 100)');
+      await assert.rejects(pool2.query('INSERT INTO acw VALUES (1, 150)'), /heck constraint/i);
+      await pool2.query('ALTER TABLE acw ADD COLUMN w INT CHECK (w >= 0)');
+      await assert.rejects(pool2.query('INSERT INTO acw VALUES (2, 10, -1)'), /heck constraint/i);
+      await pool2.query('INSERT INTO acw VALUES (3, 10, 5)');
+      ok('CHECK survives restart; ALTER ADD CHECK enforced');
+
       const [rr] = await pool2.query('SELECT v FROM rn_restarted');
       assert.equal(rr.length, 1);
       assert.equal(Number(rr[0].v), 42);
