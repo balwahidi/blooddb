@@ -12882,10 +12882,14 @@ test "outside-mutex snapshot observes cancellation and age expiry via release_se
         assert eng.page_store.retained_bytes == 0u64
 
         // 2. Age expiry observed cooperatively in exec_select_on_snapshot AND in release_select_snapshot_checked.
+        // Age expiry is memory-pressure gated: it activates only while retained
+        // version bytes exist, so a write must first copy-on-write under the pin.
         eng.page_store.policy.max_snapshot_age_ms = 1u64
         let p2_res = try_pin_select_snapshot(mut eng, sr, sel, [], t0)
         let p2_opt = match move p2_res { .Ok(o) => o, .Err(_) => { assert false; return } }
         let snap2 = match move p2_opt { .Some(sp) => sp, .None => { assert false; return } }
+        assert execute_sql(mut eng, mut sw, "UPDATE t SET n = 998 WHERE id = 2", []) is .Ok { .. }
+        assert eng.page_store.retained_bytes > 0u64
         // Cooperative mid-flight deadline check aborts with 1021 when deadline is in the past.
         snap2.snap_eng.snap_deadline_ns = 1u64
         let r2 = exec_select_on_snapshot(mut snap2, mut sr, sel, [])

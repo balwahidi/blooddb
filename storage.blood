@@ -607,6 +607,53 @@ pub fn Table.insert_row_direct(mut t: Table, mut ps: PageStore, move vals: Vec<V
     row_id
 }
 
+
+priv fn key_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn col_key_bytes(vals: [Value], ci: u64) -> Vec<u8> {
+    if ci < vals.len {
+        return encode_index_key_compact(vals[ci..ci + 1u64])
+    }
+    encode_index_key_compact([.Null])
+}
+
+// True when an UPDATE replacing old_vals with new_vals changes any indexed key
+// content (integer PK, any secondary index key, or any fulltext-indexed column).
+// When false every index entry stays byte-identical, so the shared frozen index
+// bundle pinned readers use is still exact and write_gen must NOT bump:
+// otherwise every hot-row UPDATE of unindexed columns forces all concurrent
+// pinned readers to discard and re-clone the entire index bundle.
+pub fn Table.update_affects_indexes(t: Table, old_vals: [Value], new_vals: [Value]) -> bool {
+    if t.pk_int_col is .Some(pk_ci) {
+        if !key_bytes_eq(col_key_bytes(old_vals, pk_ci), col_key_bytes(new_vals, pk_ci)) {
+            return true
+        }
+    }
+    let ii: u64 = 0u64
+    while ii < t.indexes.len() {
+        if !key_bytes_eq(encode_row_index_key(old_vals, t.indexes[ii].col_idxs.view_of()), encode_row_index_key(new_vals, t.indexes[ii].col_idxs.view_of())) {
+            return true
+        }
+        ii = ii + 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < t.fulltext.len() {
+        if !key_bytes_eq(encode_row_index_key(old_vals, t.fulltext[fi].col_idxs.view_of()), encode_row_index_key(new_vals, t.fulltext[fi].col_idxs.view_of())) {
+            return true
+        }
+        fi = fi + 1u64
+    }
+    false
+}
+
 pub fn Table.update_row_direct(mut t: Table, mut ps: PageStore, row_id: u64, move new_vals: Vec<Value>) {
     let old_slot = match ps.read_slot(t.page_table_id, row_id) {
         .Some(s) => s,
@@ -614,8 +661,10 @@ pub fn Table.update_row_direct(mut t: Table, mut ps: PageStore, row_id: u64, mov
     }
     if !old_slot.alive { return }
     let new_vals = repack_values_exact(move new_vals)
-    t.index_row_remove(row_id, old_slot.vals.view_of())
-    t.index_row_add(row_id, new_vals.view_of())
+    if t.update_affects_indexes(old_slot.vals.view_of(), new_vals.view_of()) {
+        t.index_row_remove(row_id, old_slot.vals.view_of())
+        t.index_row_add(row_id, new_vals.view_of())
+    }
     ps.write_slot_committed(t.page_table_id, row_id, RowSlot { alive: true, vals: move new_vals }, 0u64)
 }
 
@@ -1475,6 +1524,19 @@ test "storage row update delete and slot reuse preserve indexes" {
     assert tbl.lookup_by_col(1u64, .Int(8)) is .Some(ids8) && ids8.len() == 1u64 && ids8[0] == r0
     let s0 = ps.read_slot(tbl.page_table_id, r0)
     assert s0 is .Some(rs0) && rs0.vals[2] == .Text("alpha2")
+
+    // Updating only the unindexed name column leaves every index entry
+    // byte-identical, so write_gen must not bump: pinned readers keep sharing
+    // the exact same frozen index bundle instead of re-cloning per UPDATE.
+    let g0 = tbl.write_gen
+    tbl.update_row_direct(mut ps, r0, [.Int(1), .Int(8), .Text("alpha2-renamed")])
+    assert tbl.write_gen == g0
+    assert tbl.lookup_by_col(1u64, .Int(8)) is .Some(ids8b) && ids8b.len() == 1u64 && ids8b[0] == r0
+    // Updating the indexed grp column must maintain the index and bump write_gen.
+    tbl.update_row_direct(mut ps, r0, [.Int(1), .Int(11), .Text("alpha2-renamed")])
+    assert tbl.write_gen > g0
+    assert tbl.lookup_by_col(1u64, .Int(8)) is .Some(ids8c) && ids8c.len() == 0u64
+    assert tbl.lookup_by_col(1u64, .Int(11)) is .Some(ids11) && ids11.len() == 1u64 && ids11[0] == r0
 
     tbl.delete_row_direct(mut ps, r1)
     assert !ps.is_slot_alive(tbl.page_table_id, r1)
