@@ -3854,6 +3854,57 @@ priv fn fast_order_rows_cmp(ar: JoinedRow, br: JoinedRow, order_keys: [FastOrder
     Ordering.Equal
 }
 
+// Insertion sort over a row-index permutation — comparison-order-sensitive but
+// exactly matching the generic path's ordering behavior even when Value.cmp is
+// non-transitive across mixed text/numeric keys.
+priv fn fast_order_insertion_perm(rows: [JoinedRow], order_keys: [FastOrderKey]) -> Vec<u64> {
+    let n = rows.len
+    let idx: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        idx.push(i)
+        i = i + 1u64
+    }
+    let s: u64 = 1u64
+    while s < n {
+        let j = s
+        while j > 0u64 {
+            if fast_order_rows_cmp(rows[idx[j - 1u64]], rows[idx[j]], order_keys) == Ordering.Greater {
+                let tmp = idx[j - 1u64]
+                idx[j - 1u64] = idx[j]
+                idx[j] = move tmp
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        s = s + 1u64
+    }
+    idx
+}
+
+// Merge sort (and heap selection generally) requires a transitive comparator;
+// Value.cmp is non-transitive when one sort column mixes numeric and text
+// type classes across rows. Homogeneous columns merge-sort safely.
+priv fn fast_order_keys_homogeneous(rows: [JoinedRow], order_keys: [FastOrderKey]) -> bool {
+    let masks: Vec<u64> = []
+    let z: u64 = 0u64
+    while z < order_keys.len { masks.push(0u64); z = z + 1u64 }
+    let i: u64 = 0u64
+    while i < rows.len {
+        let ki: u64 = 0u64
+        while ki < order_keys.len {
+            let m = sort_key_class_mask(rows[i].eval_row.vals[order_keys[ki].out_col])
+            if m == 4u64 { return false }
+            masks[ki] = masks[ki] | m
+            if masks[ki] == 3u64 { return false }
+            ki = ki + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 // Stable bottom-up merge sort over a row-index permutation: O(G log G) for
 // any group count and input order, tie-stable like the insertion sort it
 // replaces, and cheap on memory (two index vectors).
@@ -5579,11 +5630,9 @@ priv fn try_fast_group_select(
                                             match spec.kind {
                                                 .CountCol => {
                                                     if spec.distinct {
-                                                        let folded: Vec<Value> = [match v {
-                                                            .Text(ts) => .Text(ascii_to_lower(ts)),
-                                                            other => other.clone(),
-                                                        }]
-                                                        let dk = encode_all_vals_key(folded)
+                                                        // exact byte-for-byte parity with the generic
+                                                        // COUNT(DISTINCT) path: no case folding
+                                                        let dk = encode_all_vals_key([v.clone()])
                                                         if !accs[gidx].states[ai].distinct_seen.contains(dk) {
                                                             accs[gidx].states[ai].distinct_seen.insert(dk, 1u8)
                                                             accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
@@ -5692,7 +5741,11 @@ priv fn try_fast_group_select(
                     if eng.is_snapshot_aborted() {
                         return .Some((cols, []))
                     }
-                    let perm = fast_order_sort_rows(out.view_of(), plan.order_keys.view_of())
+                    let perm = if fast_order_keys_homogeneous(out.view_of(), plan.order_keys.view_of()) {
+                        fast_order_sort_rows(out.view_of(), plan.order_keys.view_of())
+                    } else {
+                        fast_order_insertion_perm(out.view_of(), plan.order_keys.view_of())
+                    }
                     let sorted: Vec<JoinedRow> = []
                     let pi2: u64 = 0u64
                     while pi2 < perm.len() {
