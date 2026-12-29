@@ -1676,9 +1676,11 @@ function viewSqlConsole(ws, defaultDb, initialSql) {
                 `<tr>${r.columns
                   .map((c) => {
                     const v = row[c];
-                    return v === null || v === undefined
-                      ? '<td><span class="pill pill-null">NULL</span></td>'
-                      : `<td class="mono">${escHtml(v)}</td>`;
+                    if (v === null || v === undefined) {
+                      return '<td><span class="pill pill-null">NULL</span></td>';
+                    }
+                    const text = formatCellPreview(v);
+                    return `<td class="mono" title="${escHtml(text)}">${escHtml(text)}</td>`;
                   })
                   .join('')}</tr>`,
             )

@@ -349,8 +349,8 @@ export function createAdminServer(options = {}) {
     if (trustProxy) {
       const xff = req.headers['x-forwarded-for'];
       if (typeof xff === 'string' && xff.trim()) {
-        const first = xff.split(',')[0].trim();
-        if (first) return first;
+        const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+        if (parts.length > 0) return parts[parts.length - 1];
       }
     }
     return peer;
@@ -1288,11 +1288,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const port = Number(process.env.ADMIN_PORT || 8088);
   const allowInsecureHttp = process.env.ADMIN_ALLOW_INSECURE_HTTP === '1';
   const trustProxy = process.env.ADMIN_TRUST_PROXY === '1';
-  if (!isLoopbackHost(host) && !allowInsecureHttp && !trustProxy) {
+  if (!isLoopbackHost(host) && !allowInsecureHttp) {
     console.error(
       `Refusing to bind plaintext HTTP admin panel on non-loopback host "${host}". ` +
-        'Expose BloodDB Admin behind an HTTPS reverse proxy (ADMIN_TRUST_PROXY=1), SSH tunnel on 127.0.0.1, ' +
-        'or explicitly opt in with ADMIN_ALLOW_INSECURE_HTTP=1.',
+        'Bind on 127.0.0.1 behind a local HTTPS reverse proxy or SSH tunnel, ' +
+        'or explicitly opt in to plaintext network transport with ADMIN_ALLOW_INSECURE_HTTP=1.',
     );
     process.exit(1);
   }

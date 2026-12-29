@@ -522,6 +522,16 @@ try {
       });
       statuses.push(r.status);
     }
+    // Spoofing a leftmost XFF entry must NOT bypass the rightmost proxy-appended IP bucket
+    const spoofed = await fetch(`http://127.0.0.1:${tPort}/api/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-BloodDB-Admin': '1',
+        'X-Forwarded-For': '198.51.100.99, 203.0.113.10',
+      },
+      body: JSON.stringify({ user: DB_USER, password: 'bad' }),
+    });
     const otherClient = await fetch(`http://127.0.0.1:${tPort}/api/login`, {
       method: 'POST',
       headers: {
@@ -545,10 +555,10 @@ try {
       ),
     );
     const burst429 = burst.filter((s) => s === 429).length;
-    check('Login throttling: 429 after limit, separate trusted-proxy IPs, and in-flight cap',
+    check('Login throttling: 429 after limit, rightmost XFF anti-spoof, separate IPs, and in-flight cap',
       statuses[0] === 401 && statuses[1] === 401 && statuses[2] === 401 && statuses[3] === 429 &&
-      otherClient.status === 200 && burst429 >= 2,
-      `seq=${JSON.stringify(statuses)} other=${otherClient.status} burst=${JSON.stringify(burst)}`,
+      spoofed.status === 429 && otherClient.status === 200 && burst429 >= 2,
+      `seq=${JSON.stringify(statuses)} spoof=${spoofed.status} other=${otherClient.status} burst=${JSON.stringify(burst)}`,
     );
   } finally {
     await throttleServer.closeAll();
