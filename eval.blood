@@ -737,6 +737,9 @@ priv fn repeat_str(s: str, n: u64) -> str {
 
 priv fn pad_str(s: str, width: u64, pad: str, left: bool) -> str {
     if pad.is_empty() { return s.clone() }
+    // cap total output at 1 MiB (same bound as repeat_str) so a huge width
+    // cannot exhaust server memory
+    let width = if width > 1048576u64 { 1048576u64 } else { width }
     if s.len() >= width { return s[0u64..width].clone() }
     let need = width - s.len()
     let fill = ""
@@ -1510,7 +1513,9 @@ pub fn eval_scalar_func(
                         let (ay, am, ad, ah, ai, as_) = dt_parts(a)
                         let (by, bm, bd, bh, bi, bs) = dt_parts(b)
                         let months = (by - ay) * 12 + bm.to_i64() - am.to_i64()
-                        let adjust = if bd < ad { 1 } else { 0 }
+                        // positive diff: an incomplete trailing month does not count;
+                        // negative diff mirrors the same rule in the other direction
+                        let adjust = if months < 0 { if bd > ad { 0 - 1 } else { 0 } } else { if bd < ad { 1 } else { 0 } }
                         let whole_months = months - adjust
                         if unit == "MONTH" { return .Int(whole_months) }
                         if unit == "QUARTER" { return .Int(whole_months / 3) }
@@ -1531,8 +1536,11 @@ pub fn eval_scalar_func(
                         let (yr, mo, dy, hr, mi, sc) = dt_parts(base)
                         let mcount = if unit == "MONTH" { n } else if unit == "QUARTER" { n * 3 } else { n * 12 }
                         let total = (yr * 12 + (mo.to_i64() - 1)) + mcount
-                        let ny = total / 12
-                        let nmo = (total % 12 + 1).to_u64()
+                        let rem = total % 12
+                        let rem_eu = if rem < 0 { rem + 12 } else { rem }
+                        let ny = (total - rem_eu) / 12
+                        if ny < 1 { return .Null }
+                        let nmo = (rem_eu + 1).to_u64()
                         let md = month_days(ny, nmo)
                         let nd = if dy > md { md } else { dy }
                         let mm2 = zpad2(nmo)
@@ -1753,7 +1761,7 @@ pub fn eval_scalar_func(
     }
     if name == "EXP" {
         if args.len >= 1u64 && !Value.is_null(args[0]) {
-            if Value.as_f64(args[0]) is .Some(x) { return .Float(f64_exp(x)) }
+            if Value.as_f64(args[0]) is .Some(x) { return fin_float(f64_exp(x)) }
         }
         return .Null
     }
@@ -1799,9 +1807,9 @@ pub fn eval_scalar_func(
                         let ae = if ei < 0 { 0 - ei } else { ei }
                         let i: i64 = 0
                         while i < ae { acc = acc * b; i = i + 1 }
-                        return .Float(if ei < 0 { 1.0 / acc } else { acc })
+                        return fin_float(if ei < 0 { 1.0 / acc } else { acc })
                     }
-                    return .Float(f64_exp(e * f64_ln(b)))
+                    return fin_float(f64_exp(e * f64_ln(b)))
                 }
             }
         }
@@ -2011,6 +2019,20 @@ test "extended scalar function coverage" {
         assert eval_scalar_func("CONV", [.Text("255"), .Int(10), .Int(16)], s) == .Text("FF")
         // math
         assert eval_scalar_func("SQRT", [.Int(16)], s) == .Float(4.0)
+        // review fixes: finite guards and domain nulls
+        assert eval_scalar_func("EXP", [.Int(800)], s) is .Dec(_)
+        assert eval_scalar_func("LN", [.Int(0)], s) == .Null
+        assert eval_scalar_func("SQRT", [.Int(0 - 4)], s) == .Null
+        assert eval_scalar_func("LOG", [.Int(10), .Int(0 - 5)], s) == .Null
+        // TIMESTAMPADD negative months never traps and clamps correctly
+        assert eval_scalar_func("TIMESTAMPADD", [.Text("MONTH"), .Int(0 - 3), .Text("2026-01-31 00:00:00")], s) == .Text("2025-10-31 00:00:00")
+        assert eval_scalar_func("TIMESTAMPADD", [.Text("YEAR"), .Int(0 - 3000), .Text("2026-01-01 00:00:00")], s) == .Null
+        // negative-direction month diffs mirror the positive rule
+        assert eval_scalar_func("TIMESTAMPDIFF", [.Text("MONTH"), .Text("2026-03-01"), .Text("2026-01-15")], s) == .Int(0 - 1)
+        assert eval_scalar_func("TIMESTAMPDIFF", [.Text("MONTH"), .Text("2026-01-15"), .Text("2026-03-01")], s) == .Int(1)
+        // LPAD/RPAD cap at 1 MiB instead of unbounded allocation
+        let capped = eval_scalar_func("LPAD", [.Text("a"), .Int(1000000000), .Text("x")], s)
+        if capped is .Text(t) { assert t.len() == 1048576u64 } else { assert false }
         assert eval_scalar_func("PI", [], s) == .Float(3.141592653589793)
         assert eval_scalar_func("SIGN", [.Int(-5)], s) == .Int(-1)
         assert eval_scalar_func("SIGN", [.Int(0)], s) == .Int(0)

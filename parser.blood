@@ -290,6 +290,9 @@ priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         let rt = p.parse_db_table()?
         p.expect_kw("TO")?
         let nt = p.parse_db_table()?
+        if !nt.0.is_empty() && ascii_to_lower(nt.0) != ascii_to_lower(rt.0) {
+            fail ParseError { msg: "RENAME TABLE cannot move a table across databases", pos: p.peek().pos }
+        }
         if p.peek().kind == .Comma {
             fail ParseError { msg: "multi-pair RENAME TABLE is not supported; issue one RENAME per statement", pos: p.peek().pos }
         }

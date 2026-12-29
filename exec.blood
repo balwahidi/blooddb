@@ -792,7 +792,21 @@ pub fn execute_stmt(
                         }
                     }
                     let rename_to = tbl_k.clone()
-                    let rename_taken = false
+                    let rename_raw = name.clone()
+                    // preflight rename target BEFORE mutating the table so a
+                    // failed rename leaves multi-op ALTERs atomic
+                    let pf: u64 = 0u64
+                    while pf < ops.len() {
+                        if ops[pf] is .RenameTable(pf_name) {
+                            let pf_k = ascii_to_lower(pf_name)
+                            if pf_k != tbl_k && d.tables.contains(pf_k) {
+                                d.tables.insert(tbl_k, move t)
+                                eng.dbs.insert(target_db.clone(), move d)
+                                return .Err { code: 1050u16, sqlstate: "42S01", msg: "Table '${pf_name}' already exists" }
+                            }
+                        }
+                        pf = pf + 1u64
+                    }
                     let oi: u64 = 0u64
                     while oi < ops.len() {
                         match ops[oi] {
@@ -830,18 +844,14 @@ pub fn execute_stmt(
                             }
                             .RenameTable(new_name) => {
                                 rename_to = ascii_to_lower(new_name)
-                                rename_taken = rename_taken || d.tables.contains(rename_to) && rename_to != tbl_k
+                                rename_raw = new_name.clone()
                             }
                             _ => {}
                         }
                         oi = oi + 1u64
                     }
-                    if rename_taken {
-                        // target name already exists — abort the rename but keep
-                        // the table intact under its original key
-                        d.tables.insert(tbl_k, move t)
-                        eng.dbs.insert(target_db.clone(), move d)
-                        return .Err { code: 1050u16, sqlstate: "42S01", msg: "Table already exists" }
+                    if rename_to != tbl_k {
+                        t.name = rename_raw.clone()
                     }
                     d.tables.insert(rename_to, move t)
                     found = true
@@ -5975,68 +5985,84 @@ priv fn run_select_joined_scoped(
     }
 
     // 7. UNION / INTERSECT / EXCEPT (ALL or DISTINCT)
-    if sel.union_next is .Some(next_sel) {
-        let (_, next_rows) = run_select_joined_scoped(eng, mut sess, next_sel, outer_row, clone_cte_map(cte_map), params)
-        if sel.union_op == SetOp.Union {
-            let ni: u64 = 0u64
-            while ni < next_rows.len() {
-                proj_rows.push(next_rows[ni].clone())
-                ni = ni + 1u64
-            }
-            if !sel.union_all {
-                let seen: Set<Vec<u8>> = Set.new()
-                let dedup: Vec<JoinedRow> = []
+    // Set-op chains evaluate left-to-right ((a op1 b) op2 c): the linked
+    // union_next spine is flattened iteratively, with each right operand
+    // evaluated bare (its own chain links are consumed by later iterations).
+    if sel.union_next is .Some(_) {
+        let cur_op = sel.union_op
+        let cur_all = sel.union_all
+        let link = sel.union_next.clone()
+        while link is .Some(node) {
+            let bare = node.clone()
+            let next_link = bare.union_next.clone()
+            let next_op = bare.union_op
+            let next_all = bare.union_all
+            bare.union_next = .None
+            let (_, next_rows) = run_select_joined_scoped(eng, mut sess, bare, outer_row, clone_cte_map(cte_map), params)
+            if cur_op == SetOp.Union {
+                let ni: u64 = 0u64
+                while ni < next_rows.len() {
+                    proj_rows.push(next_rows[ni].clone())
+                    ni = ni + 1u64
+                }
+                if !cur_all {
+                    let seen: Set<Vec<u8>> = Set.new()
+                    let dedup: Vec<JoinedRow> = []
+                    let i: u64 = 0u64
+                    while i < proj_rows.len() {
+                        let k = encode_all_vals_key(proj_rows[i].eval_row.vals)
+                        if seen.insert(move k) { dedup.push(proj_rows[i].clone()) }
+                        i = i + 1u64
+                    }
+                    proj_rows = dedup
+                }
+            } else {
+                // INTERSECT / EXCEPT: count the right side once, then scan the left.
+                let right_counts: Map<Vec<u8>, u64> = Map.new()
+                let ri: u64 = 0u64
+                while ri < next_rows.len() {
+                    let rk = encode_all_vals_key(next_rows[ri].eval_row.vals)
+                    if right_counts.lookup(rk) is .Some(c) {
+                        let _ = right_counts.insert(move rk, c + 1u64)
+                    } else {
+                        let _ = right_counts.insert(move rk, 1u64)
+                    }
+                    ri = ri + 1u64
+                }
+                let out: Vec<JoinedRow> = []
+                let seen_left: Set<Vec<u8>> = Set.new()
                 let i: u64 = 0u64
                 while i < proj_rows.len() {
                     let k = encode_all_vals_key(proj_rows[i].eval_row.vals)
-                    if seen.insert(move k) { dedup.push(proj_rows[i].clone()) }
+                    let rcount = if right_counts.lookup(k) is .Some(c) { c } else { 0u64 }
+                    if cur_op == SetOp.Intersect {
+                        if rcount > 0u64 {
+                            if cur_all {
+                                out.push(proj_rows[i].clone())
+                                let _ = right_counts.insert(move k, rcount - 1u64)
+                            } else if seen_left.insert(encode_all_vals_key(proj_rows[i].eval_row.vals)) {
+                                out.push(proj_rows[i].clone())
+                            }
+                        }
+                    } else {
+                        // EXCEPT
+                        if cur_all {
+                            if rcount > 0u64 {
+                                let _ = right_counts.insert(move k, rcount - 1u64)
+                            } else {
+                                out.push(proj_rows[i].clone())
+                            }
+                        } else if rcount == 0u64 && seen_left.insert(encode_all_vals_key(proj_rows[i].eval_row.vals)) {
+                            out.push(proj_rows[i].clone())
+                        }
+                    }
                     i = i + 1u64
                 }
-                proj_rows = dedup
+                proj_rows = out
             }
-        } else {
-            // INTERSECT / EXCEPT: count the right side once, then scan the left.
-            let right_counts: Map<Vec<u8>, u64> = Map.new()
-            let ri: u64 = 0u64
-            while ri < next_rows.len() {
-                let rk = encode_all_vals_key(next_rows[ri].eval_row.vals)
-                if right_counts.lookup(rk) is .Some(c) {
-                    let _ = right_counts.insert(move rk, c + 1u64)
-                } else {
-                    let _ = right_counts.insert(move rk, 1u64)
-                }
-                ri = ri + 1u64
-            }
-            let out: Vec<JoinedRow> = []
-            let seen_left: Set<Vec<u8>> = Set.new()
-            let i: u64 = 0u64
-            while i < proj_rows.len() {
-                let k = encode_all_vals_key(proj_rows[i].eval_row.vals)
-                let rcount = if right_counts.lookup(k) is .Some(c) { c } else { 0u64 }
-                if sel.union_op == SetOp.Intersect {
-                    if rcount > 0u64 {
-                        if sel.union_all {
-                            out.push(proj_rows[i].clone())
-                            let _ = right_counts.insert(move k, rcount - 1u64)
-                        } else if seen_left.insert(encode_all_vals_key(proj_rows[i].eval_row.vals)) {
-                            out.push(proj_rows[i].clone())
-                        }
-                    }
-                } else {
-                    // EXCEPT
-                    if sel.union_all {
-                        if rcount > 0u64 {
-                            let _ = right_counts.insert(move k, rcount - 1u64)
-                        } else {
-                            out.push(proj_rows[i].clone())
-                        }
-                    } else if rcount == 0u64 && seen_left.insert(encode_all_vals_key(proj_rows[i].eval_row.vals)) {
-                        out.push(proj_rows[i].clone())
-                    }
-                }
-                i = i + 1u64
-            }
-            proj_rows = out
+            cur_op = next_op
+            cur_all = next_all
+            link = next_link
         }
     }
 
@@ -10691,6 +10717,26 @@ test "rename table, intersect/except set operations, timestamp units end to end"
         let rnf = execute_sql(mut eng, mut sa, "SELECT v FROM rn_final", [])
         assert rnf is .Rows { rows, .. } && rows.len() == 1u64
         assert execute_sql(mut eng, mut sa, "INSERT INTO rn_new VALUES (3, 30)", []) is .Err { .. }
+        // rename updates the stored table name (information_schema / snapshots read t.name)
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE rn_meta (id INT PRIMARY KEY)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "RENAME TABLE rn_meta TO rn_meta2", []) is .Ok { .. }
+        let isq = execute_sql(mut eng, mut sa, "SELECT table_name FROM information_schema.tables WHERE table_name = 'rn_meta2'", [])
+        if isq is .Rows { rows, .. } { assert rows.len() == 1u64 } else { assert false }
+        // cross-database rename is rejected
+        assert execute_sql(mut eng, mut sa, "CREATE DATABASE rn_other", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "RENAME TABLE rn_meta2 TO rn_other.sneaky", []) is .Err { .. }
+        // multi-op ALTER stays atomic when the rename target is taken
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE rn_taken (id INT PRIMARY KEY)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "ALTER TABLE rn_meta2 ADD COLUMN extra INT, RENAME TO rn_taken", []) is .Err { .. }
+        let atom = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'rn_meta2' AND column_name = 'extra'", [])
+        if atom is .Rows { rows, .. } { assert rows[0][0] == .Int(0) } else { assert false }
+        // set-op chains are left-associative: (1 EXCEPT 1) EXCEPT 1 = empty
+        let la = execute_sql(mut eng, mut sa, "SELECT 1 AS x EXCEPT SELECT 1 EXCEPT SELECT 1", [])
+        if la is .Rows { rows, .. } { assert rows.len() == 0u64 } else { assert false }
+        let la2 = execute_sql(mut eng, mut sa, "SELECT 1 AS x UNION SELECT 2 EXCEPT SELECT 2", [])
+        if la2 is .Rows { rows, .. } {
+            assert rows.len() == 1u64 && rows[0][0] == .Int(1)
+        } else { assert false }
 
         // INTERSECT / EXCEPT distinct + all
         assert execute_sql(mut eng, mut sa, "CREATE TABLE so_a (x INT)", []) is .Ok { .. }

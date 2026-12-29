@@ -147,9 +147,47 @@ async function run() {
     assert.equal(una.length, 10);
     ok('UNION/UNION ALL regression');
 
+    // 6. Rename survives checkpoint + restart under the new name
+    await pool.query('CREATE TABLE rn_restart (id INT PRIMARY KEY, v INT)');
+    await pool.query('INSERT INTO rn_restart VALUES (1, 42)');
+    await pool.query('RENAME TABLE rn_restart TO rn_restarted');
+    await pool.query('CHECKPOINT');
+    await pool.end();
+    srv.proc.kill('SIGKILL');
+    await new Promise((r) => setTimeout(r, 300));
+    const srv2 = await startServer();
+    const pool2 = mysql.createPool({
+      host: '127.0.0.1', port: PORT, user: TEST_USER, password: TEST_PASSWORD,
+      database: 'feat', connectionLimit: 2,
+    });
+    try {
+      const [rr] = await pool2.query('SELECT v FROM rn_restarted');
+      assert.equal(rr.length, 1);
+      assert.equal(Number(rr[0].v), 42);
+      await assert.rejects(pool2.query('INSERT INTO rn_restart VALUES (2, 1)'), /doesn't exist|Table/i);
+      ok('renamed table survives checkpoint + restart under its new name');
+
+      // 7. Review-fix edge cases over the wire
+      // EXP overflow surfaces as a clean out-of-range error (never corrupt wire bytes)
+      await assert.rejects(pool2.query('SELECT EXP(800)'), /out of range|DECIMAL/i);
+      const [edge] = await pool2.query('SELECT LN(0) ln0, SQRT(-4) sq, LOG(10, -5) lg');
+      assert.equal(edge[0].ln0, null);
+      assert.equal(edge[0].sq, null);
+      assert.equal(edge[0].lg, null);
+      const [tm] = await pool2.query("SELECT TIMESTAMPDIFF(MONTH, '2026-03-01', '2026-01-15') neg, TIMESTAMPADD(MONTH, -3, '2026-01-31 00:00:00') tadd");
+      assert.equal(Number(tm[0].neg), -1);
+      assert.equal(String(tm[0].tadd), '2025-10-31 00:00:00');
+      const [la] = await pool2.query('SELECT 1 AS x EXCEPT SELECT 1 EXCEPT SELECT 1');
+      assert.equal(la.length, 0);
+      await assert.rejects(pool2.query('RENAME TABLE rn_restarted TO otherdb.nope').catch((e) => { throw e; }), /./);
+      ok('finite guards, negative month arithmetic, left-assoc chains, cross-db rename rejection');
+    } finally {
+      await pool2.end();
+      srv2.proc.kill('SIGKILL');
+    }
+
     console.log(`ALL PASS (${passed} groups)`);
   } finally {
-    await pool.end();
     srv.proc.kill('SIGKILL');
   }
 }
