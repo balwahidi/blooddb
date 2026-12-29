@@ -357,9 +357,9 @@ priv fn strs_contains(hay: [str], needle: str) -> bool {
 // columns are validated at runtime by exec_join when both sides are non-empty.
 priv fn validate_expr_using(eng: Engine, sess: Session, e: Expr, ctes: [str]) -> Option<str> needs { std.sys.Clock } {
     match e {
-        .InSubquery { query, .. } => validate_select_using(eng, sess, query, ctes),
-        .Exists { query, .. } => validate_select_using(eng, sess, query, ctes),
-        .Subquery(sub) => validate_select_using(eng, sess, sub, ctes),
+        .InSubquery { query, .. } => validate_select_using(eng, sess, query, []),
+        .Exists { query, .. } => validate_select_using(eng, sess, query, []),
+        .Subquery(sub) => validate_select_using(eng, sess, sub, []),
         .Binary { left, right, .. } => {
             if validate_expr_using(eng, sess, left, ctes) is .Some(m) { return .Some(m) }
             validate_expr_using(eng, sess, right, ctes)
