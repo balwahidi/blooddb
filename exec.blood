@@ -3334,6 +3334,45 @@ priv fn range_scan_usable(ty: ColType, lo: Option<Value>, hi: Option<Value>) -> 
     true
 }
 
+priv fn expr_subtree_has_col(e: Expr) -> bool {
+    match e {
+        .Col { .. } => true,
+        .Subquery(_) | .Exists { .. } | .InSubquery { .. } => true,
+        .Binary { left, right, .. } => expr_subtree_has_col(left) || expr_subtree_has_col(right),
+        .Unary { expr, .. } | .IsNull { expr, .. } | .Cast { expr, .. } | .Interval { expr, .. } => expr_subtree_has_col(expr),
+        .Between { expr, lo, hi, .. } => expr_subtree_has_col(expr) || expr_subtree_has_col(lo) || expr_subtree_has_col(hi),
+        .InList { expr, list, .. } => {
+            if expr_subtree_has_col(expr) { return true }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if expr_subtree_has_col(list[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Like { expr, pattern, .. } => expr_subtree_has_col(expr) || expr_subtree_has_col(pattern),
+        .Func { args, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                if expr_subtree_has_col(args[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(opx) && expr_subtree_has_col(opx) { return true }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if expr_subtree_has_col(branches[i].cond) || expr_subtree_has_col(branches[i].then_expr) { return true }
+                i = i + 1u64
+            }
+            if else_expr is .Some(el) && expr_subtree_has_col(el) { return true }
+            false
+        }
+        _ => false,
+    }
+}
+
 // Range writes must not skip predicate overflow: rows the range scan never
 // visits would have evaluated earlier WHERE conjuncts in the exact scan, and
 // column arithmetic in those conjuncts can overflow into error 1690. Any
@@ -3342,7 +3381,7 @@ priv fn where_has_col_arith(e: Expr) -> bool {
     match e {
         .Binary { op, left, right } => {
             if op == .Add || op == .Sub || op == .Mul || op == .Div || op == .IntDiv || op == .Mod {
-                if !is_const_expr(e) { return true }
+                if expr_subtree_has_col(e) { return true }
             }
             where_has_col_arith(left) || where_has_col_arith(right)
         }
@@ -3722,6 +3761,10 @@ priv fn try_indexed_scan_eff(
                         }
                     }
                 }
+                // a range predicate was extracted but the ordered scan declined:
+                // bail out entirely instead of falling through to the MATCH
+                // fulltext block, whose candidates would miss range-only rows
+                return .None
             }
         }
         if !rr_pin && !tx_touches_table(sess.tx, db_k, tbl_k) && extract_match_query(w, eng, sess, params) is .Some(q_text) {
