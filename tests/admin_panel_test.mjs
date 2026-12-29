@@ -520,6 +520,9 @@ try {
       hasExplicitTxControl(['EXECUTE p']) === true &&
       hasExplicitTxControl(['SET STATEMENT max_statement_time = 5 FOR ROLLBACK']) === true &&
       hasExplicitTxControl(['SET STATEMENT max_statement_time = 5 FOR INSERT INTO t VALUES (1)']) === false &&
+      hasExplicitTxControl(['SET STATEMENT max_statement_time=(5)FOR INSERT INTO t VALUES (1)']) === false &&
+      hasExplicitTxControl(['SET STATEMENT max_statement_time=(5)FOR(SELECT 1)']) === false &&
+      hasExplicitTxControl(['SET STATEMENT max_statement_time=(5)FOR ROLLBACK']) === true &&
       hasExplicitTxControl(["SET @label = 'autocommit'"]) === false &&
       hasExplicitTxControl(['SET x = 1, @@SESSION.autocommit = 0']) === true;
   } finally {

@@ -446,10 +446,10 @@ function splitSetStatementFor(cleanStmt) {
     if (ch === '`') { inBacktick = true; continue; }
     if (ch === '(') { depth++; continue; }
     if (ch === ')') { depth = Math.max(0, depth - 1); continue; }
-    if (depth === 0 && /\bFOR\b/i.test(afterHeader.slice(i, i + 4))) {
-      const prev = i === 0 ? ' ' : afterHeader[i - 1];
-      const after = afterHeader[i + 3] || ' ';
-      if (/\s/.test(prev) && /\s/.test(after) && /^FOR$/i.test(afterHeader.slice(i, i + 3))) {
+    if (depth === 0 && /^FOR/i.test(afterHeader.slice(i, i + 3))) {
+      const prev = i === 0 ? '' : afterHeader[i - 1];
+      const after = afterHeader[i + 3] || '';
+      if (!/[A-Za-z0-9_$]/.test(prev) && !/[A-Za-z0-9_$]/.test(after)) {
         return {
           assignments: afterHeader.slice(0, i),
           inner: afterHeader.slice(i + 3).trim(),
