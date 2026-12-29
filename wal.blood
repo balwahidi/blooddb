@@ -1207,13 +1207,7 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
         }
         let row_count = read_u32_le(buf, pos).to_u64()
         pos = pos + 4u64
-        let new_rows: Vec<RowSlot> = Vec.with_capacity(row_count)
         let ri: u64 = 0u64
-        while ri < row_count {
-            new_rows.push(decode_snapshot_row_valid(buf, end, mut pos))
-            ri = ri + 1u64
-        }
-
         let db_k = ascii_to_lower(db_name)
         let tbl_k = ascii_to_lower(table_name)
         if eng.dbs.remove(db_k) is .Some(d) {
@@ -1221,24 +1215,34 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
                 t.truncate(mut eng.page_store)
                 t.free_slots = move free_slots
                 t.auto_inc = auto_inc
-                let ai: u64 = 0u64
-                while ai < new_rows.len() {
-                    if new_rows[ai].alive {
-                        t.index_row_add(ai, new_rows[ai].vals.view_of())
-                        if _auto_col != 0xFFFF_FFFFu32 && _auto_col.to_u64() < new_rows[ai].vals.len() {
-                            if Value.as_i64(new_rows[ai].vals[_auto_col.to_u64()]) is .Some(v) {
-                                if v >= t.auto_inc { t.auto_inc = v + 1 }
+                let page_rows = eng.page_store.tables.view_linear()[t.page_table_id].page_rows
+                while ri < row_count {
+                    let slots: Vec<RowSlot> = Vec.with_capacity(page_rows)
+                    while slots.len() < page_rows && ri < row_count {
+                        let row = decode_snapshot_row_valid(buf, end, mut pos)
+                        if row.alive {
+                            t.index_row_add(ri, row.vals.view_of())
+                            if _auto_col != 0xFFFF_FFFFu32 && _auto_col.to_u64() < row.vals.len() {
+                                if Value.as_i64(row.vals[_auto_col.to_u64()]) is .Some(v) {
+                                    if v >= t.auto_inc { t.auto_inc = v + 1 }
+                                }
                             }
+                            t.live_count = t.live_count + 1u64
                         }
-                        t.live_count = t.live_count + 1u64
+                        slots.push(move row)
+                        ri = ri + 1u64
                     }
-                    eng.page_store.write_slot_committed(t.page_table_id, ai, new_rows[ai], 0u64)
-                    ai = ai + 1u64
+                    eng.page_store.append_restored_page(t.page_table_id, move slots)
                 }
                 d.tables.insert(tbl_k, move t)
                 applied = applied + 1u64
             }
             eng.dbs.insert(db_k, move d)
+        }
+        // If DDL replay did not produce this table, still consume its payload.
+        while ri < row_count {
+            let _ = decode_snapshot_row_valid(buf, end, mut pos)
+            ri = ri + 1u64
         }
         ti = ti + 1u64
     }

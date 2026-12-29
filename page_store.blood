@@ -945,6 +945,29 @@ pub fn PageStore.write_slot(
     .Ok(())
 }
 
+// Recovery owns the empty table exclusively. Install full pages in physical
+// slot order, with a possibly partial final page and zero generations for holes.
+pub fn PageStore.append_restored_page(mut store: PageStore, table_id: u64, move slots: Vec<RowSlot>) {
+    let tp = replace_linear_table(mut store.tables, table_id, dummy_table_pages())
+    let gens: Vec<u64> = Vec.with_capacity(tp.page_rows)
+    let approx_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < slots.len() {
+        approx_bytes = approx_bytes + row_slot_approx_bytes(slots[i])
+        if slots[i].alive {
+            gens.push(store.next_row_gen)
+            store.next_row_gen = store.next_row_gen + 1u64
+        } else {
+            gens.push(0u64)
+        }
+        i = i + 1u64
+    }
+    tp.row_count = tp.row_count + slots.len()
+    tp.pages.push_linear(std.sync.Shared.new(RowPage { slots: move slots, gens, approx_bytes }))
+    let dummy = replace_linear_table(mut store.tables, table_id, move tp)
+    release_page_vec(move dummy.pages)
+}
+
 // Infallible post-WAL apply variant of write_slot: once a commit's WAL frame
 // is durable, apply MUST succeed so rows, indexes, and WAL recovery can never
 // diverge. If retention pressure is hit, reaps retired pages and cancels the
