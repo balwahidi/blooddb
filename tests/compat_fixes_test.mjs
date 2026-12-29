@@ -349,8 +349,12 @@ async function run() {
     await assert.rejects(a.query('WITH x (a) AS (SELECT 1 AS p, 2 AS q) SELECT * FROM x'), (e) => e.errno === 1222);
     ok('CTE column-list length mismatch errors 1222');
 
-    await assert.rejects(a.query('WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<3) SELECT n FROM seq'), (e) => e.errno === 1235);
-    ok('self-recursive CTE rejected explicitly instead of seed-only wrong results');
+    [r] = await a.query('WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<3) SELECT n FROM seq ORDER BY n');
+    assert.equal(r.length, 3);
+    assert.equal(r[0].n, 1);
+    assert.equal(r[1].n, 2);
+    assert.equal(r[2].n, 3);
+    ok('self-recursive CTE executes fixed-point iteration instead of erroring');
 
     [r] = await a.query('WITH RECURSIVE x (n) AS (SELECT 42) SELECT n FROM x');
     assert.equal(r[0].n, 42);
