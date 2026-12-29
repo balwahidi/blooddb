@@ -244,6 +244,7 @@ pub enum AlterOp {
     ModifyColumn { old_name: str, col: ColDef },
     AddIndex(IndexDef),
     DropIndex(str),
+    DropPrimaryKey,
     AddForeignKey(ForeignKeyDef),
     AddCheck(Expr),
     DropForeignKey(str),

@@ -1079,7 +1079,7 @@ priv fn Parser.parse_alter_stmt(mut p: Parser) -> Stmt fails { ParseError } {
                 ops.push(.DropForeignKey(p.parse_ident()?))
             } else if p.eat_kw("PRIMARY") {
                 p.expect_kw("KEY")?
-                ops.push(.DropIndex("PRIMARY"))
+                ops.push(.DropPrimaryKey)
             } else if p.eat_kw("CONSTRAINT") {
                 let _ = p.eat_if_exists()
                 let _ = p.parse_ident()?

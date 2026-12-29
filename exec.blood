@@ -404,6 +404,16 @@ pub fn execute_stmt(
             if target_db.is_empty() {
                 return .Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" }
             }
+            // a guarded no-op leaves the existing table untouched no matter
+            // what the new definition contains: check existence before any
+            // validation so migration reruns never fail with 1280
+            if if_not_exists {
+                if eng.dbs.get_view(target_db.clone()) is .Some(d0) {
+                    if d0.tables.contains(ascii_to_lower(name.clone())) {
+                        return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+                    }
+                }
+            }
             // validate index names before any engine state is touched: an error
             // returned after removal would erase the database/tables from memory
             let bpi: u64 = 0u64
@@ -797,7 +807,7 @@ pub fn execute_stmt(
             let found = false
             if eng.dbs.remove(target_db) is .Some(d) {
                 if d.tables.remove(tbl_k) is .Some(t) {
-                    drop_index_from_table(mut t, dk.clone())
+                    drop_index_from_table(mut t, dk.clone(), false)
                     d.tables.insert(tbl_k, move t)
                     found = true
                 }
@@ -1025,7 +1035,10 @@ pub fn execute_stmt(
                                 }
                             }
                             .DropIndex(di_name) => {
-                                drop_index_from_table(mut t, ascii_to_lower(di_name.clone()))
+                                drop_index_from_table(mut t, ascii_to_lower(di_name.clone()), false)
+                            }
+                            .DropPrimaryKey => {
+                                drop_index_from_table(mut t, "primary", true)
                             }
                             .AddForeignKey(fk) => {
                                 let dup_fk = false
@@ -1740,16 +1753,18 @@ priv fn resolve_db(explicit: str, sess: Session) -> str {
 // since that would silently remove an unrelated uniqueness constraint.
 // Dropping the primary key also clears the integer fast path so duplicate
 // enforcement does not outlive the constraint.
-priv fn drop_index_from_table(mut t: Table, dk: str) {
-    let primary_drop = dk == "primary"
+priv fn drop_index_from_table(mut t: Table, dk: str, pk_syntax: bool) {
+    // DROP PRIMARY KEY drops the real primary key wherever it lives; a named
+    // DROP INDEX never touches the primary key — not even when it is called
+    // PRIMARY — so a generated unique index on a column literally named
+    // `primary` stays reachable through the named path only
+    let primary_drop = pk_syntax
     let dropped_pk_cols: Vec<u64> = []
     let kept: Vec<TableIndex> = []
     let ki2: u64 = 0u64
     while ki2 < t.indexes.len() {
         let idx = t.indexes[ki2]
-        let name_hit = ascii_to_lower(idx.def.name.clone()) == dk
-        // a PRIMARY drop matches only the real primary key; a named drop never
-        // matches the primary key unless it is literally named PRIMARY
+        let name_hit = if primary_drop { true } else { ascii_to_lower(idx.def.name.clone()) == dk }
         let kind_ok = if primary_drop { idx.def.kind == .Primary } else { idx.def.kind != .Primary }
         if name_hit && kind_ok {
             if idx.def.kind == .Primary {
@@ -1785,6 +1800,15 @@ priv fn drop_index_from_table(mut t: Table, dk: str) {
             }
             dc = dc + 1u64
         }
+    }
+    // clear the inline primary-key flag on covered columns so CREATE TABLE
+    // LIKE copies do not rebuild a key the source no longer has
+    let dpc: u64 = 0u64
+    while dpc < dropped_pk_cols.len() {
+        if dropped_pk_cols[dpc] < t.cols.len() {
+            t.cols[dropped_pk_cols[dpc]].primary_key = false
+        }
+        dpc = dpc + 1u64
     }
 }
 
@@ -2493,6 +2517,15 @@ pub fn prepare_ddl_wal(
             if target_db.is_empty() {
                 return .Err(.Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" })
             }
+            let tbl_k = ascii_to_lower(name)
+            // guarded no-op first: an existing table is left alone regardless
+            // of what the new definition would validate to
+            if eng.dbs.get_view(target_db.clone()) is .Some(d) {
+                if d.tables.contains(tbl_k.clone()) {
+                    if if_not_exists { return .Ok(.None) }
+                    return .Err(.Err { code: 1050u16, sqlstate: "42S01", msg: "Table '$name' already exists" })
+                }
+            }
             // reject PRIMARY-named non-primary indexes before the DDL frame is
             // logged: a statement the executor rejects must never reach the WAL
             let bpi: u64 = 0u64
@@ -2501,13 +2534,6 @@ pub fn prepare_ddl_wal(
                     return .Err(.Err { code: 1280u16, sqlstate: "42000", msg: "Incorrect index name 'PRIMARY'" })
                 }
                 bpi = bpi + 1u64
-            }
-            let tbl_k = ascii_to_lower(name)
-            if eng.dbs.get_view(target_db) is .Some(d) {
-                if d.tables.contains(tbl_k) {
-                    if if_not_exists { return .Ok(.None) }
-                    return .Err(.Err { code: 1050u16, sqlstate: "42S01", msg: "Table '$name' already exists" })
-                }
             }
             let frame = wal_encode_ddl_frame(target_db, raw_sql)
             .Ok(.Some(PreparedDdl { db: target_db, sql: raw_sql.clone(), frame: move frame }))

@@ -183,6 +183,38 @@ let uniqAlive = false;
 try { await conn.query('INSERT INTO pcol VALUES (1, 2)'); } catch (e) { uniqAlive = true; }
 chk('unique index on col named primary survives pk drop', uniqAlive);
 
+// named DROP INDEX on a column literally named `primary` drops the generated
+// unique index (not treated as a pk drop) — table has no real primary key
+await conn.query('CREATE TABLE pcol2 (`primary` INT UNIQUE, v INT)');
+await conn.query('INSERT INTO pcol2 VALUES (1, 1)');
+await conn.query('ALTER TABLE pcol2 DROP INDEX `primary`');
+let uniqGone = false;
+try { await conn.query('INSERT INTO pcol2 VALUES (1, 2)'); uniqGone = true; } catch (e) {}
+chk('named drop removes generated unique index on col named primary', uniqGone);
+let [pc2] = await conn.query('SELECT COUNT(*) c FROM pcol2');
+chk('both rows present after unique drop', Number(pc2[0].c) === 2);
+
+// CREATE TABLE LIKE must not revive a dropped primary key
+await conn.query('DROP TABLE IF EXISTS pkcopy');
+await conn.query('CREATE TABLE pkcopy LIKE pkdrop');
+await conn.query('INSERT INTO pkcopy VALUES (1, 1)');
+let copyDupOk = false;
+try { await conn.query('INSERT INTO pkcopy VALUES (1, 2)'); copyDupOk = true; } catch (e) {}
+chk('create-like does not revive dropped pk', copyDupOk);
+
+// CREATE TABLE IF NOT EXISTS on an existing table is a no-op even when the
+// incoming definition carries an invalid PRIMARY-named index
+await conn.query('CREATE TABLE keepme2 (id INT PRIMARY KEY)');
+let reran = true;
+try { await conn.query('CREATE TABLE IF NOT EXISTS keepme2 (id INT PRIMARY KEY, FULLTEXT KEY `PRIMARY` (id))'); } catch (e) { reran = false; }
+chk('guarded create with bad index name is a no-op on existing table', reran);
+
+// the same bad definition on a fresh table is still rejected
+let badNew = false;
+try { await conn.query('CREATE TABLE IF NOT EXISTS brandnew_bad (id INT PRIMARY KEY, FULLTEXT KEY `PRIMARY` (id))'); } catch (e) { badNew = e.errno === 1280; }
+chk('guarded create with bad index name still rejected for new table', badNew);
+
+
 // CAST renders INT not SIGNED in check clauses
 await conn.query('CREATE TABLE castchk (id INT, CONSTRAINT cc CHECK (CAST(id AS INT) > 0))');
 let [ccl] = await conn.query("SELECT CHECK_CLAUSE FROM information_schema.check_constraints WHERE TABLE_NAME='castchk'");
