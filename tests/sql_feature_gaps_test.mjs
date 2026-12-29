@@ -35,6 +35,20 @@ function startServer() {
 let passed = 0;
 function ok(name) { passed++; console.log(`  ok ${passed}: ${name}`); }
 
+function crc32(buf) {
+  if (!crc32.table) {
+    crc32.table = [];
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      crc32.table[n] = c >>> 0;
+    }
+  }
+  let crc = 0xFFFFFFFF;
+  for (let i = 0; i < buf.length; i++) crc = (crc32.table[(crc ^ buf[i]) & 0xFF] ^ (crc >>> 8)) >>> 0;
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
 async function run() {
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
   const srv = await startServer();
@@ -181,8 +195,88 @@ async function run() {
       assert.equal(la.length, 0);
       await assert.rejects(pool2.query('RENAME TABLE rn_restarted TO otherdb.nope').catch((e) => { throw e; }), /./);
       ok('finite guards, negative month arithmetic, left-assoc chains, cross-db rename rejection');
-    } finally {
+      // 7b. Rename serializes against other sessions' pending writes
+      await pool2.query('CREATE TABLE tsr (id INT PRIMARY KEY)');
+      const connA = await pool2.getConnection();
+      const connB = await pool2.getConnection();
+      try {
+        await connA.query('BEGIN');
+        await connA.query('INSERT INTO tsr VALUES (1)');
+        await connB.query('RENAME TABLE tsr TO tsr2');
+        await connA.query('COMMIT');
+        const [tcheck] = await connB.query('SELECT COUNT(*) c FROM tsr2');
+        assert.equal(Number(tcheck[0].c), 1);
+        // single-session rename inside a tx implicitly commits pending writes
+        await connA.query('CREATE TABLE sst (id INT PRIMARY KEY)');
+        await connA.query('BEGIN');
+        await connA.query('INSERT INTO sst VALUES (1)');
+        await connA.query('RENAME TABLE sst TO sst2');
+        await connA.query('COMMIT');
+        const [scheck] = await connA.query('SELECT COUNT(*) c FROM sst2');
+        assert.equal(Number(scheck[0].c), 1);
+        ok('cross-session rename preserves pending writes, single-session rename commits them');
+      } finally {
+        connA.release();
+        connB.release();
+      }
+
+      // 8. Legacy snapshot fixture: rows keyed under the pre-rename name must
+      // survive upgrade recovery (snapshot format v4+ applies renames during
+      // DDL replay; older versions must skip them). Written by the current
+      // binary, then rewritten in place to look exactly like a v3 snapshot
+      // from before rename execution existed: rows under old name, rename in DDL.
+      await pool2.query('CREATE TABLE lega (id INT PRIMARY KEY, v INT)');
+      await pool2.query('INSERT INTO lega VALUES (1, 77)');
+      await pool2.query('RENAME TABLE lega TO legb');
+      await pool2.query('CHECKPOINT');
       await pool2.end();
+      srv2.proc.kill('SIGKILL');
+      await new Promise((r) => setTimeout(r, 300));
+
+      const snapPath = `${DATA_DIR}/snapshot.bdbs`;
+      const snap = fs.readFileSync(snapPath);
+      assert.equal(snap.readUInt16LE(4), 4, 'fixture written as v4');
+      // rows were stored under legb; a legacy snapshot had them under lega
+      // (rename was a no-op when written). Both names are 4 bytes, so the
+      // length-prefixed string can be rewritten in place.
+      const legb = Buffer.from([4, 0, 0, 0, ...Buffer.from('legb')]);
+      const lega = Buffer.from([4, 0, 0, 0, ...Buffer.from('lega')]);
+      let patched = 0;
+      for (let i = 0; i + legb.length <= snap.length; i++) {
+        if (snap.subarray(i, i + legb.length).equals(legb)) {
+          lega.copy(snap, i);
+          patched++;
+        }
+      }
+      assert.ok(patched >= 1, 'row-section table name patched');
+      // downgrade the format version and refresh the trailing crc32c
+      snap.writeUInt16LE(3, 4);
+      const crc = crc32(snap.subarray(0, snap.length - 8));
+      snap.writeBigUInt64LE(BigInt(crc), snap.length - 8);
+      fs.writeFileSync(snapPath, snap);
+      // match the legacy fixture shape: checkpoint covers everything, so the
+      // wal is a header-only empty file (avoids depending on kill timing).
+      const walHeader = Buffer.alloc(8);
+      walHeader.write('BDBH', 0);
+      walHeader.writeUInt16LE(1, 4);
+      fs.writeFileSync(`${DATA_DIR}/wal.bdb`, walHeader);
+      const srv3 = await startServer();
+      const pool3 = mysql.createPool({
+        host: '127.0.0.1', port: PORT, user: TEST_USER, password: TEST_PASSWORD,
+        database: 'feat', connectionLimit: 2,
+      });
+      try {
+        const [lr] = await pool3.query('SELECT v FROM lega');
+        assert.equal(lr.length, 1);
+        assert.equal(Number(lr[0].v), 77);
+        await assert.rejects(pool3.query('INSERT INTO legb VALUES (2, 1)'), /doesn't exist|Table/i);
+        ok('legacy v3 snapshot replay preserves rows under the pre-rename name');
+      } finally {
+        await pool3.end();
+        srv3.proc.kill('SIGKILL');
+      }
+    } finally {
+      await pool2.end().catch(() => {});
       srv2.proc.kill('SIGKILL');
     }
 

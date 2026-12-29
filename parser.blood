@@ -1265,9 +1265,6 @@ priv fn Parser.parse_select_stmt(mut p: Parser) -> SelectStmt fails { ParseError
         let _ = p.eat_kw("MODE")
         lock_mode = .ForShare
     }
-    if wrapped {
-        let _ = p.eat_kind(.RParen)
-    }
     let union_all = false
     let union_next: Option<SelectStmt> = .None
     let union_op = SetOp.Union
@@ -1286,6 +1283,9 @@ priv fn Parser.parse_select_stmt(mut p: Parser) -> SelectStmt fails { ParseError
         else { let _ = p.eat_kw("DISTINCT") }
         union_next = .Some(p.parse_select_stmt()?)
     }
+    if wrapped {
+        let _ = p.eat_kind(.RParen)
+    }
     SelectStmt {
         ctes,
         distinct,
@@ -1302,6 +1302,7 @@ priv fn Parser.parse_select_stmt(mut p: Parser) -> SelectStmt fails { ParseError
         union_all,
         union_next,
         union_op,
+        parenthesized: wrapped,
     }
 }
 

@@ -159,6 +159,7 @@ pub struct SelectStmt {
     pub lock_mode: LockMode,
     pub union_all: bool,
     pub union_op: SetOp,
+    pub parenthesized: bool,
     pub union_next: Option<SelectStmt>,
 }
 

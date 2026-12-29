@@ -106,6 +106,7 @@ priv fn trigger_meta_query(meta: TriggerMeta) -> SelectStmt {
         union_all: false,
         union_next: .None,
         union_op: SetOp.Union,
+        parenthesized: false,
     }
 }
 
@@ -767,6 +768,18 @@ pub fn execute_stmt(
         .AlterTable { db, name, ops } => {
             let target_db = resolve_db(db, sess)
             let tbl_k = ascii_to_lower(name)
+            // MySQL treats DDL as an implicit commit: applying a rename while
+            // the transaction still buffers writes under the old table name
+            // would silently drop them at commit time.
+            let has_rename = false
+            let rn_scan: u64 = 0u64
+            while rn_scan < ops.len() {
+                if ops[rn_scan] is .RenameTable(_) { has_rename = true }
+                rn_scan = rn_scan + 1u64
+            }
+            if has_rename && sess.tx.active {
+                let _ = commit_tx(mut eng, mut sess, log_wal)
+            }
             let found = false
             let now_ns = std.sys.Clock.now()
             if eng.dbs.remove(target_db) is .Some(d) {
@@ -799,7 +812,7 @@ pub fn execute_stmt(
                     while pf < ops.len() {
                         if ops[pf] is .RenameTable(pf_name) {
                             let pf_k = ascii_to_lower(pf_name)
-                            if pf_k != tbl_k && d.tables.contains(pf_k) {
+                            if pf_k != tbl_k && (d.tables.contains(pf_k) || d.views.contains(pf_k)) {
                                 d.tables.insert(tbl_k, move t)
                                 eng.dbs.insert(target_db.clone(), move d)
                                 return .Err { code: 1050u16, sqlstate: "42S01", msg: "Table '${pf_name}' already exists" }
@@ -850,10 +863,35 @@ pub fn execute_stmt(
                         }
                         oi = oi + 1u64
                     }
-                    if rename_to != tbl_k {
+                    let did_rename = rename_to != tbl_k
+                    if did_rename {
                         t.name = rename_raw.clone()
                     }
-                    d.tables.insert(rename_to, move t)
+                    d.tables.insert(rename_to.clone(), move t)
+                    // keep foreign key references consistent: child tables pointing
+                    // at the old parent name must follow the rename, otherwise their
+                    // parent lookups silently skip and accept orphan rows
+                    let fk_keys: Vec<str> = []
+                    for tkey in d.tables.keys_view() {
+                        fk_keys.push(tkey.clone())
+                    }
+                    let fi: u64 = 0u64
+                    while fi < fk_keys.len() {
+                        let other_k = fk_keys[fi].clone()
+                        if other_k != rename_to.clone() {
+                            if d.tables.remove(other_k.clone()) is .Some(ot) {
+                                let oj: u64 = 0u64
+                                while oj < ot.foreign_keys.len() {
+                                    if ascii_to_lower(ot.foreign_keys[oj].ref_table) == tbl_k {
+                                        ot.foreign_keys[oj].ref_table = rename_raw.clone()
+                                    }
+                                    oj = oj + 1u64
+                                }
+                                d.tables.insert(other_k, move ot)
+                            }
+                        }
+                        fi = fi + 1u64
+                    }
                     found = true
                 }
                 eng.dbs.insert(target_db.clone(), move d)
@@ -1501,7 +1539,26 @@ priv fn apply_canonical_ops(mut eng: Engine, canon: [TxOp]) {
     while i < canon.len {
         let op = canon[i]
         if eng.dbs.remove(op.db) is .Some(d) {
-            if d.tables.remove(op.table) is .Some(t) {
+            // Resolve the target table key: normally the op's own table name,
+            // but a concurrent RENAME moves the table object under a new key
+            // while its page table id stays stable. Buffered ops must follow
+            // the rename instead of silently dropping committed writes.
+            let tbl_key = op.table.clone()
+            if !d.tables.contains(tbl_key) && op.table_id != 0u64 {
+                let scan_keys = d.tables.keys_view()
+                let ski: u64 = 0u64
+                while ski < scan_keys.len() {
+                    let cand = scan_keys[ski]
+                    if d.tables.get_view(cand) is .Some(ct) {
+                        if ct.page_table_id == op.table_id {
+                            tbl_key = cand.clone()
+                            break
+                        }
+                    }
+                    ski = ski + 1u64
+                }
+            }
+            if d.tables.remove(tbl_key) is .Some(t) {
                 match op.kind {
                     .Insert => { let _ = t.insert_row_direct(mut eng.page_store, op.vals.clone()) }
                     .Update => { let _ = t.update_row_direct(mut eng.page_store, op.row_id, op.vals.clone()) }
@@ -1511,7 +1568,7 @@ priv fn apply_canonical_ops(mut eng: Engine, canon: [TxOp]) {
                         if nxt > t.auto_inc { t.auto_inc = nxt }
                     }
                 }
-                d.tables.insert(op.table.clone(), move t)
+                d.tables.insert(tbl_key.clone(), move t)
             }
             eng.dbs.insert(op.db.clone(), move d)
         }
@@ -5598,6 +5655,125 @@ priv fn run_select_joined(
     run_select_joined_scoped(eng, mut sess, sel, outer_row, Map.new(), params)
 }
 
+// Combine two projected row multisets under one set operator.
+priv fn combine_set_rows(
+    move left: Vec<JoinedRow>,
+    move right: Vec<JoinedRow>,
+    op: SetOp,
+    all: bool,
+) -> Vec<JoinedRow> {
+    if op == SetOp.Union {
+        let out = left
+        let ni: u64 = 0u64
+        while ni < right.len() {
+            out.push(right[ni].clone())
+            ni = ni + 1u64
+        }
+        if !all {
+            let seen: Set<Vec<u8>> = Set.new()
+            let dedup: Vec<JoinedRow> = []
+            let i: u64 = 0u64
+            while i < out.len() {
+                let k = encode_all_vals_key(out[i].eval_row.vals)
+                if seen.insert(move k) { dedup.push(out[i].clone()) }
+                i = i + 1u64
+            }
+            return dedup
+        }
+        return out
+    }
+    // INTERSECT / EXCEPT: count the right side once, then scan the left.
+    let right_counts: Map<Vec<u8>, u64> = Map.new()
+    let ri: u64 = 0u64
+    while ri < right.len() {
+        let rk = encode_all_vals_key(right[ri].eval_row.vals)
+        if right_counts.lookup(rk) is .Some(c) {
+            let _ = right_counts.insert(move rk, c + 1u64)
+        } else {
+            let _ = right_counts.insert(move rk, 1u64)
+        }
+        ri = ri + 1u64
+    }
+    let out: Vec<JoinedRow> = []
+    let seen_left: Set<Vec<u8>> = Set.new()
+    let i: u64 = 0u64
+    while i < left.len() {
+        let k = encode_all_vals_key(left[i].eval_row.vals)
+        let rcount = if right_counts.lookup(k) is .Some(c) { c } else { 0u64 }
+        if op == SetOp.Intersect {
+            if rcount > 0u64 {
+                if all {
+                    out.push(left[i].clone())
+                    let _ = right_counts.insert(move k, rcount - 1u64)
+                } else if seen_left.insert(encode_all_vals_key(left[i].eval_row.vals)) {
+                    out.push(left[i].clone())
+                }
+            }
+        } else {
+            // EXCEPT
+            if all {
+                if rcount > 0u64 {
+                    let _ = right_counts.insert(move k, rcount - 1u64)
+                } else {
+                    out.push(left[i].clone())
+                }
+            } else if rcount == 0u64 && seen_left.insert(encode_all_vals_key(left[i].eval_row.vals)) {
+                out.push(left[i].clone())
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// Fold a flat operand chain honoring INTERSECT precedence: operands linked by
+// INTERSECT collapse first, then the groups combine left-to-right with
+// UNION/EXCEPT. op_ops[i]/op_alls[i] combine operand i and operand i+1.
+priv fn fold_set_operands(
+    eng: Engine,
+    mut sess: Session,
+    move op_rows: Vec<Vec<JoinedRow>>,
+    move op_ops: Vec<SetOp>,
+    move op_alls: Vec<bool>,
+) -> Vec<JoinedRow> needs { std.sys.Clock } {
+    // pass 1: collapse INTERSECT runs into group rows
+    let group_rows: Vec<Vec<JoinedRow>> = []
+    let group_ops: Vec<SetOp> = []
+    let group_alls: Vec<bool> = []
+    let idx: u64 = 0u64
+    let cur: Vec<JoinedRow> = []
+    while idx < op_rows.len() {
+        if idx == 0u64 {
+            cur = std.mem.replace(mut op_rows[0], [])
+        } else {
+            let op = op_ops[idx - 1u64]
+            let all = op_alls[idx - 1u64]
+            if op == SetOp.Intersect {
+                let rhs = std.mem.replace(mut op_rows[idx], [])
+                cur = combine_set_rows(move cur, move rhs, op, all)
+            } else {
+                group_rows.push(move cur)
+                group_ops.push(op)
+                group_alls.push(all)
+                cur = std.mem.replace(mut op_rows[idx], [])
+            }
+        }
+        idx = idx + 1u64
+    }
+    group_rows.push(move cur)
+    // pass 2: combine groups left-to-right
+    let acc = std.mem.replace(mut group_rows[0], [])
+    let gi: u64 = 1u64
+    while gi < group_rows.len() {
+        let op = group_ops[gi - 1u64]
+        let all = group_alls[gi - 1u64]
+        let rhs = std.mem.replace(mut group_rows[gi], [])
+        acc = combine_set_rows(move acc, move rhs, op, all)
+        gi = gi + 1u64
+    }
+    acc
+}
+
 priv fn run_select_joined_scoped(
     eng: Engine,
     mut sess: Session,
@@ -5985,10 +6161,18 @@ priv fn run_select_joined_scoped(
     }
 
     // 7. UNION / INTERSECT / EXCEPT (ALL or DISTINCT)
-    // Set-op chains evaluate left-to-right ((a op1 b) op2 c): the linked
-    // union_next spine is flattened iteratively, with each right operand
-    // evaluated bare (its own chain links are consumed by later iterations).
+    // INTERSECT binds tighter than UNION/EXCEPT (MySQL/MariaDB default), so
+    // the chain folds in two passes: operands linked by INTERSECT collapse
+    // into groups first, then groups combine left-to-right. A parenthesized
+    // right-hand operand is atomic: it is evaluated with its own chain intact
+    // instead of being flattened into the outer expression.
     if sel.union_next is .Some(_) {
+        // combine(left_rows, right_rows, op, all) as a helper is not available;
+        // operands and operators are collected first, then folded by precedence.
+        let op_rows: Vec<Vec<JoinedRow>> = []
+        op_rows.push(move proj_rows)
+        let op_ops: Vec<SetOp> = []
+        let op_alls: Vec<bool> = []
         let cur_op = sel.union_op
         let cur_all = sel.union_all
         let link = sel.union_next.clone()
@@ -5997,73 +6181,23 @@ priv fn run_select_joined_scoped(
             let next_link = bare.union_next.clone()
             let next_op = bare.union_op
             let next_all = bare.union_all
-            bare.union_next = .None
-            let (_, next_rows) = run_select_joined_scoped(eng, mut sess, bare, outer_row, clone_cte_map(cte_map), params)
-            if cur_op == SetOp.Union {
-                let ni: u64 = 0u64
-                while ni < next_rows.len() {
-                    proj_rows.push(next_rows[ni].clone())
-                    ni = ni + 1u64
-                }
-                if !cur_all {
-                    let seen: Set<Vec<u8>> = Set.new()
-                    let dedup: Vec<JoinedRow> = []
-                    let i: u64 = 0u64
-                    while i < proj_rows.len() {
-                        let k = encode_all_vals_key(proj_rows[i].eval_row.vals)
-                        if seen.insert(move k) { dedup.push(proj_rows[i].clone()) }
-                        i = i + 1u64
-                    }
-                    proj_rows = dedup
-                }
+            if bare.parenthesized {
+                // a parenthesized operand is atomic: its inner chain is
+                // evaluated by the recursive call, not flattened here, and
+                // nothing past it belongs to the outer spine.
+                next_link = .None
             } else {
-                // INTERSECT / EXCEPT: count the right side once, then scan the left.
-                let right_counts: Map<Vec<u8>, u64> = Map.new()
-                let ri: u64 = 0u64
-                while ri < next_rows.len() {
-                    let rk = encode_all_vals_key(next_rows[ri].eval_row.vals)
-                    if right_counts.lookup(rk) is .Some(c) {
-                        let _ = right_counts.insert(move rk, c + 1u64)
-                    } else {
-                        let _ = right_counts.insert(move rk, 1u64)
-                    }
-                    ri = ri + 1u64
-                }
-                let out: Vec<JoinedRow> = []
-                let seen_left: Set<Vec<u8>> = Set.new()
-                let i: u64 = 0u64
-                while i < proj_rows.len() {
-                    let k = encode_all_vals_key(proj_rows[i].eval_row.vals)
-                    let rcount = if right_counts.lookup(k) is .Some(c) { c } else { 0u64 }
-                    if cur_op == SetOp.Intersect {
-                        if rcount > 0u64 {
-                            if cur_all {
-                                out.push(proj_rows[i].clone())
-                                let _ = right_counts.insert(move k, rcount - 1u64)
-                            } else if seen_left.insert(encode_all_vals_key(proj_rows[i].eval_row.vals)) {
-                                out.push(proj_rows[i].clone())
-                            }
-                        }
-                    } else {
-                        // EXCEPT
-                        if cur_all {
-                            if rcount > 0u64 {
-                                let _ = right_counts.insert(move k, rcount - 1u64)
-                            } else {
-                                out.push(proj_rows[i].clone())
-                            }
-                        } else if rcount == 0u64 && seen_left.insert(encode_all_vals_key(proj_rows[i].eval_row.vals)) {
-                            out.push(proj_rows[i].clone())
-                        }
-                    }
-                    i = i + 1u64
-                }
-                proj_rows = out
+                bare.union_next = .None
             }
+            let (_, rows2) = run_select_joined_scoped(eng, mut sess, bare, outer_row, clone_cte_map(cte_map), params)
+            op_ops.push(cur_op)
+            op_alls.push(cur_all)
+            op_rows.push(move rows2)
             cur_op = next_op
             cur_all = next_all
             link = next_link
         }
+        proj_rows = fold_set_operands(eng, mut sess, move op_rows, move op_ops, move op_alls)
     }
 
     // 8. LIMIT / OFFSET
@@ -9147,8 +9281,9 @@ test "cte derived star projection keeps columns" {
         let res = execute_sql(mut eng, mut sess, "WITH x AS (SELECT 1 AS a) SELECT * FROM (SELECT a FROM x) t", [])
         if res is .Rows { cols, rows, .. } {
             assert cols.len() == 1u64
-            assert rows.len() == 1u64
-            assert rows[0][0] == .Int(1)
+            let n = rows.len()
+            if n == 1u64 { assert rows[0][0] == .Int(1) }
+            assert n == 1u64
         } else { assert false }
     }
 }
@@ -10737,6 +10872,37 @@ test "rename table, intersect/except set operations, timestamp units end to end"
         if la2 is .Rows { rows, .. } {
             assert rows.len() == 1u64 && rows[0][0] == .Int(1)
         } else { assert false }
+        // INTERSECT binds tighter than UNION: 1 UNION (2 INTERSECT 2) = {1, 2}
+        let prec = execute_sql(mut eng, mut sa, "SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 2 ORDER BY x", [])
+        if prec is .Rows { rows, .. } {
+            assert rows.len() == 2u64 && rows[0][0] == .Int(1) && rows[1][0] == .Int(2)
+        } else { assert false }
+        // explicit parentheses override: 1 EXCEPT (1 EXCEPT 1) = {1}
+        let par = execute_sql(mut eng, mut sa, "SELECT 1 AS x EXCEPT (SELECT 1 EXCEPT SELECT 1)", [])
+        if par is .Rows { rows, .. } {
+            assert rows.len() == 1u64 && rows[0][0] == .Int(1)
+        } else { assert false }
+        // rename inside a transaction implicitly commits pending writes first
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE rtx (id INT PRIMARY KEY)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO rtx VALUES (1)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "RENAME TABLE rtx TO rtx2", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "COMMIT", []) is .Ok { .. }
+        let rrow = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM rtx2", [])
+        if rrow is .Rows { rows, .. } { assert rows[0][0] == .Int(1) } else { assert false }
+        // rename onto a view is rejected
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE rv_base (id INT PRIMARY KEY)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "CREATE VIEW rv_view AS SELECT id FROM rv_base", []) is .Ok { .. }
+        let vr = execute_sql(mut eng, mut sa, "RENAME TABLE rtx2 TO rv_view", [])
+        assert vr is .Err { .. }
+        // rename repoints child foreign keys at the new parent name
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE rparent (id INT PRIMARY KEY)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE rchild (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES rparent(id))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "RENAME TABLE rparent TO rparent2", []) is .Ok { .. }
+        let orph = execute_sql(mut eng, mut sa, "INSERT INTO rchild VALUES (1, 999)", [])
+        assert orph is .Err { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO rparent2 VALUES (7)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO rchild VALUES (2, 7)", []) is .Ok { .. }
 
         // INTERSECT / EXCEPT distinct + all
         assert execute_sql(mut eng, mut sa, "CREATE TABLE so_a (x INT)", []) is .Ok { .. }
@@ -10793,4 +10959,3 @@ test "rename table, intersect/except set operations, timestamp units end to end"
         } else { assert false }
     }
 }
-
