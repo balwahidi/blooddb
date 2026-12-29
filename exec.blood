@@ -3839,6 +3839,65 @@ priv fn fast_agg_result(spec: FastAggSpec, st: FastAggState) -> Value {
     }
 }
 
+priv fn fast_order_rows_cmp(ar: JoinedRow, br: JoinedRow, order_keys: [FastOrderKey]) -> Ordering {
+    let ki: u64 = 0u64
+    while ki < order_keys.len {
+        let ok = order_keys[ki]
+        let c = Value.cmp(ar.eval_row.vals[ok.out_col], br.eval_row.vals[ok.out_col])
+        if c != Ordering.Equal {
+            return if ok.desc {
+                if c == Ordering.Less { Ordering.Greater } else { Ordering.Less }
+            } else { c }
+        }
+        ki = ki + 1u64
+    }
+    Ordering.Equal
+}
+
+// Stable bottom-up merge sort over a row-index permutation: O(G log G) for
+// any group count and input order, tie-stable like the insertion sort it
+// replaces, and cheap on memory (two index vectors).
+priv fn fast_order_sort_rows(rows: [JoinedRow], order_keys: [FastOrderKey]) -> Vec<u64> {
+    let n = rows.len
+    let idx: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        idx.push(i)
+        i = i + 1u64
+    }
+    if n <= 1u64 { return idx }
+    let width: u64 = 1u64
+    while width < n {
+        let scratch = idx.clone()
+        let start: u64 = 0u64
+        while start < n {
+            let mid = if start + width < n { start + width } else { n }
+            let end = if start + 2u64 * width < n { start + 2u64 * width } else { n }
+            let li = start
+            let ri = mid
+            let w = start
+            while w < end {
+                let take_left = if li < mid && ri < end {
+                    fast_order_rows_cmp(rows[scratch[li]], rows[scratch[ri]], order_keys) != Ordering.Greater
+                } else {
+                    li < mid
+                }
+                if take_left {
+                    idx[w] = scratch[li]
+                    li = li + 1u64
+                } else {
+                    idx[w] = scratch[ri]
+                    ri = ri + 1u64
+                }
+                w = w + 1u64
+            }
+            start = start + 2u64 * width
+        }
+        width = width * 2u64
+    }
+    idx
+}
+
 priv fn fast_group_key_match(a: [Value], b: [Value]) -> bool {
     if a.len != b.len { return false }
     // Must agree with the map keys byte-for-byte: group entries are registered
@@ -5627,41 +5686,20 @@ priv fn try_fast_group_select(
                     out.push(JoinedRow { eval_row: er, targets: [] })
                     gi = gi + 1u64
                 }
-                // Post-aggregation ORDER BY on the small G-row output (insertion sort preserves tie stability)
+                // Post-aggregation ORDER BY on the G-row output: stable bottom-up
+                // merge sort, O(G log G) for large expression-key cardinalities
                 if plan.order_keys.len() > 0u64 && out.len() > 1u64 {
-                    let si2: u64 = 1u64
-                    while si2 < out.len() {
-                        if (si2 & 127u64) == 0u64 && eng.is_snapshot_aborted() {
-                            return .Some((cols, []))
-                        }
-                        let j = si2
-                        while j > 0u64 {
-                            let cmp_ord = Ordering.Equal
-                            let ki: u64 = 0u64
-                            while ki < plan.order_keys.len() {
-                                let ok = plan.order_keys[ki]
-                                let a = out[j - 1u64].eval_row.vals[ok.out_col]
-                                let b = out[j].eval_row.vals[ok.out_col]
-                                let c = Value.cmp(a, b)
-                                if c != Ordering.Equal {
-                                    cmp_ord = if ok.desc {
-                                        if c == Ordering.Less { Ordering.Greater } else { Ordering.Less }
-                                    } else { c }
-                                    break
-                                }
-                                ki = ki + 1u64
-                            }
-                            if cmp_ord == Ordering.Greater {
-                                let tmp = out[j - 1u64].clone()
-                                out[j - 1u64] = out[j].clone()
-                                out[j] = move tmp
-                                j = j - 1u64
-                            } else {
-                                break
-                            }
-                        }
-                        si2 = si2 + 1u64
+                    if eng.is_snapshot_aborted() {
+                        return .Some((cols, []))
                     }
+                    let perm = fast_order_sort_rows(out.view_of(), plan.order_keys.view_of())
+                    let sorted: Vec<JoinedRow> = []
+                    let pi2: u64 = 0u64
+                    while pi2 < perm.len() {
+                        sorted.push(out[perm[pi2]].clone())
+                        pi2 = pi2 + 1u64
+                    }
+                    out = move sorted
                 }
                 // Apply OFFSET / LIMIT to the tiny post-aggregation output
                 if plan.offset > 0u64 || plan.limit is .Some(_) {
