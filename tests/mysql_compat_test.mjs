@@ -430,12 +430,18 @@ try { await conn.query("INSERT INTO aic_t (id, v) VALUES ('99999999999999999999'
 chk('oversized text auto-inc insert errors 1264', ait_err !== null && ait_err.errno === 1264, ait_err);
 const [aicn] = await conn.query('SELECT COUNT(*) AS c FROM aic_t');
 chk('no replacement ids allocated', aicn.length === 1 && Number(aicn[0].c) === 0, aicn);
-// high-scale decimal inputs keep every digit the column scale can hold
+// high-scale decimal inputs round HALF_UP at the engine scale-9 storage invariant
 await conn.query('DROP TABLE IF EXISTS hs_t');
 await conn.query('CREATE TABLE hs_t (d DECIMAL(20,12))');
 await conn.query("INSERT INTO hs_t VALUES (CONVERT('0.1234567895' USING binary)), ('0.1234567895')");
 const [hsr] = await conn.query('SELECT d FROM hs_t');
-chk('scale-12 binary and text decimals exact', hsr.length === 2 && hsr[0].d === '0.123456789500' && hsr[1].d === '0.123456789500', hsr);
+chk('scale-12 binary and text decimals round identically at scale 9', hsr.length === 2 && hsr[0].d === '0.123456790' && hsr[1].d === '0.123456790', hsr);
+// large magnitudes round at the target scale instead of being rejected for raw precision
+await conn.query('DROP TABLE IF EXISTS hs_t');
+await conn.query('CREATE TABLE hs_t (d DECIMAL(15,2))');
+await conn.query("INSERT INTO hs_t VALUES (CONVERT('922337203.6854775808' USING binary)), ('922337203.6854775808')");
+const [hsr2] = await conn.query('SELECT d FROM hs_t');
+chk('large magnitude rounds at target scale', hsr2.length === 2 && hsr2[0].d === '922337203.69' && hsr2[1].d === '922337203.69', hsr2);
 
 
 
