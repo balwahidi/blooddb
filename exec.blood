@@ -4738,14 +4738,19 @@ priv fn fast_eval_simple_expr(
             }
             if fast_eval_simple_expr(left, t, tbl_k, alias, vals, sess, params) is .Some(lv) {
                 if fast_eval_simple_expr(right, t, tbl_k, alias, vals, sess, params) is .Some(rv) {
+                    // same IEEE-754 NaN predicate semantics as eval_expr, so
+                    // results never depend on which evaluation path a plan takes
+                    let fast_nan = false
+                    if lv is .Float(fnl) && fnl != fnl { fast_nan = true }
+                    if rv is .Float(fnr) && fnr != fnr { fast_nan = true }
                     match op {
                         .NullSafeEq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(.Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 })) },
-                        .Eq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) }) },
-                        .Neq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) }) },
-                        .Lt => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) }) },
-                        .Le => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) }) },
-                        .Gt => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) }) },
-                        .Ge => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) }) },
+                        .Eq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else if fast_nan { .Int(0) } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) }) },
+                        .Neq => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else if fast_nan { .Int(1) } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) }) },
+                        .Lt => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else if fast_nan { .Int(0) } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) }) },
+                        .Le => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else if fast_nan { .Int(0) } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) }) },
+                        .Gt => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else if fast_nan { .Int(0) } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) }) },
+                        .Ge => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else if fast_nan { .Int(0) } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) }) },
                         .Add | .Sub | .Mul | .Div | .IntDiv | .Mod | .BitAnd | .BitOr | .BitXor => .Some(eval_arith(op, lv, rv)),
                         _ => .None,
                     }
