@@ -410,6 +410,10 @@ chk('text/blob byte comparison both directions', tb.length === 1 && Number(tb[0]
 const [g1] = await conn.query("SELECT GREATEST('a', 'B', CONVERT('x' USING binary)) AS g1, GREATEST(CONVERT('x' USING binary), 'B', 'a') AS g2, LEAST('a', 'B', CONVERT('x' USING binary)) AS l1, LEAST(CONVERT('x' USING binary), 'B', 'a') AS l2");
 const gstr = (v) => Buffer.isBuffer(v) ? 'buf:' + v.toString('binary') : 'txt:' + v;
 chk('greatest/least byte comparison order-independent', g1.length === 1 && gstr(g1[0].g1) === gstr(g1[0].g2) && gstr(g1[0].l1) === gstr(g1[0].l2) && gstr(g1[0].g1).endsWith('x') && gstr(g1[0].l1).endsWith('B'), g1);
+// binary promotion returns bytes: downstream comparison stays case-sensitive
+const [g2b] = await conn.query("SELECT GREATEST('a', 'B', CONVERT('x' USING binary)) = 'X' AS ci_hit, GREATEST('a', 'B', CONVERT('x' USING binary)) = CONVERT('x' USING binary) AS bin_hit");
+chk('binary extrema winner stays case-sensitive bytes', g2b.length === 1 && Number(g2b[0].ci_hit) === 0 && Number(g2b[0].bin_hit) === 1, g2b);
+
 
 
 

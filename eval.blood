@@ -1396,6 +1396,16 @@ pub fn eval_scalar_func(
             }
             i = i + 1u64
         }
+        // Binary-string promotion also fixes the return type: a text winner in
+        // a binary comparison is returned as bytes so downstream comparisons
+        // stay case-sensitive (exact MySQL binary return type).
+        if any_bin && best is .Text(bs) {
+            let wb: [u8] = bs
+            let wv: Vec<u8> = []
+            let wi: u64 = 0u64
+            while wi < wb.len { wv.push(wb[wi]); wi = wi + 1u64 }
+            return .Blob(move wv)
+        }
         return best
     }
     if name == "NOW" || name == "CURRENT_TIMESTAMP" || name == "UTC_TIMESTAMP" || name == "SYSDATE" {
