@@ -372,7 +372,7 @@ priv fn Parser.parse_set_stmt(mut p: Parser) -> Stmt fails { ParseError } {
 priv fn Parser.parse_show_stmt(mut p: Parser) -> Stmt fails { ParseError } {
     p.advance() // SHOW
     let _ = p.eat_kw("FULL")
-    let _ = p.eat_kw("GLOBAL")
+    let is_global = p.eat_kw("GLOBAL")
     let _ = p.eat_kw("SESSION")
     let kind = ascii_to_upper(p.parse_ident()?)
     let target = ""
@@ -397,7 +397,7 @@ priv fn Parser.parse_show_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         }
     }
     while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
-    .Show { kind, target, like_pat }
+    .Show { kind, target, like_pat, global_scope: is_global }
 }
 
 // ─── CREATE / DROP / ALTER ────────────────────────────────────────────────────
