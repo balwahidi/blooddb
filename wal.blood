@@ -696,7 +696,7 @@ priv fn snapshot_encode_capacity(eng: Engine, ddls: [SchemaDdl]) -> u64 {
 priv fn snapshot_checksum(version: u16, data: [u8]) -> u64 {
     if version == SNAP_VERSION_V1 { return fnv1a_64(data) }
     if version == SNAP_VERSION_V2 { return std.hash.crc32c(data).to_u64() }
-    if version == SNAP_VERSION_V3 { return std.hash.crc32c(data).to_u64() }
+    if version == SNAP_VERSION_V3 { return std.hash.crc32(data).to_u64() }
     std.hash.crc32(data).to_u64()
 }
 
@@ -1390,13 +1390,19 @@ priv fn apply_snapshot_file_stream_fd_injected(mut eng: Engine, fd: std.os.Fd, f
         let db = snap_read_str_stream(fd, mut r) ?? { parse_ok = false; "" }
         let sql = snap_read_str_stream(fd, mut r) ?? { parse_ok = false; "" }
         if parse_ok {
-            eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
-            replay_snapshot_ddl(mut eng, mut sess, db, sql)
+            // skipped legacy no-op renames are not retained in schema_ddls, so a
+            // later v4 checkpoint cannot revive and re-execute them
+            if replay_snapshot_ddl(mut eng, mut sess, db.clone(), sql.clone()) {
+                eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
+            }
             applied = applied + 1u64
         }
         di = di + 1u64
     }
 
+    // legacy gating applies only to the snapshot's own DDL section: renames in
+    // the WAL tail were written after upgrade and must replay normally
+    eng.recovery_legacy_renames = false
     let table_count = if parse_ok { snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 } } else { 0u32 }
     let ti: u64 = 0u64
     while parse_ok && ti < table_count.to_u64() {
@@ -1658,7 +1664,7 @@ priv fn validate_snapshot_bytes(buf: [u8]) -> Option<u64> {
     .Some(cpid)
 }
 
-priv fn replay_snapshot_ddl(mut eng: Engine, mut sess: Session, db: str, sql: str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn replay_snapshot_ddl(mut eng: Engine, mut sess: Session, db: str, sql: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     sess.current_db = db.clone()
     if !db.is_empty() { eng.ensure_db(db) }
     let stmt = parse_sql(sql) catch { _ => Stmt.Noop }
@@ -1674,10 +1680,11 @@ priv fn replay_snapshot_ddl(mut eng: Engine, mut sess: Session, db: str, sql: st
                 if ops[oi] is .RenameTable(_) { has_rename = true }
                 oi = oi + 1u64
             }
-            if has_rename { return }
+            if has_rename { return false }
         }
     }
     let _ = execute_stmt(mut eng, mut sess, stmt, sql, [], false)
+    true
 }
 
 priv fn decode_snapshot_row_valid(buf: [u8], end: u64, mut pos: u64) -> RowSlot {
@@ -1712,12 +1719,14 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
     while di < ddl_count {
         let db = decode_str(buf, mut pos) ?? ""
         let sql = decode_str(buf, mut pos) ?? ""
-        eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
-        replay_snapshot_ddl(mut eng, mut sess, db, sql)
+        if replay_snapshot_ddl(mut eng, mut sess, db.clone(), sql.clone()) {
+            eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
+        }
         applied = applied + 1u64
         di = di + 1u64
     }
 
+    eng.recovery_legacy_renames = false
     let table_count = read_u32_le(buf, pos).to_u64()
     pos = pos + 4u64
     let ti: u64 = 0u64
@@ -1787,7 +1796,7 @@ priv fn apply_recovery_record(mut eng: Engine, mut sess: Session, r: WalRecord) 
     match r {
         .Ddl { db, sql } => {
             eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
-            replay_snapshot_ddl(mut eng, mut sess, db, sql)
+            let _ = replay_snapshot_ddl(mut eng, mut sess, db, sql)
         }
         .Commit(ops) => apply_ops_direct(mut eng, ops.view_of()),
     }

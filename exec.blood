@@ -855,6 +855,23 @@ pub fn execute_stmt(
                             }
                             vc2 = vc2 + 1u64
                         }
+                        // CHANGE/MODIFY COLUMN renames columns in the same ALTER:
+                        // validation must evaluate checks against the new names,
+                        // otherwise a reference to the renamed column reads NULL
+                        let vc3: u64 = 0u64
+                        while vc3 < ops.len() {
+                            if ops[vc3] is .ModifyColumn { old_name, col } {
+                                let mok = ascii_to_lower(old_name)
+                                let mi: u64 = 0u64
+                                while mi < val_cols.len() {
+                                    if ascii_to_lower(val_cols[mi].name) == mok {
+                                        val_cols[mi] = col.clone()
+                                    }
+                                    mi = mi + 1u64
+                                }
+                            }
+                            vc3 = vc3 + 1u64
+                        }
                         let rc_chk = eng.page_store.row_count(t.page_table_id)
                         let ri_chk: u64 = 0u64
                         let chk_fail: Option<(u16, str)> = .None
@@ -1515,8 +1532,39 @@ priv fn canonicalize_tx_ops(ops: [TxOp]) -> Vec<TxOp> {
 // when an inserted temp row is deleted within the same committed transaction
 // (so canonicalize_tx_ops elides both row ops). Zero overhead on normal txns that
 // do not delete a temp row.
+// Rewrite each op's table key to the live name when a concurrent RENAME moved
+// the table: the page table id is stable across renames, so preflight conflict
+// detection, WAL encoding, and recovery all see one consistent name.
+priv fn remap_op_table_names(eng: Engine, move ops: Vec<TxOp>) -> Vec<TxOp> {
+    let i: u64 = 0u64
+    while i < ops.len() {
+        if true {
+            if eng.dbs.get_view(ops[i].db) is .Some(d) {
+                if !d.tables.contains(ops[i].table) {
+                    let scan_keys = d.tables.keys_view()
+                    let ski: u64 = 0u64
+                    while ski < scan_keys.len() {
+                        let cand = scan_keys[ski]
+                        if d.tables.get_view(cand) is .Some(ct) {
+                            if ct.page_table_id == ops[i].table_id {
+                                ops[i].table = cand.clone()
+                                break
+                            }
+                        }
+                        ski = ski + 1u64
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    ops
+}
+
 priv fn canonicalize_tx_ops_with_autoinc(eng: Engine, ops: [TxOp]) -> Vec<TxOp> {
-    let out = canonicalize_tx_ops(ops)
+    let pre = canonicalize_tx_ops(ops)
+    let pre = remap_op_table_names(eng, move pre)
+    let out = pre
     let has_temp_del = false
     let i: u64 = 0u64
     while i < ops.len {
@@ -1668,9 +1716,16 @@ priv fn preflight_validate_and_lock(mut eng: Engine, sess: Session) -> Option<Ex
     let lock_keys: Vec<str> = []
     let eff_rows: Map<str, Vec<Value>> = Map.new()
 
+    // resolve table keys through renames first so conflict simulation,
+    // unique-key locking, and duplicate detection all use live names
+    let raw_ops: Vec<TxOp> = []
+    let roi: u64 = 0u64
+    while roi < sess.tx.ops.len() { raw_ops.push(sess.tx.ops[roi].clone()); roi = roi + 1u64 }
+    let remap_ops = remap_op_table_names(eng, move raw_ops)
+
     let oi: u64 = 0u64
-    while oi < sess.tx.ops.len() {
-        let op = sess.tx.ops[oi]
+    while oi < remap_ops.len() {
+        let op = remap_ops[oi]
         let ident = "${op.db}.${op.table}:${op.row_id}"
 
         // 1. For update/delete: determine effective old row image and free its keys.
@@ -1772,7 +1827,7 @@ priv fn apply_canonical_ops(mut eng: Engine, canon: [TxOp]) {
             // while its page table id stays stable. Buffered ops must follow
             // the rename instead of silently dropping committed writes.
             let tbl_key = op.table.clone()
-            if !d.tables.contains(tbl_key) && op.table_id != 0u64 {
+            if !d.tables.contains(tbl_key) {
                 let scan_keys = d.tables.keys_view()
                 let ski: u64 = 0u64
                 while ski < scan_keys.len() {
@@ -11551,6 +11606,16 @@ test "alter add check, column-level check, overflow in check expressions" {
         assert execute_sql(mut eng, mut sa, "INSERT INTO xck VALUES (1, 1, 0)", []) is .Ok { .. }
         let xbad = execute_sql(mut eng, mut sa, "INSERT INTO xck VALUES (2, 1, 1)", [])
         assert xbad is .Err { code: 3819u16, .. }
+        // CHANGE COLUMN rename + ADD CHECK in one ALTER validates against the new name
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE mck (id INT PRIMARY KEY, n INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO mck VALUES (1, -5)", []) is .Ok { .. }
+        let mcres = execute_sql(mut eng, mut sa, "ALTER TABLE mck CHANGE COLUMN n n2 INT, ADD CHECK (n2 >= 0)", [])
+        assert mcres is .Err { code: 3819u16, .. }
+        assert execute_sql(mut eng, mut sa, "DELETE FROM mck", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO mck VALUES (2, 5)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "ALTER TABLE mck CHANGE COLUMN n n2 INT, ADD CHECK (n2 >= 0)", []) is .Ok { .. }
+        let mcpost = execute_sql(mut eng, mut sa, "INSERT INTO mck VALUES (3, -1)", [])
+        assert mcpost is .Err { code: 3819u16, .. }
     }
 }
 
@@ -11602,5 +11667,24 @@ test "lock tables write and read semantics across sessions" {
         // locking a missing table errors
         let missing = execute_sql(mut eng, mut sa, "LOCK TABLES nope WRITE", [])
         assert missing is .Err { code: 1146u16, .. }
+    }
+}
+
+test "cross-session rename preserves committed writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_zxr", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        let sb = Session.new(2u64, "default")
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE wr (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "BEGIN", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO wr VALUES (1, 11)", []) is .Ok { .. }
+        assert sa.tx.ops.len() == 1u64
+        assert execute_sql(mut eng, mut sb, "RENAME TABLE wr TO wr2", []) is .Ok { .. }
+        assert sa.tx.ops[0].table == "wr"
+        let cm = execute_sql(mut eng, mut sa, "COMMIT", [])
+        assert cm is .Ok { .. }
+        let cnt = execute_sql(mut eng, mut sb, "SELECT COUNT(*) FROM wr2", [])
+        if cnt is .Rows { rows, .. } { assert rows[0][0] == .Int(1) } else { assert false }
     }
 }
