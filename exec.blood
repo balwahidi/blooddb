@@ -9866,7 +9866,7 @@ priv fn merge_join_kind_scan(eng: Engine, rows: [JoinedRow], idxs: [u64]) -> i64
 
 priv fn try_hash_join(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     left: [JoinedRow],
     right: [JoinedRow],
     kind: JoinKind,
@@ -9958,7 +9958,7 @@ priv fn try_hash_join(
                     let ii: u64 = 0u64
                     while ii < ids.len() {
                         let merged = merge_joined_rows(left[ids[ii]], right[rj])
-                        if skip_residual || Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                        if skip_residual || where_truthy(mut sess, eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
                             out.push(move merged)
                             matched = true
                         }
@@ -9985,7 +9985,7 @@ priv fn try_hash_join(
                 let ii: u64 = 0u64
                 while ii < ids.len() {
                     let merged = merge_joined_rows(left[li], right[ids[ii]])
-                    if skip_residual || Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                    if skip_residual || where_truthy(mut sess, eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
                         out.push(move merged)
                         matched = true
                     }
@@ -10014,7 +10014,7 @@ priv fn exec_join(
         return cross_join(left, right)
     }
     let on_expr: Expr = if on_opt is .Some(e) { e } else { Expr.Lit(Value.Int(1)) }
-    if try_hash_join(eng, sess, left, right, kind, on_expr, params) is .Some(hj) {
+    if try_hash_join(eng, mut sess, left, right, kind, on_expr, params) is .Some(hj) {
         return hj
     }
     let out: Vec<JoinedRow> = []

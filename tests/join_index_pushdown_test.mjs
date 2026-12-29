@@ -162,6 +162,22 @@ check("const-key LEFT JOIN padding on no kv match", rpad3.length === 1 && rpad3[
   check("zero-hit probe still surfaces overflow 1690", errno === 1690, "errno=" + errno);
 }
 
+
+// regression: correlated EXISTS equijoin overflow surfaces 1690 through the hash join residual
+{
+  await c.query(`CREATE TABLE IF NOT EXISTS ovf_o (n BIGINT)`);
+  await c.query(`DELETE FROM ovf_o`);
+  await c.query(`INSERT INTO ovf_o VALUES (9223372036854775807)`);
+  let errno = 0;
+  try {
+    await c.query(`SELECT o.n FROM ovf_o o WHERE EXISTS (SELECT 1 FROM parent p JOIN child c ON c.parent_id = p.id AND o.n + 1 > 0)`);
+  } catch (e) {
+    errno = e.errno || 0;
+  }
+  check("correlated hash-join residual overflow raises 1690", errno === 1690, "errno=" + errno);
+  await c.query(`DROP TABLE ovf_o`);
+}
+
 // RIGHT JOIN must NOT push down (correctness guard): right join shape still correct
 await c.query(`INSERT INTO child (id, parent_id, item_id, qty) VALUES (99999, 8888, 1, 1)`);
 const [rr] = await c.query(`SELECT a.id aid, c.id cid FROM parent a RIGHT JOIN child c ON c.parent_id = a.id WHERE a.id = 9999 OR c.id = 99999 ORDER BY cid`);
