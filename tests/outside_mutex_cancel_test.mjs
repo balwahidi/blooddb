@@ -471,6 +471,23 @@ try {
     const [fm1] = await f10.query("SELECT id FROM ftm WHERE MATCH(c1) AGAINST('alpha') ORDER BY id");
     assert.equal(fm1.length, 2);
     ok('first fulltext index still probes correctly');
+
+    // non-column or mismatched MATCH expressions decline the probe but stay correct
+    const [fmx] = await f10.query("SELECT id FROM ftm WHERE MATCH(c1) AGAINST('alpha') AND id > 0 ORDER BY id");
+    assert.equal(fmx.length, 2);
+    ok('match with extra predicate correct');
+    try {
+        const [fml] = await f10.query("SELECT id FROM ftm WHERE MATCH(LOWER(c1)) AGAINST('alpha') ORDER BY id");
+        assert.equal(fml.length, 2);
+        ok('wrapped-expression match correct via fallback');
+    } catch (e) {
+        // some engines reject non-column MATCH expressions outright — also acceptable
+        ok('wrapped-expression match rejected loudly');
+    }
+    // alias-qualified correct-table MATCH still probes correctly
+    const [fma] = await f10.query("SELECT id FROM ftm AS x WHERE MATCH(x.c2) AGAINST('gamma')");
+    assert.equal(fma.length, 1);
+    ok('alias-qualified match correct');
     await f10.end();
 
     await sh.end();

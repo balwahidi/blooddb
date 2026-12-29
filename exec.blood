@@ -3067,24 +3067,30 @@ priv fn tx_touches_table(tx: TxOverlay, db_k: str, tbl_k: str) -> bool {
     false
 }
 
-priv fn extract_match_query(w: Expr, eng: Engine, sess: Session, params: [Value]) -> Option<(Vec<str>, str)> needs { std.sys.Clock } {
+priv fn extract_match_query(w: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value]) -> Option<(Vec<str>, str)> needs { std.sys.Clock } {
     match w {
         .MatchAgainst { cols, query, .. } => {
             let qv = eval_expr(eng, sess, query, EvalRow.empty(), params)
             let cnames: Vec<str> = []
             let ci: u64 = 0u64
             while ci < cols.len() {
-                if cols[ci] is .Col { name: cn, .. } {
+                // Every MATCH expression must be a bare column of the scanned
+                // table — a wrapped expression like LOWER(c1) or a reference
+                // qualified with an outer table/alias is not covered by any
+                // FULLTEXT index, so probing one would omit matching rows.
+                if cols[ci] is .Col { table: ct, name: cn } {
+                    if !col_matches_target_table(ct, tbl_k, alias) { return .None }
                     cnames.push(cn.clone())
-                }
+                } else { return .None }
                 ci = ci + 1u64
             }
+            if cnames.len() == 0u64 { return .None }
             .Some((move cnames, Value.to_text(qv)))
         }
         .Binary { op, left, right } => {
             if op == .And {
-                if extract_match_query(left, eng, sess, params) is .Some(q) { return .Some(q) }
-                if extract_match_query(right, eng, sess, params) is .Some(q) { return .Some(q) }
+                if extract_match_query(left, tbl_k, alias, eng, sess, params) is .Some(q) { return .Some(q) }
+                if extract_match_query(right, tbl_k, alias, eng, sess, params) is .Some(q) { return .Some(q) }
             }
             .None
         }
@@ -3237,7 +3243,7 @@ priv fn try_indexed_scan(
                 }
             }
         }
-        if extract_match_query(w, eng, sess, params) is .Some((mcols, q_text)) {
+        if extract_match_query(w, tbl_k, alias, eng, sess, params) is .Some((mcols, q_text)) {
             if eng.dbs.get_view(db_k) is .Some(d) {
                 if d.tables.get_view(tbl_k) is .Some(t) {
                     // The probe must use the FULLTEXT index whose column list is
