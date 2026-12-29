@@ -1426,21 +1426,20 @@ priv fn scope_has_cte(cte_scope: [str], name: str) -> bool {
 
 priv fn select_table_access_scoped(eng: Engine, sess: Session, sel: SelectStmt, cte_scope: [str]) -> Option<(u16, str)> {
     if eng.table_locks.len() == 0u64 { return .None }
-    // CTE names bound at this level shadow physical tables inside the query
+    // CTE names bind incrementally in declaration order here too: a body can
+    // only shadow names declared BEFORE it, so an earlier body referencing a
+    // name a later CTE declares reads the physical table — and must honor the
+    // physical table's locks.
     let scope: Vec<str> = Vec.with_capacity(cte_scope.len() + sel.ctes.len())
     let sc: u64 = 0u64
     while sc < cte_scope.len() {
         scope.push(cte_scope[sc].clone())
         sc = sc + 1u64
     }
-    let ci: u64 = 0u64
-    while ci < sel.ctes.len() {
-        scope.push(ascii_to_lower(sel.ctes[ci].name))
-        ci = ci + 1u64
-    }
     let civer: u64 = 0u64
     while civer < sel.ctes.len() {
         if select_table_access_scoped(eng, sess, sel.ctes[civer].query, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
+        scope.push(ascii_to_lower(sel.ctes[civer].name))
         civer = civer + 1u64
     }
     if sel.from is .Some(tf) {
@@ -3093,10 +3092,11 @@ priv fn try_indexed_scan(
     tbl_k: str,
     where_opt: Option<Expr>,
     params: [Value],
+    alias: str,
 ) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
     if (sess.tx.active && !sess.tx_current_read && sess.tx.isolation_level == "REPEATABLE READ") || tx_touches_table(sess.tx, db_k, tbl_k) { return .None }
     if where_opt is .Some(w) {
-        if extract_eq_pred(w, eng, sess, params) is .Some((col_name, val)) {
+        if extract_eq_pred(w, tbl_k, alias, eng, sess, params) is .Some((col_name, val)) {
             if eng.dbs.get_view(db_k) is .Some(d) {
                 if d.tables.get_view(tbl_k) is .Some(t) {
                     if t.col_index(col_name) is .Some(ci) {
@@ -3217,26 +3217,30 @@ priv fn try_indexed_scan(
     .None
 }
 
-priv fn extract_eq_pred(e: Expr, eng: Engine, sess: Session, params: [Value]) -> Option<(str, Value)> needs { std.sys.Clock } {
+// Equality-predicate extraction for index probes. The column side must belong
+// to the table being scanned: a qualified reference to an OUTER query table
+// (correlated subquery) is not a probe key for the inner table, and treating
+// it as one drops every row whose inner id differs from the outer value.
+priv fn extract_eq_pred(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value]) -> Option<(str, Value)> needs { std.sys.Clock } {
     match e {
         .Binary { op, left, right } => {
             if op == .Eq {
-                if left is .Col { name, .. } {
-                    if is_const_expr(right) {
+                if left is .Col { table: ltbl, name } {
+                    if col_matches_target_table(ltbl, tbl_k, alias) && is_const_expr(right) {
                         let v = eval_expr(eng, sess, right, EvalRow.empty(), params)
                         return .Some((name.clone(), v))
                     }
                 }
-                if right is .Col { name, .. } {
-                    if is_const_expr(left) {
+                if right is .Col { table: rtbl, name } {
+                    if col_matches_target_table(rtbl, tbl_k, alias) && is_const_expr(left) {
                         let v = eval_expr(eng, sess, left, EvalRow.empty(), params)
                         return .Some((name.clone(), v))
                     }
                 }
             }
             if op == .And {
-                if extract_eq_pred(left, eng, sess, params) is .Some(p) { return .Some(p) }
-                return extract_eq_pred(right, eng, sess, params)
+                if extract_eq_pred(left, tbl_k, alias, eng, sess, params) is .Some(p) { return .Some(p) }
+                return extract_eq_pred(right, tbl_k, alias, eng, sess, params)
             }
             .None
         }
@@ -4875,7 +4879,7 @@ priv fn try_fast_topk_select(
             // A highly selective indexed lookup must keep the cheap index
             // probe instead of degenerating into a full-table scan here.
             if sel.where_expr is .Some(_) {
-                if try_indexed_scan(eng, sess, db_k, tbl_k, sel.where_expr, params) is .Some(_) { return .None }
+                if try_indexed_scan(eng, sess, db_k, tbl_k, sel.where_expr, params, "") is .Some(_) { return .None }
             }
 
             let rc_fast = eng.page_store.row_count(t.page_table_id)
@@ -6846,7 +6850,7 @@ priv fn try_fast_group_select(
             // index, defer to try_indexed_scan instead of full-scanning page_store.
             let rc_fast = eng.page_store.row_count(t.page_table_id)
             if sel.where_expr is .Some(w_idx) && rc_fast > 256u64 {
-                let indexed_col: Option<str> = if extract_eq_pred(w_idx, eng, sess, params) is .Some((col_eq, _)) {
+                let indexed_col: Option<str> = if extract_eq_pred(w_idx, tbl_k, alias, eng, sess, params) is .Some((col_eq, _)) {
                     .Some(col_eq)
                 } else if extract_range_pred(w_idx, tbl_k, alias, eng, sess, params) is .Some((col_rg, _, _)) {
                     .Some(col_rg)
@@ -7804,7 +7808,7 @@ priv fn run_select_joined_scoped(
                 let db_k = resolve_db(db, sess)
                 let tbl_k = ascii_to_lower(name)
                 if db_k != "information_schema" && !cte_map.contains(tbl_k) {
-                    if try_indexed_scan(eng, sess, db_k, tbl_k, sel.where_expr, params) is .Some((tcols, lrows)) {
+                    if try_indexed_scan(eng, sess, db_k, tbl_k, sel.where_expr, params, alias) is .Some((tcols, lrows)) {
                         let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
                         working = build_joined_from_live(db_k, tbl_k, eff_alias, tcols, lrows, outer_row)
                         used_fast = true
@@ -10552,7 +10556,7 @@ priv fn exec_update(
     }
     let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
 
-    let scan_res: Option<(Vec<ColDef>, Vec<LiveRow>)> = if try_indexed_scan(eng, sess, db_k, tbl_k, where_clause, params) is .Some(p) {
+    let scan_res: Option<(Vec<ColDef>, Vec<LiveRow>)> = if try_indexed_scan(eng, sess, db_k, tbl_k, where_clause, params, eff_alias) is .Some(p) {
         Option.Some(p)
     } else {
         scan_table_visible(eng, sess, db_k, tbl_k)
@@ -10715,7 +10719,7 @@ priv fn exec_delete(
     }
     let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
 
-    let scan_res: Option<(Vec<ColDef>, Vec<LiveRow>)> = if try_indexed_scan(eng, sess, db_k, tbl_k, where_clause, params) is .Some(p) {
+    let scan_res: Option<(Vec<ColDef>, Vec<LiveRow>)> = if try_indexed_scan(eng, sess, db_k, tbl_k, where_clause, params, eff_alias) is .Some(p) {
         Option.Some(p)
     } else {
         scan_table_visible(eng, sess, db_k, tbl_k)
@@ -11093,7 +11097,7 @@ priv fn is_fast_indexed_single_table_select(
     }
     let t_opt: Option<bool> = if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
-            if extract_eq_pred(w, eng, sess, params) is .Some((col_eq, _)) {
+            if extract_eq_pred(w, tbl_k, "", eng, sess, params) is .Some((col_eq, _)) {
                 if t.col_index(ascii_to_lower(col_eq)) is .Some(ci) {
                     if t.pk_int_col is .Some(pk_ci) && pk_ci == ci { return true }
                     let ii: u64 = 0u64

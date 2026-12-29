@@ -320,6 +320,50 @@ try {
     assert.ok(Date.now() - wt0 < 800, `post-window-disconnect query healthy in ${Date.now() - wt0}ms`);
     ok('window projection honors disconnect; server healthy right after');
 
+    // ── part 6: review round 2 regressions ──
+
+    // correlated qualified predicate must not become an index probe on the
+    // inner table: `o.id = 1` filters outer rows only, inner rows all scan
+    const cr = await mysql.createConnection(cfg());
+    await cr.query('CREATE TABLE inner6 (id INT PRIMARY KEY, v INT)');
+    await cr.query('INSERT INTO inner6 VALUES (1, 100), (2, 200)');
+    await cr.query('CREATE TABLE outer6 (id INT PRIMARY KEY)');
+    await cr.query('INSERT INTO outer6 VALUES (1), (2)');
+    const [crRows] = await cr.query('SELECT o.id, (SELECT COUNT(*) FROM inner6 i WHERE o.id = 1) AS c FROM outer6 o ORDER BY o.id');
+    // outer id=1: predicate true, both inner rows counted; outer id=2: false,
+    // zero rows — pre-fix the probe on inner id=1 wrongly counted 1 for both
+    assert.equal(Number(crRows[0].c), 2);
+    assert.equal(Number(crRows[1].c), 0);
+    ok('correlated qualified predicate never probes the inner table index');
+
+    // decimal index keys: values too large for scale-6 rescale still match exactly
+    await cr.query('CREATE TABLE bigdec (id INT PRIMARY KEY, amt DECIMAL(30,10), KEY ix_amt (amt))');
+    await cr.query("INSERT INTO bigdec VALUES (1, 9999999999999999999.5), (2, 0.5)");
+    const [bd] = await cr.query("SELECT id FROM bigdec WHERE amt = 9999999999999999999.5");
+    assert.equal(bd.length, 1);
+    assert.equal(Number(bd[0].id), 1);
+    const [bd0] = await cr.query("SELECT id FROM bigdec WHERE amt = 0.5");
+    assert.equal(bd0.length, 1);
+    assert.equal(Number(bd0[0].id), 2);
+    ok('huge decimal indexed lookups match exactly (no zero-key collapse)');
+
+    // lock enforcement through CTE declaration-order shadowing
+    await cr.query('CREATE TABLE lockshadow (id INT PRIMARY KEY)');
+    await cr.query('INSERT INTO lockshadow VALUES (1)');
+    const lka = await mysql.createConnection(cfg());
+    await lka.query('LOCK TABLES lockshadow WRITE');
+    let lockErr = null;
+    try {
+        await cr.query(`WITH early AS (SELECT id FROM lockshadow),
+            lockshadow AS (SELECT 999 AS id)
+            SELECT id FROM early`);
+    } catch (e) { lockErr = e; }
+    await lka.query('UNLOCK TABLES');
+    assert.ok(lockErr, 'shadowed physical read under exclusive lock must error');
+    ok(`earlier-CTE physical read honors WRITE lock (errno ${lockErr && lockErr.errno})`);
+    await lka.end();
+    await cr.end();
+
     await sh.end();
     await hw.end();
 
