@@ -310,7 +310,33 @@ priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         }
         return .AlterTable { db: rt.0, name: rt.1, ops: [.RenameTable(nt.1)] }
     }
-    if kw == "LOCK" || kw == "UNLOCK" || kw == "ANALYZE" || kw == "OPTIMIZE" || kw == "FLUSH" || kw == "CHECK" || kw == "RESET" || kw == "KILL" {
+    if kw == "LOCK" {
+        p.advance()
+        p.expect_kw("TABLES")?
+        let items: Vec<LockTableItem> = []
+        loop {
+            let dt = p.parse_db_table()?
+            // optional AS alias (the alias is session-local and does not affect locking)
+            if p.eat_kw("AS") { let _ = p.parse_ident()? }
+            let write = false
+            if p.eat_kw("WRITE") {
+                write = true
+            } else if p.eat_kw("READ") {
+                let _ = p.eat_kw("LOCAL")
+            } else {
+                fail ParseError { msg: "LOCK TABLES entry must end with READ or WRITE", pos: p.peek().pos }
+            }
+            items.push(LockTableItem { db: dt.0, table: dt.1, write })
+            if !p.eat_kind(.Comma) { break }
+        }
+        return .LockTables { tables: items }
+    }
+    if kw == "UNLOCK" {
+        p.advance()
+        let _ = p.eat_kw("TABLES")
+        return .UnlockTables
+    }
+    if kw == "ANALYZE" || kw == "OPTIMIZE" || kw == "FLUSH" || kw == "CHECK" || kw == "RESET" || kw == "KILL" {
         while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
         return .Noop
     }

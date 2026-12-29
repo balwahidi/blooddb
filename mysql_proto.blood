@@ -1213,6 +1213,10 @@ pub fn handle_mysql_client(
         }
         sess.tx.reset()
     }
+    // Explicit LOCK TABLES locks outlive transactions but never the connection
+    let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+        release_session_table_locks(mut eng, conn_id)
+    }
 }
 
 priv fn fast_parse_stmt(trimmed: str) -> Option<Stmt> {
@@ -1760,6 +1764,28 @@ priv fn exec_stmt_with_lock_retry(
     // SELECT outside Mutex<Engine>, then unpin and reap retired COW pages.
     if eff_stmt is .Select(sel) && !sess.tx.active && sel.lock_mode == .None {
         let now_ns = std.sys.Clock.now()
+        // LOCK TABLES enforcement for the pinned read path (bypasses exec_select)
+        let lk_err: Option<ExecResult> = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+            let out: Option<ExecResult> = .None
+            if sel.from is .Some(.Base { db: fdb, name: fname, .. }) {
+                let fdb_k = resolve_db(fdb, sess)
+                if table_access_error(eng, sess, fdb_k, ascii_to_lower(fname), false) is .Some((c, m)) {
+                    out = .Some(ExecResult.Err { code: c, sqlstate: "HY000", msg: m })
+                }
+            }
+            let lk_j: u64 = 0u64
+            while out is .None && lk_j < sel.joins.len() {
+                if sel.joins[lk_j].right is .Base { db: jdb, name: jname, .. } {
+                    let jdb_k = resolve_db(jdb, sess)
+                    if table_access_error(eng, sess, jdb_k, ascii_to_lower(jname), false) is .Some((c, m)) {
+                        out = .Some(ExecResult.Err { code: c, sqlstate: "HY000", msg: m })
+                    }
+                }
+                lk_j = lk_j + 1u64
+            }
+            out
+        }
+        if lk_err is .Some(e) { return e }
         let pin_res = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
             try_pin_select_snapshot(mut eng, sess, sel, params, now_ns)
         }
