@@ -3897,7 +3897,7 @@ priv fn fast_order_keys_homogeneous(rows: [JoinedRow], order_keys: [FastOrderKey
             let m = sort_key_class_mask(rows[i].eval_row.vals[order_keys[ki].out_col])
             if m == 8u64 { return false }
             masks[ki] = masks[ki] | m
-            if (masks[ki] & (masks[ki] - 1u64)) != 0u64 { return false }
+            if masks[ki] != 0u64 && (masks[ki] & (masks[ki] - 1u64)) != 0u64 { return false }
             ki = ki + 1u64
         }
         i = i + 1u64
@@ -4263,7 +4263,7 @@ priv fn try_fast_topk_select(
             // fall back to the generic layered sort instead of diverging
             let km: u64 = 0u64
             while km < kmasks.len() {
-                if (kmasks[km] & 8u64) != 0u64 || (kmasks[km] & (kmasks[km] - 1u64)) != 0u64 { return .None }
+                if (kmasks[km] & 8u64) != 0u64 || (kmasks[km] != 0u64 && (kmasks[km] & (kmasks[km] - 1u64)) != 0u64) { return .None }
                 km = km + 1u64
             }
 
@@ -6857,7 +6857,7 @@ priv fn sort_keys_homogeneous(keys: [Vec<Value>], ncols: u64) -> bool {
     }
     let k: u64 = 0u64
     while k < ncols {
-        if (masks[k] & (masks[k] - 1u64)) != 0u64 { return false }
+        if masks[k] != 0u64 && (masks[k] & (masks[k] - 1u64)) != 0u64 { return false }
         k = k + 1u64
     }
     true
