@@ -397,6 +397,16 @@ try {
   await conn.query('SELECT CONVERT(9000000000000000.00 * 9000000000000000.00 USING binary) AS b');
 } catch (e) { oerr = e; }
 chk('convert using propagates arithmetic overflow 1690', oerr !== null && oerr.errno === 1690, oerr);
+// latin1 high bytes decode to UTF-8; text/blob compare by raw bytes
+// bytes C3 A9 latin1-decode to U+00C3 U+00A9 -> utf8 C3 83 C2 A9
+const [l1] = await conn.query("SELECT HEX(CONVERT(CONVERT(UNHEX('C3A9') USING binary) USING latin1)) AS h");
+chk('latin1 bytes decode per-byte into UTF-8', l1.length === 1 && l1[0].h === 'C383C2A9', l1);
+// the same bytes convert as utf8mb4 into the single character é
+const [l2] = await conn.query("SELECT HEX(CONVERT(CONVERT(UNHEX('C3A9') USING binary) USING utf8mb4)) AS h");
+chk('utf8mb4 conversion keeps encoded bytes', l2.length === 1 && l2[0].h === 'C3A9', l2);
+const [tb] = await conn.query("SELECT CONVERT('abc' USING binary) = 'abc' AS eq1, 'abc' = CONVERT('abc' USING binary) AS eq2");
+chk('text/blob byte comparison both directions', tb.length === 1 && Number(tb[0].eq1) === 1 && Number(tb[0].eq2) === 1, tb);
+
 
 
 const [crow] = await conn.query("INSERT INTO coll_t (bin_txt, plain_txt, code) VALUES ('a','b','xy9'), ('c','d','ab12')");
