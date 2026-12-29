@@ -4553,7 +4553,7 @@ priv fn try_fast_join_group_probe(
 ) -> Option<(Vec<ResultCol>, Vec<JoinedRow>)> needs { std.sys.Clock } {
     if sel.ctes.len() > 0u64 || sel.distinct || sel.having is .Some(_) { return .None }
     if sel.union_next is .Some(_) || sel.lock_mode != .None { return .None }
-    if sel.joins.len() != 1u64 || sel.where_expr is .Some(_) { return .None }
+    if sel.joins.len() != 1u64 { return .None }
     if !(sel.from is .Some(_)) { return .None }
     let jc = sel.joins[0]
     if jc.kind != .Inner || jc.using_cols.len() > 0u64 { return .None }
@@ -4632,6 +4632,13 @@ priv fn try_fast_join_group_probe(
     let bt = if probe_side == 1u64 { rt } else { lt }
     let pkci = if probe_side == 1u64 { lkci } else { rkci }
     let bkci = if probe_side == 1u64 { rkci } else { lkci }
+    let ptbl_k = if probe_side == 1u64 { ltbl.clone() } else { rtbl.clone() }
+    let palias = if probe_side == 1u64 { lalias.clone() } else { ralias.clone() }
+    // WHERE clauses must evaluate against probe-side columns only, in the
+    // deterministic simple subset — anything else declines to the generic path
+    if sel.where_expr is .Some(w0) {
+        if !fast_expr_is_simple(w0, pt, ptbl_k, palias) { return .None }
+    }
 
     // group key probe column indices
     let gcols: Vec<u64> = []
@@ -4814,7 +4821,17 @@ priv fn try_fast_join_group_probe(
             while si < pg.lens.len() && seen_p < prc && !bail {
                 if pg.alive[si] == 1u8 {
                     seen_p = seen_p + 1u64
-                    if pkci < pg.lens[si].to_u64() {
+                    let row_vals = pg.flat.view_of()[si * pg.ncols..si * pg.ncols + pg.lens[si].to_u64()]
+                    let row_wanted = true
+                    if sel.where_expr is .Some(wp) {
+                        if fast_eval_simple_expr(wp, pt, ptbl_k, palias, row_vals, sess, params) is .Some(wv) {
+                            row_wanted = where_truthy(mut sess, wv)
+                        } else {
+                            bail = true
+                            row_wanted = false
+                        }
+                    }
+                    if row_wanted && pkci < pg.lens[si].to_u64() {
                         let pkv = pg.flat[si * pg.ncols + pkci].clone()
                         if pkv is .Int(kn) {
                             let mult: u64 = if key_mult.lookup(kn) is .Some(m9) { m9 } else { 0u64 }
