@@ -103,15 +103,17 @@ pub fn Decimal.parse(s: str) -> Option<Decimal> {
         } else if ch >= 48u8 && ch <= 57u8 {
             seen_digit = true
             let d = (ch - 48u8).to_u64()
-            if scale < 9u8 || !seen_dot {
-                if acc > 922337203685477580u64 {
-                    // Saturated precision beyond 18 digits: ignore trailing fractional digits
-                    if !seen_dot { return .None }
-                } else {
-                    acc = acc * 10u64 + d
-                    if seen_dot {
-                        scale = scale + 1u8
-                    }
+            // Fractional digits are never dropped at an arbitrary scale cap —
+            // only genuine coefficient saturation (18+ significant digits)
+            // ignores trailing fractional digits, so scale-9+ inputs keep
+            // every digit the target column scale can hold.
+            if acc > 922337203685477580u64 {
+                // Saturated precision beyond 18 digits: ignore trailing fractional digits
+                if !seen_dot { return .None }
+            } else {
+                acc = acc * 10u64 + d
+                if seen_dot {
+                    scale = scale + 1u8
                 }
             }
         } else {

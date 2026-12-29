@@ -419,6 +419,24 @@ await conn.query('CREATE TABLE bnum_t (i INT, d DECIMAL(10,2), f DOUBLE)');
 await conn.query("INSERT INTO bnum_t VALUES (GREATEST('42', CONVERT('10' USING binary)), CONVERT('3.25' USING binary), CONVERT('2.5' USING binary))");
 const [bn] = await conn.query('SELECT i, d, f FROM bnum_t');
 chk('binary digits coerce numerically on insert', bn.length === 1 && Number(bn[0].i) === 42 && Number(bn[0].d) === 3.25 && Number(bn[0].f) === 2.5, bn);
+// oversized binary/text integers never allocate replacement auto-increment ids
+await conn.query('DROP TABLE IF EXISTS aic_t');
+await conn.query('CREATE TABLE aic_t (id BIGINT PRIMARY KEY AUTO_INCREMENT, v INT)');
+let aic_err = null;
+try { await conn.query("INSERT INTO aic_t (id, v) VALUES (CONVERT('99999999999999999999' USING binary), 1)"); } catch (e) { aic_err = e; }
+chk('oversized binary auto-inc insert errors 1264', aic_err !== null && aic_err.errno === 1264, aic_err);
+let ait_err = null;
+try { await conn.query("INSERT INTO aic_t (id, v) VALUES ('99999999999999999999', 1)"); } catch (e) { ait_err = e; }
+chk('oversized text auto-inc insert errors 1264', ait_err !== null && ait_err.errno === 1264, ait_err);
+const [aicn] = await conn.query('SELECT COUNT(*) AS c FROM aic_t');
+chk('no replacement ids allocated', aicn.length === 1 && Number(aicn[0].c) === 0, aicn);
+// high-scale decimal inputs keep every digit the column scale can hold
+await conn.query('DROP TABLE IF EXISTS hs_t');
+await conn.query('CREATE TABLE hs_t (d DECIMAL(20,12))');
+await conn.query("INSERT INTO hs_t VALUES (CONVERT('0.1234567895' USING binary)), ('0.1234567895')");
+const [hsr] = await conn.query('SELECT d FROM hs_t');
+chk('scale-12 binary and text decimals exact', hsr.length === 2 && hsr[0].d === '0.123456789500' && hsr[1].d === '0.123456789500', hsr);
+
 
 
 

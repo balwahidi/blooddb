@@ -11207,7 +11207,14 @@ priv fn build_full_insert_row_mapped(
     let i: u64 = 0u64
     while i < tcols.len {
         if tcols[i].auto_increment {
-            if !provided[i] || Value.is_null(vals[i]) || (Value.as_i64(vals[i]) ?? 0) == 0 {
+            // An out-of-range coercion sentinel must survive to validation
+            // (1264) — treating it as a zero-ish trigger would silently
+            // allocate a fresh id and store it in place of the bad value.
+            let ai_overflow = false
+            if vals[i] is .Dec(aiod) && Decimal.is_overflow(aiod) { ai_overflow = true }
+            if ai_overflow {
+                // leave the sentinel in place; validate_decimal_row_vals rejects it
+            } else if !provided[i] || Value.is_null(vals[i]) || (Value.as_i64(vals[i]) ?? 0) == 0 {
                 vals[i] = .Int(next_ai)
                 next_ai = next_ai + 1
             } else if Value.as_i64(vals[i]) is .Some(n) {
