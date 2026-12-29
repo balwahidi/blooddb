@@ -22,6 +22,9 @@ pub struct TableIndex {
     pub def: IndexDef,
     pub col_idxs: Vec<u64>,
     pub entries: Map<Vec<u8>, Vec<u64>>,
+    // ordered mirror of entries for O(log N + K) range scans; the hash map
+    // stays the point-lookup authority, this btree only adds ordering
+    pub ordered: std.BTreeMap<Vec<u8>, Vec<u64>>,
 }
 
 @derive(Copy, Eq)
@@ -281,7 +284,7 @@ pub fn Table.new(name: str, cols: Vec<ColDef>, indexes: Vec<IndexDef>, fks: Vec<
                     pk_int_col = .Some(cidxs[0])
                 }
             }
-            built_idxs.push(TableIndex { def, col_idxs: cidxs, entries: Map.new() })
+            built_idxs.push(TableIndex { def, col_idxs: cidxs, entries: Map.new(), ordered: std.BTreeMap.new() })
         }
         k = k + 1u64
     }
@@ -504,7 +507,10 @@ pub fn Table.index_row_add(mut t: Table, row_id: u64, vals: [Value]) {
             continue
         }
         let key = encode_row_index_key(vals, t.indexes[ii].col_idxs.view_of())
-        t.indexes[ii].entries.push_entry(move key, row_id)
+        t.indexes[ii].entries.push_entry(key.clone(), row_id)
+        let ords = t.indexes[ii].ordered.remove(key.clone()) ?? []
+        ords.push(row_id)
+        t.indexes[ii].ordered.insert(move key, move ords)
         ii = ii + 1u64
     }
     let fi: u64 = 0u64
@@ -533,7 +539,7 @@ pub fn Table.index_row_remove(mut t: Table, row_id: u64, vals: [Value]) {
             continue
         }
         let key = encode_row_index_key(vals, t.indexes[ii].col_idxs.view_of())
-        if t.indexes[ii].entries.remove(key) is .Some(list) {
+        if t.indexes[ii].entries.remove(key.clone()) is .Some(list) {
             let kept: Vec<u64> = []
             let li: u64 = 0u64
             while li < list.len() {
@@ -541,7 +547,18 @@ pub fn Table.index_row_remove(mut t: Table, row_id: u64, vals: [Value]) {
                 li = li + 1u64
             }
             if kept.len() > 0u64 {
-                t.indexes[ii].entries.insert(move key, move kept)
+                t.indexes[ii].entries.insert(key.clone(), move kept)
+            }
+        }
+        if t.indexes[ii].ordered.remove(key.clone()) is .Some(olist) {
+            let okept: Vec<u64> = []
+            let li: u64 = 0u64
+            while li < olist.len() {
+                if olist[li] != row_id { okept.push(olist[li]) }
+                li = li + 1u64
+            }
+            if okept.len() > 0u64 {
+                t.indexes[ii].ordered.insert(move key, move okept)
             }
         }
         ii = ii + 1u64
@@ -627,6 +644,7 @@ pub fn Table.truncate(mut t: Table, mut ps: PageStore) {
     let ii: u64 = 0u64
     while ii < t.indexes.len() {
         t.indexes[ii].entries = Map.new()
+        t.indexes[ii].ordered = std.BTreeMap.new()
         ii = ii + 1u64
     }
     let fi: u64 = 0u64
