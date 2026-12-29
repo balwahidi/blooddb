@@ -150,6 +150,26 @@ chk('json_set invalid-json string stays quoted', JSON.parse(r.s).b === '{hello')
 [r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '{"k":5}') s`);
 chk('json_set valid-json string stays raw', typeof JSON.parse(r.s).b === 'object' && JSON.parse(r.s).b.k === 5);
 
+// ── json robustness review round ──
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '{draft}') s`);
+chk('json_set brace-word invalid json quoted', JSON.parse(r.s).b === '{draft}');
+[r] = await q1(`SELECT JSON_VALID('{draft}') v`);
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '[1,2,3]') s`);
+chk('json_set valid array raw', Array.isArray(JSON.parse(r.s).b) && JSON.parse(r.s).b.length === 3);
+[r] = await q1(`SELECT JSON_SET('{"a\\\\"x":1}', '$.b', 2) s`);
+chk('json_set escaped key preserved', JSON.parse(r.s)['a"x'] === 1 && JSON.parse(r.s).b === 2);
+[r] = await q1(`SELECT JSON_CONTAINS('{"a\\\\"x":5}', '{"a\\\\"x":5}') c`);
+chk('json_contains escaped key match', String(r.c) === '1');
+// malformed arrays must terminate promptly (no hang/OOM) — the query completing at all is the assertion
+[r] = await q1(`SELECT JSON_CONTAINS('[1,2', '1') c`);
+chk('json_contains malformed array terminates', true);
+// fulltext guarded rerun dedups
+await conn.query('CREATE TABLE ftt (id INT PRIMARY KEY, body TEXT)');
+await conn.query('ALTER TABLE ftt ADD FULLTEXT INDEX IF NOT EXISTS ft_body (body)');
+await conn.query('ALTER TABLE ftt ADD FULLTEXT INDEX IF NOT EXISTS ft_body (body)');
+const [ftc] = await conn.query("SELECT COUNT(*) c FROM information_schema.statistics WHERE TABLE_NAME='ftt' AND INDEX_NAME='ft_body'");
+chk('fulltext if-not-exists dedups', String(ftc[0].c) === '1');
+
 // ── 4. SHOW TABLES LIKE ──
 await conn.query('CREATE TABLE alpha_one (id INT)');
 await conn.query('CREATE TABLE alpha_two (id INT)');

@@ -968,6 +968,18 @@ pub fn execute_stmt(
                                         }
                                         di = di + 1u64
                                     }
+                                    // full-text indexes live in their own table slot:
+                                    // a guarded rerun must dedup against those too
+                                    if !dup_idx && idef.kind == .Fulltext {
+                                        let df: u64 = 0u64
+                                        while df < t.fulltext.len() {
+                                            if ascii_to_lower(t.fulltext[df].name) == ascii_to_lower(idef.name) {
+                                                dup_idx = true
+                                                break
+                                            }
+                                            df = df + 1u64
+                                        }
+                                    }
                                 }
                                 if !dup_idx {
                                     add_index_to_table(mut t, eng.page_store, idef.clone())
@@ -9631,6 +9643,27 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
                                 ci = ci + 1u64
                             }
                             ii = ii + 1u64
+                        }
+                        // full-text indexes also appear in statistics (type FULLTEXT)
+                        let fi: u64 = 0u64
+                        while fi < t.fulltext.len() {
+                            let ftx = t.fulltext[fi]
+                            let fci: u64 = 0u64
+                            while fci < ftx.col_idxs.len() {
+                                let fcname = if ftx.col_idxs[fci] < t.cols.len() { t.cols[ftx.col_idxs[fci]].name.clone() } else { "" }
+                                rows.push([
+                                    .Text(dname.clone()),
+                                    .Text(tname.clone()),
+                                    .Text(ftx.name.clone()),
+                                    .Int((fci + 1u64).to_i64()),
+                                    .Text(fcname),
+                                    .Int(1),
+                                    .Text("FULLTEXT"),
+                                    .Null,
+                                ])
+                                fci = fci + 1u64
+                            }
+                            fi = fi + 1u64
                         }
                     }
                     ti = ti + 1u64
