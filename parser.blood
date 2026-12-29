@@ -121,7 +121,7 @@ priv fn is_clause_kw(s: str) -> bool {
     u == "FROM" || u == "WHERE" || u == "GROUP" || u == "HAVING" || u == "ORDER" ||
     u == "LIMIT" || u == "OFFSET" || u == "JOIN" || u == "INNER" || u == "LEFT" ||
     u == "RIGHT" || u == "CROSS" || u == "STRAIGHT_JOIN" || u == "ON" || u == "USING" ||
-    u == "SET" || u == "VALUES" || u == "UNION" || u == "FOR" || u == "LOCK" ||
+    u == "SET" || u == "VALUES" || u == "UNION" || u == "INTERSECT" || u == "EXCEPT" || u == "FOR" || u == "LOCK" ||
     u == "INTO" || u == "AS" || u == "THEN" || u == "ELSE" || u == "END" || u == "WHEN" ||
     u == "USE" || u == "FORCE" || u == "IGNORE"
 }
@@ -283,6 +283,20 @@ priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { ParseError } {
             if !p.eat_kind(.Comma) { break }
         }
         return .DoExpr(exprs)
+    }
+    if kw == "RENAME" {
+        p.advance()
+        p.expect_kw("TABLE")?
+        let rt = p.parse_db_table()?
+        p.expect_kw("TO")?
+        let nt = p.parse_db_table()?
+        if !nt.0.is_empty() && ascii_to_lower(nt.0) != ascii_to_lower(rt.0) {
+            fail ParseError { msg: "RENAME TABLE cannot move a table across databases", pos: p.peek().pos }
+        }
+        if p.peek().kind == .Comma {
+            fail ParseError { msg: "multi-pair RENAME TABLE is not supported; issue one RENAME per statement", pos: p.peek().pos }
+        }
+        return .AlterTable { db: rt.0, name: rt.1, ops: [.RenameTable(nt.1)] }
     }
     if kw == "LOCK" || kw == "UNLOCK" || kw == "ANALYZE" || kw == "OPTIMIZE" || kw == "FLUSH" || kw == "CHECK" || kw == "RESET" || kw == "KILL" {
         while p.peek().kind != .Semi && p.peek().kind != .Eof { p.advance() }
@@ -1251,15 +1265,26 @@ priv fn Parser.parse_select_stmt(mut p: Parser) -> SelectStmt fails { ParseError
         let _ = p.eat_kw("MODE")
         lock_mode = .ForShare
     }
-    if wrapped {
-        let _ = p.eat_kind(.RParen)
-    }
     let union_all = false
     let union_next: Option<SelectStmt> = .None
+    let union_op = SetOp.Union
     if p.eat_kw("UNION") {
         if p.eat_kw("ALL") { union_all = true }
         else { let _ = p.eat_kw("DISTINCT") }
         union_next = .Some(p.parse_select_stmt()?)
+    } else if p.eat_kw("INTERSECT") {
+        union_op = .Intersect
+        if p.eat_kw("ALL") { union_all = true }
+        else { let _ = p.eat_kw("DISTINCT") }
+        union_next = .Some(p.parse_select_stmt()?)
+    } else if p.eat_kw("EXCEPT") {
+        union_op = .Except
+        if p.eat_kw("ALL") { union_all = true }
+        else { let _ = p.eat_kw("DISTINCT") }
+        union_next = .Some(p.parse_select_stmt()?)
+    }
+    if wrapped {
+        let _ = p.eat_kind(.RParen)
     }
     SelectStmt {
         ctes,
@@ -1276,6 +1301,8 @@ priv fn Parser.parse_select_stmt(mut p: Parser) -> SelectStmt fails { ParseError
         lock_mode,
         union_all,
         union_next,
+        union_op,
+        parenthesized: wrapped,
     }
 }
 
@@ -1831,6 +1858,21 @@ priv fn Parser.parse_primary_expr(mut p: Parser) -> Expr fails { ParseError } {
                 if !p.eat_kind(.Comma) { break }
             }
             p.expect_kind(.RParen, ")")?
+            // TIMESTAMPDIFF/TIMESTAMPADD take an unquoted unit keyword as the
+            // first argument (TIMESTAMPDIFF(DAY, a, b)) — the generic parser
+            // reads it as a column reference; rewrite it to the unit string.
+            if up == "TIMESTAMPDIFF" || up == "TIMESTAMPADD" {
+                if args.len() > 0u64 {
+                    if args[0] is .Col { table: ctab, name: cname } {
+                        if ctab.is_empty() {
+                            let cu = ascii_to_upper(cname)
+                            if cu == "SECOND" || cu == "MINUTE" || cu == "HOUR" || cu == "DAY" || cu == "WEEK" || cu == "MONTH" || cu == "QUARTER" || cu == "YEAR" {
+                                args[0] = .Lit(.Text(cu))
+                            }
+                        }
+                    }
+                }
+            }
             let over: Option<WindowSpec> = if p.eat_kw("OVER") {
                 .Some(p.parse_window_spec()?)
             } else { .None }
