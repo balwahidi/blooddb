@@ -8305,6 +8305,21 @@ priv fn probe_right_index(
 // ON expression is still evaluated per candidate pair, so residual conjuncts,
 // NULL-key semantics and LEFT-JOIN padding stay exact.
 
+
+// Strict same-probe equality for memoized join probes: same type variant AND
+// equal contents. `Value.cmp` equality is not sufficient — text `'1'` and int
+// `1` compare equal, but the index probe treats them differently (a numeric
+// probe on a text index declines because SQL numeric comparison can match
+// several string spellings), so reusing across variants would drop matches.
+priv fn probe_key_same(a: Value, b: Value) -> bool {
+    let ta: i64 = 0
+    let tb: i64 = 0
+    if a is .Int(_) { ta = 1 } else if a is .Float(_) { ta = 2 } else if a is .Dec(_) { ta = 3 } else if a is .Text(_) { ta = 4 } else if a is .Blob(_) { ta = 5 }
+    if b is .Int(_) { tb = 1 } else if b is .Float(_) { tb = 2 } else if b is .Dec(_) { tb = 3 } else if b is .Text(_) { tb = 4 } else if b is .Blob(_) { tb = 5 }
+    if ta != tb { return false }
+    Value.cmp(a, b) == Ordering.Equal
+}
+
 priv fn key_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
     if a.len() != b.len() { return false }
     let i: u64 = 0u64
@@ -8416,7 +8431,7 @@ priv fn try_indexed_join_probe(
                             let memo_hit = false
                             let mi: u64 = 0u64
                             while mi < memo_vals.len() {
-                                if Value.cmp(memo_vals[mi].clone(), kv.clone()) == Ordering.Equal {
+                                if probe_key_same(memo_vals[mi].clone(), kv.clone()) {
                                     cands = memo_rows[mi].clone()
                                     memo_hit = true
                                     break
