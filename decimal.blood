@@ -146,75 +146,36 @@ pub fn Decimal.parse(s: str) -> Option<Decimal> {
 pub fn Decimal.parse_rounded(s: str, target_scale: u8) -> Option<Decimal> {
     let t = s.trim()
     if !Decimal.syntax_valid(t) { return .None }
-    // Assemble the coefficient digit-by-digit directly at the output scale:
-    // fractional positions 1..out_scale accumulate, position out_scale+1 is
-    // the HALF_UP rounding digit, and anything beyond it is irrelevant. This
-    // never pre-truncates at an arbitrary digit count, so inputs like
-    // '922337203.6854775808' at scale 2 round cleanly to 922337203.69 instead
-    // of being rejected for raw precision the target scale would drop anyway.
-    // Output scale is capped at the engine storage invariant of 9.
+    // keep at most target_scale+1 fractional digits in the text; rescale then
+    // rounds HALF_UP on the first dropped digit
     let b: [u8] = t
     let idx: u64 = 0u64
-    let neg: bool = false
-    if b[0] == 45u8 { // '-'
-        neg = true
-        idx = 1u64
-    } else if b[0] == 43u8 { // '+'
-        idx = 1u64
-    }
-    let out_scale: u8 = if target_scale < 9u8 { target_scale } else { 9u8 }
-    let acc: u64 = 0u64
-    let seen_dot: bool = false
-    let frac_pos: u64 = 0u64
-    let frac_kept: u64 = 0u64
-    let round_digit: u64 = 0u64
-    while idx < b.len {
-        let ch = b[idx]
-        if ch == 46u8 { // '.'
-            seen_dot = true
-        } else {
-            let d = (ch - 48u8).to_u64()
-            if !seen_dot {
-                // Integer digits always count; if the integer magnitude alone
-                // saturates the coefficient range no rounding can rescue it.
-                if acc > 922337203685477580u64 { return .None }
-                acc = acc * 10u64 + d
-            } else {
-                frac_pos = frac_pos + 1u64
-                if frac_pos <= out_scale.to_u64() {
-                    if acc > 922337203685477580u64 { return .None }
-                    acc = acc * 10u64 + d
-                    frac_kept = frac_kept + 1u64
-                } else if frac_pos == out_scale.to_u64() + 1u64 {
-                    round_digit = d
-                }
-            }
+    if idx < b.len && (b[0] == 45u8 || b[0] == 43u8) { idx = 1u64 }
+    let dot_pos: u64 = 0u64
+    let has_dot = false
+    let scan = idx
+    while scan < b.len {
+        if b[scan] == 46u8 {
+            dot_pos = scan
+            has_dot = true
+            break
         }
-        idx = idx + 1u64
+        scan = scan + 1u64
     }
-    // Pad missing fractional digits with trailing zeros up to the output scale.
-    while frac_kept < out_scale.to_u64() {
-        if acc > 922337203685477580u64 { return .None }
-        acc = acc * 10u64
-        frac_kept = frac_kept + 1u64
-    }
-    if round_digit >= 5u64 {
-        acc = acc + 1u64
-    }
-    if neg {
-        if acc > 9223372036854775808u64 { return .None }
-        if acc == 9223372036854775808u64 {
-            return .Some(Decimal { val: -9223372036854775807 - 1, scale: out_scale })
+    let trimmed = t
+    if has_dot {
+        let frac_len = b.len - dot_pos - 1u64
+        let keep = target_scale.to_u64() + 1u64
+        if frac_len > keep {
+            trimmed = t[0u64..dot_pos + 1u64 + keep]
         }
-    } else if acc > 9223372036854775807u64 {
-        return .None
     }
-    let signed: i64 = if neg {
-        0 - acc.to_i64()
-    } else {
-        acc.to_i64()
+    if Decimal.parse(trimmed) is .Some(d) {
+        let r = Decimal.rescale(d, target_scale)
+        if Decimal.is_overflow(r) { return .None }
+        return .Some(r)
     }
-    .Some(Decimal { val: signed, scale: out_scale })
+    .None
 }
 
 // Is the text syntactically a valid decimal number (independent of range)?

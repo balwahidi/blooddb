@@ -364,19 +364,25 @@ pub fn coerce_value(v: Value, ty: ColType) -> Value {
     // (including non-decimal ones like DOUBLE) so pending 1690 errors survive
     // nested casts instead of being laundered to 0
     if v is .Dec(d) && Decimal.is_overflow(d) { return v.clone() }
+    // Binary strings of ASCII digits coerce exactly like text into numeric
+    // columns — MySQL makes no distinction between BINARY '42' and '42'
+    // numerically — so blob input delegates to the identical text path.
+    if v is .Blob(cvb) {
+        let numeric_target = false
+        match ty {
+            .TinyInt | .SmallInt | .Int | .BigInt | .Float | .Double => { numeric_target = true }
+            .Decimal { prec: _, scale: _ } => { numeric_target = true }
+            _ => {}
+        }
+        if numeric_target {
+            let cvs = std.text.from_utf8(cvb.clone()) catch { _ => "" }
+            return coerce_value(.Text(cvs), ty)
+        }
+    }
     match ty {
         .TinyInt | .SmallInt | .Int | .BigInt => {
             if v is .Dec(d) && Decimal.is_overflow(d) { return v.clone() }
             if Value.as_i64(v) is .Some(n) { return .Int(n) }
-            // Binary strings of ASCII digits coerce exactly like text — MySQL
-            // makes no distinction between BINARY '42' and '42' numerically.
-            if v is .Blob(bb) {
-                let bts = std.text.from_utf8(bb.clone()) catch { _ => "" }
-                if Decimal.syntax_valid(bts.trim()) {
-                    if Decimal.parse_rounded(bts, 0u8) is .Some(brd) { return .Int(brd.val) }
-                    return .Dec(Decimal.overflow())
-                }
-            }
             if v is .Text(s) && Decimal.syntax_valid(s.trim()) {
                 if Decimal.parse_rounded(s, 0u8) is .Some(rd) { return .Int(rd.val) }
                 return .Dec(Decimal.overflow())
@@ -384,36 +390,19 @@ pub fn coerce_value(v: Value, ty: ColType) -> Value {
             .Int(0)
         }
         .Decimal { prec: _, scale } => {
-            // numeric text/binary input rounds HALF_UP directly at the column
-            // scale through one shared helper, so BINARY '1.005' and '1.005'
-            // coerce identically; only a genuine magnitude overflow becomes a
-            // range error (1264), never zero
-            if v is .Blob(bb2) {
-                let bds = std.text.from_utf8(bb2.clone()) catch { _ => "" }
-                if Decimal.syntax_valid(bds.trim()) {
-                    if Decimal.parse_rounded(bds, scale) is .Some(bdd) { return .Dec(bdd) }
-                    return .Dec(Decimal.overflow())
-                }
+            if Value.as_decimal(v) is .Some(d) {
+                return .Dec(Decimal.rescale(d, scale))
             }
+            // numeric text rounds to the column scale first; only a genuine
+            // magnitude overflow becomes a range error (1264), never zero
             if v is .Text(s) && Decimal.syntax_valid(s.trim()) {
                 if Decimal.parse_rounded(s, scale) is .Some(rd) { return .Dec(rd) }
                 return .Dec(Decimal.overflow())
-            }
-            if Value.as_decimal(v) is .Some(d) {
-                return .Dec(Decimal.rescale(d, scale))
             }
             .Dec(Decimal.zero(scale))
         }
         .Float | .Double => {
             if Value.as_f64(v) is .Some(f) { return .Float(f) }
-            if v is .Blob(bf) {
-                let bfs = std.text.from_utf8(bf.clone()) catch { _ => "" }
-                if bfs.len() > 0u64 {
-                    let bfv = std.num.parse_f64(bfs.trim()) catch { _ => 0.0 }
-                    let parsed_ok = bfv != 0.0 || bfs.trim() == "0" || bfs.trim() == "0.0"
-                    if parsed_ok { return .Float(bfv) }
-                }
-            }
             .Float(0.0)
         }
         .Varchar | .Text | .Json | .Date | .DateTime | .Timestamp | .Enum => {
