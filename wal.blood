@@ -17,6 +17,7 @@ priv const WAL_FILE_VERSION: u16 = 1u16;
 priv const WAL_KIND_DDL: u8 = 1u8;
 priv const WAL_KIND_COMMIT: u8 = 2u8;
 priv const WAL_KIND_CHECKPOINT: u8 = 3u8;
+priv const WAL_KIND_EPOCH: u8 = 4u8;
 
 priv const SNAP_MAGIC: u32 = 0x5342_4442u32; // "BDBS" LE
 priv const SNAP_VERSION_V1: u16 = 1u16;
@@ -360,6 +361,7 @@ pub fn wal_log_commit(mut eng: Engine, ops: [TxOp]) needs { std.sys.Fs } {
 pub enum WalRecord {
     Ddl { db: str, sql: str },
     Commit(Vec<TxOp>),
+    Epoch,
 }
 
 priv struct WalCheckpointMark {
@@ -511,6 +513,8 @@ priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
                 let cpid = read_u64_le(body, 1u64)
                 marks.push(WalCheckpointMark { cpid, record_index: out.len() })
             }
+        } else if kind == WAL_KIND_EPOCH {
+            out.push(.Epoch)
         }
     }
     // If a torn/corrupt tail was encountered, truncate and durably fsync the WAL
@@ -1400,9 +1404,6 @@ priv fn apply_snapshot_file_stream_fd_injected(mut eng: Engine, fd: std.os.Fd, f
         di = di + 1u64
     }
 
-    // legacy gating applies only to the snapshot's own DDL section: renames in
-    // the WAL tail were written after upgrade and must replay normally
-    eng.recovery_legacy_renames = false
     let table_count = if parse_ok { snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 } } else { 0u32 }
     let ti: u64 = 0u64
     while parse_ok && ti < table_count.to_u64() {
@@ -1673,18 +1674,40 @@ priv fn replay_snapshot_ddl(mut eng: Engine, mut sess: Session, db: str, sql: st
     // would orphan them. Strip rename ops from legacy replay; v4+ snapshots are
     // written with renames effective and replay them normally.
     if eng.recovery_legacy_renames {
-        if stmt is .AlterTable { ops, .. } {
+        if stmt is .AlterTable { db: adb, name: anm, ops } {
             let has_rename = false
             let oi: u64 = 0u64
             while oi < ops.len() {
                 if ops[oi] is .RenameTable(_) { has_rename = true }
                 oi = oi + 1u64
             }
-            if has_rename { return false }
+            if has_rename {
+                // legacy servers never moved tables on rename: strip the rename
+                // ops but still apply any other ALTER operations in the statement.
+                // The original SQL is not retained in schema_ddls (false), so a
+                // later v4 checkpoint cannot revive the no-op rename.
+                let kept: Vec<AlterOp> = Vec.with_capacity(ops.len())
+                let ki: u64 = 0u64
+                while ki < ops.len() {
+                    if !(ops[ki] is .RenameTable(_)) { kept.push(ops[ki].clone()) }
+                    ki = ki + 1u64
+                }
+                let stripped = Stmt.AlterTable { db: adb.clone(), name: anm.clone(), ops: move kept }
+                let _ = execute_stmt(mut eng, mut sess, stripped, sql, [], false)
+                return false
+            }
         }
     }
     let _ = execute_stmt(mut eng, mut sess, stmt, sql, [], false)
     true
+}
+
+priv fn wal_append_epoch(mut eng: Engine) needs { std.sys.Fs } {
+    if eng.wal_path.is_empty() { return }
+    ensure_wal_counters(mut eng)
+    let payload = std.bytes.Bytes.with_capacity(1u64)
+    let written = append_wal_frame(mut eng, WAL_KIND_EPOCH, payload.view_of())
+    count_frame(mut eng, written)
 }
 
 priv fn decode_snapshot_row_valid(buf: [u8], end: u64, mut pos: u64) -> RowSlot {
@@ -1726,7 +1749,6 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
         di = di + 1u64
     }
 
-    eng.recovery_legacy_renames = false
     let table_count = read_u32_le(buf, pos).to_u64()
     pos = pos + 4u64
     let ti: u64 = 0u64
@@ -1795,10 +1817,16 @@ priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { s
 priv fn apply_recovery_record(mut eng: Engine, mut sess: Session, r: WalRecord) needs { std.sys.Fs, std.sys.Clock } {
     match r {
         .Ddl { db, sql } => {
-            eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
-            let _ = replay_snapshot_ddl(mut eng, mut sess, db, sql)
+            if replay_snapshot_ddl(mut eng, mut sess, db.clone(), sql.clone()) {
+                eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() })
+            }
         }
         .Commit(ops) => apply_ops_direct(mut eng, ops.view_of()),
+        .Epoch => {
+            // records after the epoch marker were written by a server with
+            // active rename semantics: replay subsequent renames for real
+            eng.recovery_legacy_renames = false
+        }
     }
 }
 
@@ -2068,6 +2096,15 @@ priv fn recover_snapshot_and_wal_injected(mut eng: Engine, fault_after_pages: u6
         wal_replayed = wal_replayed + 1u64
         ri = ri + 1u64
     }
+    // If legacy records were replayed without an epoch marker, this is an
+    // upgrade from a pre-rename-semantics binary: persist the boundary so future
+    // recoveries treat only frames BEFORE the marker as legacy. All writes this
+    // server makes come after recovery completes, so the marker physically
+    // precedes them in the file and torn-tail truncation can never separate them.
+    if eng.recovery_legacy_renames {
+        wal_append_epoch(mut eng)
+        eng.recovery_legacy_renames = false
+    }
     let highest_seen: u64 = 0u64
     if has_snapshot { highest_seen = snap_cpid }
     let mi: u64 = 0u64
@@ -2107,6 +2144,7 @@ priv fn recover_snapshot_and_wal_injected(mut eng: Engine, fault_after_pages: u6
 priv fn clone_wal_record(r: WalRecord) -> WalRecord {
     match r {
         .Ddl { db, sql } => .Ddl { db: db.clone(), sql: sql.clone() },
+        .Epoch => .Epoch,
         .Commit(ops) => {
             let cloned: Vec<TxOp> = Vec.with_capacity(ops.len())
             let i: u64 = 0u64
@@ -2189,6 +2227,7 @@ priv fn ensure_checkpoint_meta(mut eng: Engine) needs { std.sys.Fs } {
         match existing_raw.records[ri] {
             .Ddl { db, sql } => eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() }),
             .Commit(_) => (),
+            .Epoch => (),
         }
         ri = ri + 1u64
     }
