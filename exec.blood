@@ -1294,6 +1294,453 @@ pub fn execute_stmt(
     }
 }
 
+
+// ─── Unknown-function validation (error 1305) ───────────────────────────────
+// MySQL rejects calls to functions it does not implement. Silently evaluating
+// them to NULL corrupts data, so every statement is preflighted before execution.
+
+pub fn expr_unknown_function(x: Expr) -> Option<str> {
+    match x {
+        .Func { name, args, .. } => {
+            if !is_known_function_name(ascii_to_upper(name)) {
+                return .Some(name.clone())
+            }
+            let ai: u64 = 0u64
+            while ai < args.len() {
+                if expr_unknown_function(args[ai]) is .Some(n) { return .Some(n) }
+                ai = ai + 1u64
+            }
+        }
+        .Unary { expr, .. } => { if expr_unknown_function(expr) is .Some(n) { return .Some(n) } }
+        .Binary { left, right, .. } => {
+            if expr_unknown_function(left) is .Some(n) { return .Some(n) }
+            if expr_unknown_function(right) is .Some(n) { return .Some(n) }
+        }
+        .IsNull { expr, .. } => { if expr_unknown_function(expr) is .Some(n) { return .Some(n) } }
+        .Between { expr, lo, hi, .. } => {
+            if expr_unknown_function(expr) is .Some(n) { return .Some(n) }
+            if expr_unknown_function(lo) is .Some(n) { return .Some(n) }
+            if expr_unknown_function(hi) is .Some(n) { return .Some(n) }
+        }
+        .InList { expr, list, .. } => {
+            if expr_unknown_function(expr) is .Some(n) { return .Some(n) }
+            let li: u64 = 0u64
+            while li < list.len() {
+                if expr_unknown_function(list[li]) is .Some(n) { return .Some(n) }
+                li = li + 1u64
+            }
+        }
+        .InSubquery { expr, query, .. } => {
+            if expr_unknown_function(expr) is .Some(n) { return .Some(n) }
+            if select_unknown_function(query) is .Some(n) { return .Some(n) }
+        }
+        .Like { expr, pattern, .. } => {
+            if expr_unknown_function(expr) is .Some(n) { return .Some(n) }
+            if expr_unknown_function(pattern) is .Some(n) { return .Some(n) }
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(op) {
+                if expr_unknown_function(op) is .Some(n) { return .Some(n) }
+            }
+            let bi: u64 = 0u64
+            while bi < branches.len() {
+                if expr_unknown_function(branches[bi].cond) is .Some(n) { return .Some(n) }
+                if expr_unknown_function(branches[bi].then_expr) is .Some(n) { return .Some(n) }
+                bi = bi + 1u64
+            }
+            if else_expr is .Some(ee) {
+                if expr_unknown_function(ee) is .Some(n) { return .Some(n) }
+            }
+        }
+        .Cast { expr, .. } => { if expr_unknown_function(expr) is .Some(n) { return .Some(n) } }
+        .Subquery(query) => { if select_unknown_function(query) is .Some(n) { return .Some(n) } }
+        .Exists { query, .. } => { if select_unknown_function(query) is .Some(n) { return .Some(n) } }
+        .MatchAgainst { cols, query, .. } => {
+            let mi: u64 = 0u64
+            while mi < cols.len() {
+                if expr_unknown_function(cols[mi]) is .Some(n) { return .Some(n) }
+                mi = mi + 1u64
+            }
+            if expr_unknown_function(query) is .Some(n) { return .Some(n) }
+        }
+        .Interval { expr, .. } => { if expr_unknown_function(expr) is .Some(n) { return .Some(n) } }
+        .AssignVar { expr, .. } => { if expr_unknown_function(expr) is .Some(n) { return .Some(n) } }
+        _ => {}
+    }
+    .None
+}
+
+pub fn select_unknown_function(sel: SelectStmt) -> Option<str> {
+    let ci: u64 = 0u64
+    while ci < sel.ctes.len() {
+        if select_unknown_function(sel.ctes[ci].query) is .Some(n) { return .Some(n) }
+        ci = ci + 1u64
+    }
+    if sel.from is .Some(tf) {
+        if factor_unknown_function(tf) is .Some(n) { return .Some(n) }
+    }
+    let ji: u64 = 0u64
+    while ji < sel.joins.len() {
+        if factor_unknown_function(sel.joins[ji].right) is .Some(n) { return .Some(n) }
+        if sel.joins[ji].on_expr is .Some(onx) {
+            if expr_unknown_function(onx) is .Some(n) { return .Some(n) }
+        }
+        ji = ji + 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < sel.items.len() {
+        if expr_unknown_function(sel.items[pi].expr) is .Some(n) { return .Some(n) }
+        pi = pi + 1u64
+    }
+    if sel.where_expr is .Some(wx) {
+        if expr_unknown_function(wx) is .Some(n) { return .Some(n) }
+    }
+    if sel.having is .Some(hx) {
+        if expr_unknown_function(hx) is .Some(n) { return .Some(n) }
+    }
+    let gi: u64 = 0u64
+    while gi < sel.group_by.len() {
+        if expr_unknown_function(sel.group_by[gi]) is .Some(n) { return .Some(n) }
+        gi = gi + 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < sel.order_by.len() {
+        if expr_unknown_function(sel.order_by[oi].expr) is .Some(n) { return .Some(n) }
+        oi = oi + 1u64
+    }
+    if sel.union_next is .Some(un) {
+        if select_unknown_function(un) is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+
+priv fn factor_unknown_function(tf: TableFactor) -> Option<str> {
+    match tf {
+        .Subquery { query, .. } => {
+            if select_unknown_function(query) is .Some(n) { return .Some(n) }
+        }
+        .Grouped { left, joins } => {
+            if factor_unknown_function(left) is .Some(n) { return .Some(n) }
+            let gi: u64 = 0u64
+            while gi < joins.len() {
+                if factor_unknown_function(joins[gi].right) is .Some(n) { return .Some(n) }
+                if joins[gi].on_expr is .Some(onx) {
+                    if expr_unknown_function(onx) is .Some(n) { return .Some(n) }
+                }
+                gi = gi + 1u64
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+pub fn stmt_unknown_function(stmt: Stmt) -> Option<str> {
+    match stmt {
+        .Select(sel) => { if select_unknown_function(sel) is .Some(n) { return .Some(n) } }
+        .ExplainSelect { query } => { if select_unknown_function(query) is .Some(n) { return .Some(n) } }
+        .Insert { rows, select_src, on_dup, .. } => {
+            let ri: u64 = 0u64
+            while ri < rows.len() {
+                let ci: u64 = 0u64
+                while ci < rows[ri].len() {
+                    if expr_unknown_function(rows[ri][ci]) is .Some(n) { return .Some(n) }
+                    ci = ci + 1u64
+                }
+                ri = ri + 1u64
+            }
+            if select_src is .Some(ss) {
+                if select_unknown_function(ss) is .Some(n) { return .Some(n) }
+            }
+            let di: u64 = 0u64
+            while di < on_dup.len() {
+                if expr_unknown_function(on_dup[di].expr) is .Some(n) { return .Some(n) }
+                di = di + 1u64
+            }
+        }
+        .Update { target, joins, sets, where_expr, .. } => {
+            if factor_unknown_function(target) is .Some(n) { return .Some(n) }
+            let ji: u64 = 0u64
+            while ji < joins.len() {
+                if factor_unknown_function(joins[ji].right) is .Some(n) { return .Some(n) }
+                if joins[ji].on_expr is .Some(onx) {
+                    if expr_unknown_function(onx) is .Some(n) { return .Some(n) }
+                }
+                ji = ji + 1u64
+            }
+            let si: u64 = 0u64
+            while si < sets.len() {
+                if expr_unknown_function(sets[si].expr) is .Some(n) { return .Some(n) }
+                si = si + 1u64
+            }
+            if where_expr is .Some(wx) {
+                if expr_unknown_function(wx) is .Some(n) { return .Some(n) }
+            }
+        }
+        .Delete { joins, where_expr, .. } => {
+            let ji: u64 = 0u64
+            while ji < joins.len() {
+                if factor_unknown_function(joins[ji].right) is .Some(n) { return .Some(n) }
+                ji = ji + 1u64
+            }
+            if where_expr is .Some(wx) {
+                if expr_unknown_function(wx) is .Some(n) { return .Some(n) }
+            }
+        }
+        .CreateTable { checks, select_as, .. } => {
+            let ci: u64 = 0u64
+            while ci < checks.len() {
+                if expr_unknown_function(checks[ci]) is .Some(n) { return .Some(n) }
+                ci = ci + 1u64
+            }
+            if select_as is .Some(sa) {
+                if select_unknown_function(sa) is .Some(n) { return .Some(n) }
+            }
+        }
+        .CreateView { query, .. } => { if select_unknown_function(query) is .Some(n) { return .Some(n) } }
+        .SetVars(items) => {
+            let vi: u64 = 0u64
+            while vi < items.len() {
+                if expr_unknown_function(items[vi].expr) is .Some(n) { return .Some(n) }
+                vi = vi + 1u64
+            }
+        }
+        .DoExpr(exprs) => {
+            let di: u64 = 0u64
+            while di < exprs.len() {
+                if expr_unknown_function(exprs[di]) is .Some(n) { return .Some(n) }
+                di = di + 1u64
+            }
+        }
+        .PrepareSql { expr, .. } => { if expr_unknown_function(expr) is .Some(n) { return .Some(n) } }
+        .SetStatement { inner, .. } => { if stmt_unknown_function(inner) is .Some(n) { return .Some(n) } }
+        _ => {}
+    }
+    .None
+}
+
+// ─── Missing-table validation (error 1146) ──────────────────────────────────
+// SELECTs against tables that do not exist must fail loudly instead of returning
+// an empty (or zero-column) result set.
+
+priv fn table_factor_exists(eng: Engine, sess: Session, db: str, name: str, cte_scope: [str]) -> bool {
+    if db.is_empty() && scope_has_cte(cte_scope, ascii_to_lower(name)) { return true }
+    let db_k = resolve_db(db, sess)
+    if db_k == "information_schema" { return true }
+    let tbl_k = ascii_to_lower(name)
+    if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(tbl_k) is .Some(_) { return true }
+        if d.views.get_view(tbl_k) is .Some(_) { return true }
+    }
+    false
+}
+
+pub fn select_missing_table_error(eng: Engine, sess: Session, sel: SelectStmt) -> Option<(u16, str)> {
+    select_missing_table_scoped(eng, sess, sel, [])
+}
+
+priv fn select_missing_table_scoped(eng: Engine, sess: Session, sel: SelectStmt, cte_scope: [str]) -> Option<(u16, str)> {
+    let scope: Vec<str> = Vec.with_capacity(cte_scope.len() + sel.ctes.len())
+    let sc: u64 = 0u64
+    while sc < cte_scope.len() {
+        scope.push(cte_scope[sc].clone())
+        sc = sc + 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < sel.ctes.len() {
+        scope.push(ascii_to_lower(sel.ctes[ci].name))
+        ci = ci + 1u64
+    }
+    let civer: u64 = 0u64
+    while civer < sel.ctes.len() {
+        if select_missing_table_scoped(eng, sess, sel.ctes[civer].query, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
+        civer = civer + 1u64
+    }
+    if sel.from is .Some(tf) {
+        if factor_missing_table_scoped(eng, sess, tf, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
+    }
+    let ji: u64 = 0u64
+    while ji < sel.joins.len() {
+        if factor_missing_table_scoped(eng, sess, sel.joins[ji].right, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
+        if sel.joins[ji].on_expr is .Some(onx) {
+            if expr_missing_table_scoped(eng, sess, onx, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        ji = ji + 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < sel.items.len() {
+        if expr_missing_table_scoped(eng, sess, sel.items[pi].expr, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
+        pi = pi + 1u64
+    }
+    if sel.where_expr is .Some(wx) {
+        if expr_missing_table_scoped(eng, sess, wx, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
+    }
+    if sel.having is .Some(hx) {
+        if expr_missing_table_scoped(eng, sess, hx, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
+    }
+    if sel.union_next is .Some(un) {
+        if select_missing_table_scoped(eng, sess, un, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+    }
+    .None
+}
+
+priv fn factor_missing_table_scoped(eng: Engine, sess: Session, tf: TableFactor, cte_scope: [str]) -> Option<(u16, str)> {
+    match tf {
+        .Base { db, name, .. } => {
+            if !table_factor_exists(eng, sess, db, name, cte_scope) {
+                let db_k = resolve_db(db, sess)
+                return .Some((1146u16, "Table '$db_k.$name' doesn't exist"))
+            }
+        }
+        .Subquery { query, .. } => {
+            if select_missing_table_scoped(eng, sess, query, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Grouped { left, joins } => {
+            if factor_missing_table_scoped(eng, sess, left, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            let gi: u64 = 0u64
+            while gi < joins.len() {
+                if factor_missing_table_scoped(eng, sess, joins[gi].right, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+                if joins[gi].on_expr is .Some(onx2) {
+                    if expr_missing_table_scoped(eng, sess, onx2, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+                }
+                gi = gi + 1u64
+            }
+        }
+    }
+    .None
+}
+
+priv fn expr_missing_table_scoped(eng: Engine, sess: Session, x: Expr, cte_scope: [str]) -> Option<(u16, str)> {
+    match x {
+        .InSubquery { expr, query, .. } => {
+            if expr_missing_table_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            if select_missing_table_scoped(eng, sess, query, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Subquery(query) => {
+            if select_missing_table_scoped(eng, sess, query, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Exists { query, .. } => {
+            if select_missing_table_scoped(eng, sess, query, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Unary { expr, .. } => { if expr_missing_table_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) } }
+        .Binary { left, right, .. } => {
+            if expr_missing_table_scoped(eng, sess, left, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_missing_table_scoped(eng, sess, right, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .IsNull { expr, .. } => { if expr_missing_table_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) } }
+        .Between { expr, lo, hi, .. } => {
+            if expr_missing_table_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_missing_table_scoped(eng, sess, lo, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_missing_table_scoped(eng, sess, hi, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .InList { expr, list, .. } => {
+            if expr_missing_table_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            let li: u64 = 0u64
+            while li < list.len() {
+                if expr_missing_table_scoped(eng, sess, list[li], cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+                li = li + 1u64
+            }
+        }
+        .Like { expr, pattern, .. } => {
+            if expr_missing_table_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_missing_table_scoped(eng, sess, pattern, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(op) {
+                if expr_missing_table_scoped(eng, sess, op, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            }
+            let bi: u64 = 0u64
+            while bi < branches.len() {
+                if expr_missing_table_scoped(eng, sess, branches[bi].cond, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+                if expr_missing_table_scoped(eng, sess, branches[bi].then_expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+                bi = bi + 1u64
+            }
+            if else_expr is .Some(ee) {
+                if expr_missing_table_scoped(eng, sess, ee, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            }
+        }
+        .Cast { expr, .. } => { if expr_missing_table_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) } }
+        .Func { args, .. } => {
+            let ai: u64 = 0u64
+            while ai < args.len() {
+                if expr_missing_table_scoped(eng, sess, args[ai], cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+                ai = ai + 1u64
+            }
+        }
+        .MatchAgainst { cols, query, .. } => {
+            let mi: u64 = 0u64
+            while mi < cols.len() {
+                if expr_missing_table_scoped(eng, sess, cols[mi], cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+                mi = mi + 1u64
+            }
+            if expr_missing_table_scoped(eng, sess, query, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+        }
+        .Interval { expr, .. } => { if expr_missing_table_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) } }
+        .AssignVar { expr, .. } => { if expr_missing_table_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) } }
+        _ => {}
+    }
+    .None
+}
+
+// ─── Advisory lock helpers ───────────────────────────────────────────────────
+
+pub fn release_session_advisory_locks(mut eng: Engine, conn_id: u64) {
+    let keysv = eng.advisory_locks.keys_view()
+    let keys: Vec<str> = []
+    let kv: u64 = 0u64
+    while kv < keysv.len {
+        keys.push(keysv[kv].clone())
+        kv = kv + 1u64
+    }
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki].clone()
+        if eng.advisory_locks.get_view(k) is .Some(owner) {
+            if owner == conn_id {
+                let _ = eng.advisory_locks.remove(k)
+            }
+        }
+        ki = ki + 1u64
+    }
+}
+
+// ─── UPDATE ... JOIN row merging ─────────────────────────────────────────────
+
+priv fn merge_eval_rows(a: EvalRow, b: EvalRow) -> EvalRow {
+    let cn: Vec<str> = Vec.with_capacity(a.col_names.len() + b.col_names.len())
+    let qn: Vec<str> = Vec.with_capacity(a.qual_names.len() + b.qual_names.len())
+    let vv: Vec<Value> = Vec.with_capacity(a.vals.len() + b.vals.len())
+    let i: u64 = 0u64
+    while i < a.col_names.len() {
+        cn.push(a.col_names[i].clone())
+        qn.push(a.qual_names[i].clone())
+        vv.push(a.vals[i].clone())
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < b.col_names.len() {
+        cn.push(b.col_names[j].clone())
+        qn.push(b.qual_names[j].clone())
+        vv.push(b.vals[j].clone())
+        j = j + 1u64
+    }
+    EvalRow { col_names: move cn, qual_names: move qn, vals: move vv }
+}
+
+priv fn null_pad_eval_row(a: EvalRow, shape: ShapedRows) -> EvalRow {
+    let cn: Vec<str> = a.col_names.clone()
+    let qn: Vec<str> = a.qual_names.clone()
+    let vv: Vec<Value> = a.vals.clone()
+    let j: u64 = 0u64
+    while j < shape.col_names.len() {
+        cn.push(shape.col_names[j].clone())
+        qn.push(shape.col_quals[j].clone())
+        vv.push(.Null)
+        j = j + 1u64
+    }
+    EvalRow { col_names: move cn, qual_names: move qn, vals: move vv }
+}
+
 // ─── LOCK TABLES support ─────────────────────────────────────────────────────
 // Explicit table locks are logical (the engine mutex serializes execution).
 // Acquisition is atomic across the whole lock list, so LOCK TABLES itself can
@@ -3630,6 +4077,10 @@ priv fn exec_select(
     // LOCK TABLES enforcement: every table the select can reach (nested too)
     if select_table_access_error(eng, sess, sel) is .Some((lk_code, lk_msg)) {
         return .Err { code: lk_code, sqlstate: "HY000", msg: lk_msg }
+    }
+    // Missing tables must fail loudly with 1146 instead of reading as empty
+    if select_missing_table_error(eng, sess, sel) is .Some((mt_code, mt_msg)) {
+        return .Err { code: mt_code, sqlstate: "42S02", msg: mt_msg }
     }
     // Handle lock acquisition for FOR UPDATE / FOR SHARE
     let lock_mode = sel.lock_mode
@@ -10528,7 +10979,7 @@ priv fn exec_update(
     db: str,
     table: str,
     alias: str,
-    _joins: [JoinClause],
+    joins: [JoinClause],
     sets: [Assignment],
     where_clause: Option<Expr>,
     _order_by: [OrderItem],
@@ -10580,13 +11031,82 @@ priv fn exec_update(
         ci = ci + 1u64
     }
 
+    // Multi-table UPDATE: expand join combinations into a worklist of
+    // (target row index, merged eval row) pairs. With no joins this is exactly
+    // one entry per scanned row, so the single-table path cost is unchanged.
+    let work_rows: Vec<(u64, EvalRow)> = []
+    if joins.len() == 0u64 {
+        let wri: u64 = 0u64
+        while wri < lrows.len() {
+            work_rows.push((wri, EvalRow { col_names: cnames.clone(), qual_names: qnames.clone(), vals: lrows[wri].vals.clone() }))
+            wri = wri + 1u64
+        }
+    } else {
+        let rj_check: u64 = 0u64
+        while rj_check < joins.len() {
+            if joins[rj_check].kind is .Right {
+                if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                return .Err { code: 1064u16, sqlstate: "42000", msg: "UPDATE with RIGHT JOIN is not supported" }
+            }
+            rj_check = rj_check + 1u64
+        }
+        // Materialize each join's right side once (base tables, views, and
+        // derived tables all resolve through the shared table-factor machinery).
+        let shapes: Vec<ShapedRows> = []
+        let sji: u64 = 0u64
+        while sji < joins.len() {
+            let empty_ctes: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)> = Map.new()
+            shapes.push(eval_table_factor(eng, mut sess, joins[sji].right, empty_ctes, EvalRow.empty(), params))
+            sji = sji + 1u64
+        }
+        let wri: u64 = 0u64
+        while wri < lrows.len() {
+            let combos: Vec<EvalRow> = [EvalRow { col_names: cnames.clone(), qual_names: qnames.clone(), vals: lrows[wri].vals.clone() }]
+            let ji2: u64 = 0u64
+            while ji2 < joins.len() {
+                let jc = joins[ji2]
+                let sh = shapes[ji2]
+                let next: Vec<EvalRow> = []
+                let ci2: u64 = 0u64
+                while ci2 < combos.len() {
+                    let matched_any = false
+                    let rj2: u64 = 0u64
+                    while rj2 < sh.rows.len() {
+                        let merged = merge_eval_rows(combos[ci2], sh.rows[rj2].eval_row)
+                        let on_ok = if jc.on_expr is .Some(onx) {
+                            Value.is_truthy(eval_expr(eng, sess, onx, merged, params))
+                        } else { true }
+                        if on_ok {
+                            next.push(merged)
+                            matched_any = true
+                        }
+                        rj2 = rj2 + 1u64
+                    }
+                    if !matched_any && jc.kind is .Left {
+                        next.push(null_pad_eval_row(combos[ci2], sh))
+                    }
+                    ci2 = ci2 + 1u64
+                }
+                combos = move next
+                ji2 = ji2 + 1u64
+            }
+            let cp: u64 = 0u64
+            while cp < combos.len() {
+                work_rows.push((wri, combos[cp].clone()))
+                cp = cp + 1u64
+            }
+            wri = wri + 1u64
+        }
+    }
+
     let upd_ops_mark = sess.tx.ops.len()
     let affected: u64 = 0u64
     let update_last_id: u64 = 0u64
-    let ri: u64 = 0u64
-    while ri < lrows.len() {
+    let wi: u64 = 0u64
+    while wi < work_rows.len() {
         if lim_opt is .Some(lim) { if affected >= lim { break } }
-        let er = EvalRow { col_names: cnames.clone(), qual_names: qnames.clone(), vals: lrows[ri].vals.clone() }
+        let ri = work_rows[wi].0
+        let er = work_rows[wi].1.clone()
         let matched = if where_clause is .Some(w) {
             let wv = eval_expr(eng, sess, w, er, params)
             // Overflow in the predicate is an error, never a truth value:
@@ -10676,7 +11196,7 @@ priv fn exec_update(
             })
             affected = affected + 1u64
         }
-        ri = ri + 1u64
+        wi = wi + 1u64
     }
 
     if implicit_tx {

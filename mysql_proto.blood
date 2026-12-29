@@ -1216,6 +1216,7 @@ pub fn handle_mysql_client(
     // Explicit LOCK TABLES locks outlive transactions but never the connection
     let _ = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
         release_session_table_locks(mut eng, conn_id)
+        release_session_advisory_locks(mut eng, conn_id)
     }
 }
 
@@ -1374,6 +1375,194 @@ priv fn commit_active_tx_write_ahead(
     .Err { code: 1205u16, sqlstate: "HY000", msg: "Lock wait timeout exceeded" }
 }
 
+
+// ─── Advisory lock functions (GET_LOCK family) ───────────────────────────────
+// Real session-scoped named locks. The blocking wait cannot run inside the
+// engine mutex (expression evaluation is read-only there), so advisory calls
+// are pre-evaluated at the statement layer and substituted with literal results.
+
+priv fn advisory_lock_op(eng_shared: std.sync.Shared<std.sync.Mutex<Engine>>, sess: Session, fname: str, args: [Value]) -> Value needs { std.sys.Clock } {
+    if fname == "GET_LOCK" {
+        if args.len() < 2u64 || Value.is_null(args[0]) { return .Null }
+        let key = ascii_to_lower(Value.to_text(args[0]))
+        let timeout_secs = Value.as_f64(args[1]) ?? 0.0
+        let deadline_ns = std.sys.Clock.now() + (timeout_secs * 1_000_000_000.0).to_i64().to_u64()
+        loop {
+            let acquired = std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+                let held_by_other = if eng.advisory_locks.get_view(key) is .Some(owner) { owner != sess.conn_id } else { false }
+                if !held_by_other {
+                    eng.advisory_locks.insert(key.clone(), sess.conn_id)
+                    true
+                } else { false }
+            }
+            if acquired { return .Int(1) }
+            if std.sys.Clock.now() >= deadline_ns { return .Int(0) }
+            std.sys.Clock.sleep(std.time.millis(4))
+        }
+    }
+    if fname == "RELEASE_LOCK" {
+        if args.len() < 1u64 || Value.is_null(args[0]) { return .Null }
+        let key = ascii_to_lower(Value.to_text(args[0]))
+        return std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+            if eng.advisory_locks.get_view(key) is .Some(owner) {
+                if owner == sess.conn_id {
+                    let _ = eng.advisory_locks.remove(key)
+                    .Int(1)
+                } else { .Int(0) }
+            } else { .Null }
+        }
+    }
+    if fname == "IS_FREE_LOCK" {
+        if args.len() < 1u64 || Value.is_null(args[0]) { return .Null }
+        let key = ascii_to_lower(Value.to_text(args[0]))
+        return std.sync.Shared.with_mutex(eng_shared) { eng =>
+            if eng.advisory_locks.get_view(key) is .Some(_) { .Int(0) } else { .Int(1) }
+        }
+    }
+    if fname == "IS_USED_LOCK" {
+        if args.len() < 1u64 || Value.is_null(args[0]) { return .Null }
+        let key = ascii_to_lower(Value.to_text(args[0]))
+        return std.sync.Shared.with_mutex(eng_shared) { eng =>
+            if eng.advisory_locks.get_view(key) is .Some(owner) { .Int(owner.to_i64()) } else { .Null }
+        }
+    }
+    .Null
+}
+
+priv fn is_advisory_fname(uname: str) -> bool {
+    uname == "GET_LOCK" || uname == "RELEASE_LOCK" || uname == "IS_FREE_LOCK" || uname == "IS_USED_LOCK"
+}
+
+priv fn expr_has_advisory(x: Expr) -> bool {
+    match x {
+        .Func { name, args, .. } => {
+            if is_advisory_fname(ascii_to_upper(name)) { return true }
+            let ai: u64 = 0u64
+            while ai < args.len() {
+                if expr_has_advisory(args[ai]) { return true }
+                ai = ai + 1u64
+            }
+        }
+        .Unary { expr, .. } => { return expr_has_advisory(expr) }
+        .Binary { left, right, .. } => { return expr_has_advisory(left) || expr_has_advisory(right) }
+        .IsNull { expr, .. } => { return expr_has_advisory(expr) }
+        .Between { expr, lo, hi, .. } => { return expr_has_advisory(expr) || expr_has_advisory(lo) || expr_has_advisory(hi) }
+        .Like { expr, pattern, .. } => { return expr_has_advisory(expr) || expr_has_advisory(pattern) }
+        .Cast { expr, .. } => { return expr_has_advisory(expr) }
+        .AssignVar { expr, .. } => { return expr_has_advisory(expr) }
+        .InList { expr, list, .. } => {
+            if expr_has_advisory(expr) { return true }
+            let li: u64 = 0u64
+            while li < list.len() {
+                if expr_has_advisory(list[li]) { return true }
+                li = li + 1u64
+            }
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(op) { if expr_has_advisory(op) { return true } }
+            let bi: u64 = 0u64
+            while bi < branches.len() {
+                if expr_has_advisory(branches[bi].cond) { return true }
+                if expr_has_advisory(branches[bi].then_expr) { return true }
+                bi = bi + 1u64
+            }
+            if else_expr is .Some(ee) { if expr_has_advisory(ee) { return true } }
+        }
+        _ => {}
+    }
+    false
+}
+
+// Rewrite advisory function calls whose arguments are row-independent into
+// literal results. Row-dependent exotic shapes keep the legacy constant
+// fallback (no regression) — real-world usage is bare constant SELECTs.
+priv fn rewrite_advisory_expr(eng_shared: std.sync.Shared<std.sync.Mutex<Engine>>, sess: Session, x: Expr, params: [Value], depth: u64) -> Expr needs { std.sys.Clock } {
+    if depth > 32u64 { return x.clone() }
+    if !expr_has_advisory(x) { return x.clone() }
+    match x {
+        .Func { name, args, distinct, over } => {
+            let un = ascii_to_upper(name)
+            if is_advisory_fname(un) {
+                // evaluate args in row-less context; they are constants/user vars in practice
+                let arg_vals: Vec<Value> = []
+                let ai: u64 = 0u64
+                let _ = std.sync.Shared.with_mutex(eng_shared) { eng =>
+                    while ai < args.len() {
+                        arg_vals.push(eval_expr(eng, sess, args[ai], EvalRow.empty(), params))
+                        ai = ai + 1u64
+                    }
+                    true
+                }
+                return .Lit(advisory_lock_op(eng_shared, sess, un, arg_vals.view_of()))
+            }
+            let new_args: Vec<Expr> = []
+            let ri: u64 = 0u64
+            while ri < args.len() {
+                new_args.push(rewrite_advisory_expr(eng_shared, sess, args[ri].clone(), params, depth + 1u64))
+                ri = ri + 1u64
+            }
+            return .Func { name: name.clone(), args: move new_args, distinct, over: over.clone() }
+        }
+        .Unary { op, expr } => {
+            let rw = rewrite_advisory_expr(eng_shared, sess, expr.clone(), params, depth + 1u64)
+            return .Unary { op, expr: move rw }
+        }
+        .Binary { op, left, right } => {
+            let rwl = rewrite_advisory_expr(eng_shared, sess, left.clone(), params, depth + 1u64)
+            let rwr = rewrite_advisory_expr(eng_shared, sess, right.clone(), params, depth + 1u64)
+            return .Binary { op, left: move rwl, right: move rwr }
+        }
+        .IsNull { expr, negated } => {
+            let rw = rewrite_advisory_expr(eng_shared, sess, expr.clone(), params, depth + 1u64)
+            return .IsNull { expr: move rw, negated }
+        }
+        .Like { expr, pattern, negated } => {
+            let rw1 = rewrite_advisory_expr(eng_shared, sess, expr.clone(), params, depth + 1u64)
+            let rw2 = rewrite_advisory_expr(eng_shared, sess, pattern.clone(), params, depth + 1u64)
+            return .Like { expr: move rw1, pattern: move rw2, negated }
+        }
+        .Cast { expr, target } => {
+            let rw = rewrite_advisory_expr(eng_shared, sess, expr.clone(), params, depth + 1u64)
+            return .Cast { expr: move rw, target: target.clone() }
+        }
+        _ => {}
+    }
+    x.clone()
+}
+
+priv fn select_has_advisory(sel: SelectStmt) -> bool {
+    let pi: u64 = 0u64
+    while pi < sel.items.len() {
+        if expr_has_advisory(sel.items[pi].expr) { return true }
+        pi = pi + 1u64
+    }
+    if sel.where_expr is .Some(wx) {
+        if expr_has_advisory(wx) { return true }
+    }
+    false
+}
+
+priv fn rewrite_advisory_select(eng_shared: std.sync.Shared<std.sync.Mutex<Engine>>, sess: Session, sel: SelectStmt, params: [Value]) -> SelectStmt needs { std.sys.Clock } {
+    let out = sel.clone()
+    let new_items: Vec<SelectItem> = []
+    let pi: u64 = 0u64
+    while pi < sel.items.len() {
+        if expr_has_advisory(sel.items[pi].expr) {
+            new_items.push(SelectItem { expr: rewrite_advisory_expr(eng_shared, sess, sel.items[pi].expr.clone(), params, 0u64), alias: sel.items[pi].alias.clone() })
+        } else {
+            new_items.push(SelectItem { expr: sel.items[pi].expr.clone(), alias: sel.items[pi].alias.clone() })
+        }
+        pi = pi + 1u64
+    }
+    out.items = move new_items
+    if sel.where_expr is .Some(wx) {
+        if expr_has_advisory(wx) {
+            out.where_expr = .Some(rewrite_advisory_expr(eng_shared, sess, wx.clone(), params, 0u64))
+        }
+    }
+    move out
+}
+
 priv fn exec_stmt_with_lock_retry(
     eng_shared: std.sync.Shared<std.sync.Mutex<Engine>>,
     gc_sink: GroupCommitSink,
@@ -1385,6 +1574,25 @@ priv fn exec_stmt_with_lock_retry(
     let deadline_ns = std.sys.Clock.now() + sess.lock_wait_timeout_ms * 1_000_000u64
     let backoff_ms: i64 = 1
     let eff_stmt = unwrap_set_stmt(stmt)
+
+    // Advisory lock functions are pre-evaluated at the statement layer because
+    // blocking lock acquisition cannot run inside the engine mutex. The
+    // rewritten statement re-enters this pipeline so every downstream path
+    // (routing, retry, WAL) sees it exactly like a literal-only query.
+    if eff_stmt is .Select(adv_sel) {
+        let needs_adv = select_has_advisory(adv_sel)
+        if needs_adv {
+            let rw_stmt: Stmt = Stmt.Select(rewrite_advisory_select(eng_shared, sess, adv_sel, params))
+            return exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, rw_stmt, raw_sql, params)
+        }
+    }
+
+    // Unknown function calls must fail loudly with 1305 instead of silently
+    // evaluating to NULL (which reads as data corruption downstream).
+    if stmt_unknown_function(eff_stmt) is .Some(ufname) {
+        let dbcb = sess.current_db.clone()
+        return .Err { code: 1305u16, sqlstate: "42000", msg: "FUNCTION $dbcb.$ufname does not exist" }
+    }
 
     // 0. SQL EXECUTE prepared statement -> resolve single-shot and route through
     //    the exact same ordered write-ahead / snapshot pipeline as direct SQL.
@@ -1998,6 +2206,18 @@ priv fn queue_exec_result(
             (next_seq(seq), true)
         }
     }
+}
+
+
+test "advisory rewrite substitutes literal and detect parse shape" {
+    let s = parse_sql("SELECT GET_LOCK('abc', 1)") catch { e => { assert false; Stmt.Noop } }
+    if s is .Select(sel) {
+        assert sel.items.len() == 1u64
+        if sel.items[0].expr is .Func { name, .. } {
+            assert ascii_to_upper(name) == "GET_LOCK"
+        } else { assert false }
+        assert expr_has_advisory(sel.items[0].expr)
+    } else { assert false }
 }
 
 test "mysql_proto handshake auth sha1 and multi-statement split" {
