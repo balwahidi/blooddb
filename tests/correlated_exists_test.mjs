@@ -79,6 +79,51 @@ chk('cross-type exists no crash', Array.isArray(r4));
 const [r5] = await conn.query('SELECT COUNT(*) c FROM t1 WHERE EXISTS (SELECT 1 FROM t2 sub WHERE sub.k = t1.k AND sub.id > 0 AND sub.val = 0)');
 chk('equality-plus-residual exact', Number(r5[0].c) === 1000);
 
+
+// aggregate-projection EXISTS must NOT be decorrelated: SELECT COUNT(*) always
+// returns one row, so EXISTS is true even for unmatched parents
+const [r6] = await conn.query('SELECT COUNT(*) c FROM t1 WHERE EXISTS (SELECT COUNT(*) FROM t2 sub WHERE sub.k = 999999 AND sub.k = t1.k)');
+chk('aggregate exists always true', Number(r6[0].c) === 1000);
+
+// decimal keys: exact matches hit, distinct values past 6 places never collide
+await conn.query('CREATE TABLE dp (k DECIMAL(20,8) PRIMARY KEY, tag INT)');
+await conn.query('CREATE TABLE dc (id INT PRIMARY KEY, k DECIMAL(20,8), val INT)');
+await conn.query("INSERT INTO dp VALUES (1.00000001,1),(1.00000002,2),(2.5,3)");
+await conn.query("INSERT INTO dc VALUES (1,1.00000001,5),(2,2.50000000,5)");
+const [r7] = await conn.query('SELECT k FROM dp WHERE EXISTS (SELECT 1 FROM dc sub WHERE sub.k = dp.k AND sub.val = 5) ORDER BY k');
+chk('decimal exact match hit', r7.length === 2 && Number(r7[0].k) === 1.00000001 && Number(r7[1].k) === 2.5);
+chk('decimal near-miss no false match', !r7.some(r => Number(r.k) === 1.00000002));
+
+// equal decimals at different scales match (1.50000000 vs 1.5)
+await conn.query("INSERT INTO dp VALUES (1.50000000,4)");
+await conn.query("INSERT INTO dc VALUES (3,1.5,5)");
+const [r7b] = await conn.query('SELECT COUNT(*) c FROM dp WHERE EXISTS (SELECT 1 FROM dc sub WHERE sub.k = dp.k AND sub.val = 5 AND dp.k = 1.5)');
+chk('decimal cross-scale equality', Number(r7b[0].c) === 1);
+
+// overflow in the correlated outer expression must raise 1690, never a boolean
+await conn.query('CREATE TABLE ov1 (k BIGINT PRIMARY KEY)');
+await conn.query("INSERT INTO ov1 VALUES (9223372036854775807)");
+let ovfErr = null;
+try {
+    await conn.query('SELECT k FROM ov1 WHERE EXISTS (SELECT 1 FROM t2 sub WHERE sub.k = ov1.k * 9223372036854775807 AND sub.val >= 0)');
+} catch (e) { ovfErr = e.errno; }
+chk('overflow outer key raises 1690', ovfErr === 1690);
+
+// overflow inside the residual inner predicate must also raise 1690
+let ovfErr2 = null;
+try {
+    await conn.query('SELECT COUNT(*) c FROM t1 WHERE EXISTS (SELECT 1 FROM t2 sub WHERE sub.k = t1.k AND sub.val + 9223372036854775807 > 0) LIMIT 5');
+} catch (e) { ovfErr2 = e.errno; }
+chk('overflow residual raises 1690', ovfErr2 === 1690);
+
+// mixed-case alias qualification must still decorrelate correctly and fast
+await conn.query('CREATE TABLE mc_o (k INT PRIMARY KEY)');
+await conn.query("INSERT INTO mc_o VALUES (2),(3)");
+const t8 = Date.now();
+const [r8] = await conn.query('SELECT k FROM mc_o WHERE EXISTS (SELECT 1 FROM t2 Sub WHERE Sub.k = mc_o.k AND sub.parent_id IS NULL AND SUB.val > 0)');
+chk('mixed-case alias exact result', r8.length === 1 && Number(r8[0].k) === 2);
+chk('mixed-case alias fast (decorrelated)', Date.now() - t8 < 100);
+
 console.log(`xs-test: ${pass} pass ${fail} fail`);
 await conn.end();
 srv.kill('SIGKILL');
