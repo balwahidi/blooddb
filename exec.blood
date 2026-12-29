@@ -414,6 +414,15 @@ pub fn execute_stmt(
                     }
                     return .Err { code: 1050u16, sqlstate: "42S01", msg: "Table '$name' already exists" }
                 }
+                let bad_primary = false
+                let bpi: u64 = 0u64
+                while bpi < indexes.len() {
+                    if indexes[bpi].kind != .Primary && ascii_to_lower(indexes[bpi].name.clone()) == "primary" { bad_primary = true; break }
+                    bpi = bpi + 1u64
+                }
+                if bad_primary {
+                    return .Err { code: 1280u16, sqlstate: "42000", msg: "Incorrect index name 'PRIMARY'" }
+                }
                 let t = Table.new(name.clone(), cols.clone(), indexes.clone(), foreign_keys.clone())
                 let cki: u64 = 0u64
                 while cki < checks.len() {
@@ -762,6 +771,9 @@ pub fn execute_stmt(
         .CreateIndex { db, table, def } => {
             let target_db = resolve_db(db, sess)
             let tbl_k = ascii_to_lower(table)
+            if def.kind != .Primary && ascii_to_lower(def.name.clone()) == "primary" {
+                return .Err { code: 1280u16, sqlstate: "42000", msg: "Incorrect index name 'PRIMARY'" }
+            }
             let found = false
             if eng.dbs.remove(target_db) is .Some(d) {
                 if d.tables.remove(tbl_k) is .Some(t) {
@@ -778,8 +790,41 @@ pub fn execute_stmt(
             .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" }
         }
 
-        .DropIndex { .. } => {
-            .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+        .DropIndex { db, table, name } => {
+            let target_db = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(table)
+            let dk = ascii_to_lower(name)
+            let found = false
+            if eng.dbs.remove(target_db) is .Some(d) {
+                if d.tables.remove(tbl_k) is .Some(t) {
+                    let kept: Vec<TableIndex> = []
+                    let ki2: u64 = 0u64
+                    while ki2 < t.indexes.len() {
+                        if ascii_to_lower(t.indexes[ki2].def.name.clone()) != dk {
+                            kept.push(t.indexes[ki2].clone())
+                        }
+                        ki2 = ki2 + 1u64
+                    }
+                    t.indexes = move kept
+                    let keptft: Vec<FulltextIndex> = []
+                    let kf2: u64 = 0u64
+                    while kf2 < t.fulltext.len() {
+                        if ascii_to_lower(t.fulltext[kf2].name.clone()) != dk {
+                            keptft.push(t.fulltext[kf2].clone())
+                        }
+                        kf2 = kf2 + 1u64
+                    }
+                    t.fulltext = move keptft
+                    d.tables.insert(tbl_k, move t)
+                    found = true
+                }
+                eng.dbs.insert(target_db.clone(), move d)
+            }
+            if found {
+                if log_wal { wal_log_ddl(mut eng, target_db, raw_sql) }
+                return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
+            }
+            .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" }
         }
 
         .AlterTable { db, name, ops } => {
@@ -956,6 +1001,9 @@ pub fn execute_stmt(
                                 }
                             }
                             .AddIndex(idef) => {
+                                if idef.kind != .Primary && ascii_to_lower(idef.name.clone()) == "primary" {
+                                    return .Err { code: 1280u16, sqlstate: "42000", msg: "Incorrect index name 'PRIMARY'" }
+                                }
                                 // MariaDB idempotent migration extension: skip when an
                                 // index of the same name is already present
                                 let dup_idx = false
@@ -984,6 +1032,30 @@ pub fn execute_stmt(
                                 if !dup_idx {
                                     add_index_to_table(mut t, eng.page_store, idef.clone())
                                 }
+                            }
+                            .DropIndex(di_name) => {
+                                // drop from both the secondary and full-text slots:
+                                // a full-text index dropped by name must actually go
+                                // away, not silently survive while reporting success
+                                let dk = ascii_to_lower(di_name.clone())
+                                let kept: Vec<TableIndex> = []
+                                let ki2: u64 = 0u64
+                                while ki2 < t.indexes.len() {
+                                    if ascii_to_lower(t.indexes[ki2].def.name.clone()) != dk {
+                                        kept.push(t.indexes[ki2].clone())
+                                    }
+                                    ki2 = ki2 + 1u64
+                                }
+                                t.indexes = move kept
+                                let keptft: Vec<FulltextIndex> = []
+                                let kf2: u64 = 0u64
+                                while kf2 < t.fulltext.len() {
+                                    if ascii_to_lower(t.fulltext[kf2].name.clone()) != dk {
+                                        keptft.push(t.fulltext[kf2].clone())
+                                    }
+                                    kf2 = kf2 + 1u64
+                                }
+                                t.fulltext = move keptft
                             }
                             .AddForeignKey(fk) => {
                                 let dup_fk = false

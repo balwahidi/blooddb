@@ -1796,7 +1796,12 @@ pub fn eval_scalar_func(
                     return .Null
                 }
             }
-            return .Int(if json_contains_val(target, Value.to_text(args[1])) { 1 } else { 0 })
+            // malformed JSON can never match: validate both documents before
+            // containment so garbage like '[}' yields NULL instead of a
+            // scanner artifact comparing true
+            let cand = Value.to_text(args[1])
+            if !json_valid_syntax(target) || !json_valid_syntax(cand) { return .Null }
+            return .Int(if json_contains_val(target, cand) { 1 } else { 0 })
         }
         return .Null
     }

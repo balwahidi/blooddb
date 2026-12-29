@@ -150,6 +150,32 @@ chk('json_set invalid-json string stays quoted', JSON.parse(r.s).b === '{hello')
 [r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '{"k":5}') s`);
 chk('json_set valid-json string stays raw', typeof JSON.parse(r.s).b === 'object' && JSON.parse(r.s).b.k === 5);
 
+// ── review round 3: PRIMARY name rejection, fulltext drop, malformed contains ──
+let primaryRejected = false;
+try { await conn.query('CREATE TABLE pbad (id INT, FULLTEXT KEY `PRIMARY` (id))'); } catch (e) { primaryRejected = e.errno === 1280; }
+chk('create fulltext named PRIMARY rejected 1280', primaryRejected);
+primaryRejected = false;
+try { await conn.query('CREATE TABLE px (id INT)'); await conn.query('CREATE FULLTEXT INDEX `PRIMARY` ON px (id)'); } catch (e) { primaryRejected = e.errno === 1280; }
+chk('create index named PRIMARY rejected 1280', primaryRejected);
+primaryRejected = false;
+try { await conn.query('ALTER TABLE px ADD INDEX `PRIMARY` (id)'); } catch (e) { primaryRejected = e.errno === 1280; }
+chk('alter add index named PRIMARY rejected 1280', primaryRejected);
+await conn.query('CREATE TABLE IF NOT EXISTS ftt (id INT PRIMARY KEY, body TEXT)');
+await conn.query('ALTER TABLE ftt ADD FULLTEXT INDEX IF NOT EXISTS ft_body (body)');
+await conn.query('ALTER TABLE ftt DROP INDEX ft_body');
+let [ftd] = await conn.query("SELECT COUNT(*) c FROM information_schema.statistics WHERE TABLE_NAME='ftt' AND INDEX_NAME='ft_body'");
+chk('alter drop index removes fulltext', String(ftd[0].c) === '0');
+await conn.query('ALTER TABLE ftt ADD FULLTEXT INDEX ft2 (body)');
+await conn.query('DROP INDEX ft2 ON ftt');
+[ftd] = await conn.query("SELECT COUNT(*) c FROM information_schema.statistics WHERE TABLE_NAME='ftt' AND INDEX_NAME='ft2'");
+chk('drop index statement removes fulltext', String(ftd[0].c) === '0');
+[r] = await q1(`SELECT JSON_CONTAINS('[}', '[}') c`);
+chk('json_contains malformed returns null', r.c === null);
+[r] = await q1(`SELECT JSON_CONTAINS('{"a":1}', '[}') c`);
+chk('json_contains malformed candidate null', r.c === null);
+[r] = await q1(`SELECT JSON_CONTAINS('{"a":1,"b":[1,2]}', '{"b":[1]}') c`);
+chk('json_contains valid still matches', String(r.c) === '1');
+
 // ── information_schema review round 2 ──
 await conn.query('CREATE TABLE par_t (id INT PRIMARY KEY, code INT, UNIQUE KEY uq_code (code))');
 await conn.query('CREATE TABLE chi_t (id INT PRIMARY KEY, par_id INT, par_code INT, CONSTRAINT fk_p FOREIGN KEY (par_id) REFERENCES par_t(id) ON DELETE CASCADE, CONSTRAINT fk_c FOREIGN KEY (par_code) REFERENCES par_t(code))');
@@ -183,7 +209,7 @@ chk('json_contains escaped key match', String(r.c) === '1');
 [r] = await q1(`SELECT JSON_CONTAINS('[1,2', '1') c`);
 chk('json_contains malformed array terminates', true);
 // fulltext guarded rerun dedups
-await conn.query('CREATE TABLE ftt (id INT PRIMARY KEY, body TEXT)');
+await conn.query('CREATE TABLE IF NOT EXISTS ftt (id INT PRIMARY KEY, body TEXT)');
 await conn.query('ALTER TABLE ftt ADD FULLTEXT INDEX IF NOT EXISTS ft_body (body)');
 await conn.query('ALTER TABLE ftt ADD FULLTEXT INDEX IF NOT EXISTS ft_body (body)');
 const [ftc] = await conn.query("SELECT COUNT(*) c FROM information_schema.statistics WHERE TABLE_NAME='ftt' AND INDEX_NAME='ft_body'");
