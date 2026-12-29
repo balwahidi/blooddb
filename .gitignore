@@ -7,3 +7,5 @@
 *.o
 *.obj
 /blooddb
+admin/node_modules/
+blooddb-backups/
