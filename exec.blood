@@ -3727,14 +3727,20 @@ pub fn eval_expr(
             let lv = eval_expr(eng, sess, left, row, params)
             let rv = eval_expr(eng, sess, right, row, params)
             let dec_ovf = (lv is .Dec(ld) && Decimal.is_overflow(ld)) || (rv is .Dec(rd) && Decimal.is_overflow(rd))
+            // IEEE-754 / SQL semantics: any comparison involving NaN is false
+            // (except !=, which is true). Value.cmp keeps its total ordering
+            // for sorting/dedup/memo keys, but predicates must not match NaN.
+            let nan_cmp = false
+            if lv is .Float(nl) && nl != nl { nan_cmp = true }
+            if rv is .Float(nr) && nr != nr { nan_cmp = true }
             match op {
                 .NullSafeEq => if dec_ovf { .Dec(Decimal.overflow()) } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) },
-                .Eq => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) },
-                .Neq => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) },
-                .Lt => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) },
-                .Le => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) },
-                .Gt => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) },
-                .Ge => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) },
+                .Eq => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else if nan_cmp { .Int(0) } else { .Int(if Value.cmp(lv, rv) == Ordering.Equal { 1 } else { 0 }) },
+                .Neq => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else if nan_cmp { .Int(1) } else { .Int(if Value.cmp(lv, rv) != Ordering.Equal { 1 } else { 0 }) },
+                .Lt => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else if nan_cmp { .Int(0) } else { .Int(if Value.cmp(lv, rv) == Ordering.Less { 1 } else { 0 }) },
+                .Le => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else if nan_cmp { .Int(0) } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) },
+                .Gt => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else if nan_cmp { .Int(0) } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) },
+                .Ge => if dec_ovf { .Dec(Decimal.overflow()) } else if Value.is_null(lv) || Value.is_null(rv) { .Null } else if nan_cmp { .Int(0) } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) },
                 .JsonExtract => {
                     if Value.is_null(lv) || Value.is_null(rv) { .Null }
                     else { json_extract_path(Value.to_text(lv), Value.to_text(rv), false) }
@@ -11879,8 +11885,24 @@ priv fn is_fast_indexed_single_table_select(
     }
     let t_opt: Option<bool> = if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
-            if extract_eq_pred(w, eng, sess, params) is .Some((col_eq, _)) {
-                if t.col_index(ascii_to_lower(col_eq)) is .Some(ci) {
+            if extract_eq_pred(w, eng, sess, params) is .Some((col_eq, val_eq)) {
+                // probes the index scan itself declines (NaN, or a rounded
+                // DOUBLE outside +/-2^53 on an integer column) are NOT fast:
+                // routing them here would full-scan under Mutex<Engine>
+                let probe_declined = false
+                if val_eq is .Float(feq) {
+                    if feq != feq { probe_declined = true }
+                    if t.col_index(ascii_to_lower(col_eq)) is .Some(ci0) {
+                        let int_col0 = match t.cols[ci0].ty {
+                            .TinyInt | .SmallInt | .Int | .BigInt => true,
+                            _ => false,
+                        }
+                        if int_col0 && (!std.f64.is_finite(feq) || feq != std.f64.trunc(feq) || feq <= -9007199254740992.0 || feq >= 9007199254740992.0) {
+                            probe_declined = true
+                        }
+                    }
+                }
+                if !probe_declined && t.col_index(ascii_to_lower(col_eq)) is .Some(ci) {
                     if t.pk_int_col is .Some(pk_ci) && pk_ci == ci { return true }
                     let ii: u64 = 0u64
                     while ii < t.indexes.len() {
