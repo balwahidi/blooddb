@@ -1525,6 +1525,44 @@ priv fn rewrite_advisory_expr(eng_shared: std.sync.Shared<std.sync.Mutex<Engine>
             let rw = rewrite_advisory_expr(eng_shared, sess, expr.clone(), params, depth + 1u64)
             return .Cast { expr: move rw, target: target.clone() }
         }
+        .Case { operand, branches, else_expr } => {
+            let rwop: Option<Expr> = if operand is .Some(opx) {
+                .Some(rewrite_advisory_expr(eng_shared, sess, opx.clone(), params, depth + 1u64))
+            } else { .None }
+            let rwbr: Vec<WhenBranch> = []
+            let bi: u64 = 0u64
+            while bi < branches.len() {
+                rwbr.push(WhenBranch {
+                    cond: rewrite_advisory_expr(eng_shared, sess, branches[bi].cond.clone(), params, depth + 1u64),
+                    then_expr: rewrite_advisory_expr(eng_shared, sess, branches[bi].then_expr.clone(), params, depth + 1u64),
+                })
+                bi = bi + 1u64
+            }
+            let rwel: Option<Expr> = if else_expr is .Some(eex) {
+                .Some(rewrite_advisory_expr(eng_shared, sess, eex.clone(), params, depth + 1u64))
+            } else { .None }
+            return .Case { operand: move rwop, branches: move rwbr, else_expr: move rwel }
+        }
+        .Between { expr, lo, hi, negated } => {
+            let rw1 = rewrite_advisory_expr(eng_shared, sess, expr.clone(), params, depth + 1u64)
+            let rw2 = rewrite_advisory_expr(eng_shared, sess, lo.clone(), params, depth + 1u64)
+            let rw3 = rewrite_advisory_expr(eng_shared, sess, hi.clone(), params, depth + 1u64)
+            return .Between { expr: move rw1, lo: move rw2, hi: move rw3, negated }
+        }
+        .InList { expr, list, negated } => {
+            let rw1 = rewrite_advisory_expr(eng_shared, sess, expr.clone(), params, depth + 1u64)
+            let rwl: Vec<Expr> = []
+            let li: u64 = 0u64
+            while li < list.len() {
+                rwl.push(rewrite_advisory_expr(eng_shared, sess, list[li].clone(), params, depth + 1u64))
+                li = li + 1u64
+            }
+            return .InList { expr: move rw1, list: move rwl, negated }
+        }
+        .AssignVar { name, expr } => {
+            let rw = rewrite_advisory_expr(eng_shared, sess, expr.clone(), params, depth + 1u64)
+            return .AssignVar { name: name.clone(), expr: move rw }
+        }
         _ => {}
     }
     x.clone()
@@ -1591,7 +1629,14 @@ priv fn exec_stmt_with_lock_retry(
     if eff_stmt is .Select(adv_sel) {
         let needs_adv = select_has_advisory(adv_sel)
         if needs_adv {
-            let rw_stmt: Stmt = Stmt.Select(rewrite_advisory_select(eng_shared, sess, adv_sel, params))
+            let rw_sel = rewrite_advisory_select(eng_shared, sess, adv_sel, params)
+            // Rewriting must eliminate every advisory call in one pass; any survivor
+            // (e.g. nested inside a subquery the statement layer cannot pre-evaluate)
+            // would re-enter this path forever, so fail loudly instead of recursing.
+            if select_has_advisory(rw_sel) {
+                return .Err { code: 1105u16, sqlstate: "HY000", msg: "advisory lock functions are not supported in this nested context" }
+            }
+            let rw_stmt: Stmt = Stmt.Select(rw_sel)
             return exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, rw_stmt, raw_sql, params)
         }
     }

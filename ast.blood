@@ -137,6 +137,7 @@ pub struct CteDef {
     pub name: str,
     pub cols: Vec<str>,
     pub query: SelectStmt,
+    pub recursive: bool,
 }
 
 @derive(Copy, Eq)

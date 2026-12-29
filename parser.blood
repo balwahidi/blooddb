@@ -1235,7 +1235,7 @@ priv fn Parser.parse_delete_stmt(mut p: Parser) -> Stmt fails { ParseError } {
 priv fn Parser.parse_select_stmt(mut p: Parser) -> SelectStmt fails { ParseError } {
     let ctes: Vec<CteDef> = []
     if p.eat_kw("WITH") {
-        let _ = p.eat_kw("RECURSIVE")
+        let with_recursive = p.eat_kw("RECURSIVE")
         loop {
             let name = p.parse_ident()?
             // optional column list: WITH x (c1, c2, ...) AS (...) renames output columns
@@ -1251,7 +1251,7 @@ priv fn Parser.parse_select_stmt(mut p: Parser) -> SelectStmt fails { ParseError
             p.expect_kind(.LParen, "(")?
             let q = p.parse_select_stmt()?
             p.expect_kind(.RParen, ")")?
-            ctes.push(CteDef { name, cols: move ccols, query: q })
+            ctes.push(CteDef { name, cols: move ccols, query: q, recursive: with_recursive })
             if !p.eat_kind(.Comma) { break }
         }
     }

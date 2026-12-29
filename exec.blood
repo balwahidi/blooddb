@@ -1539,6 +1539,138 @@ pub fn select_missing_table_error(eng: Engine, sess: Session, sel: SelectStmt) -
     select_missing_table_scoped(eng, sess, sel, [])
 }
 
+// True when any table factor reachable from the select names `name` (lowercase),
+// descending into derived tables, subqueries, CTE bodies, and UNION branches.
+priv fn factor_refs_table_name(tf: TableFactor, name: str) -> bool {
+    match tf {
+        .Base { name: tname, .. } => ascii_to_lower(tname) == name,
+        .Subquery { query, .. } => select_refs_table_name(query, name),
+        .Grouped { left, joins } => {
+            if factor_refs_table_name(left, name) { return true }
+            let gi: u64 = 0u64
+            while gi < joins.len() {
+                if factor_refs_table_name(joins[gi].right, name) { return true }
+                gi = gi + 1u64
+            }
+            false
+        }
+    }
+}
+
+priv fn expr_refs_table_name(x: Expr, name: str) -> bool {
+    match x {
+        .Subquery(sub) => select_refs_table_name(sub, name),
+        .Exists { query, .. } => select_refs_table_name(query, name),
+        .Unary { expr, .. } => expr_refs_table_name(expr, name),
+        .Binary { left, right, .. } => expr_refs_table_name(left, name) || expr_refs_table_name(right, name),
+        .IsNull { expr, .. } => expr_refs_table_name(expr, name),
+        .Between { expr, lo, hi, .. } => expr_refs_table_name(expr, name) || expr_refs_table_name(lo, name) || expr_refs_table_name(hi, name),
+        .Like { expr, pattern, .. } => expr_refs_table_name(expr, name) || expr_refs_table_name(pattern, name),
+        .Cast { expr, .. } => expr_refs_table_name(expr, name),
+        .AssignVar { expr, .. } => expr_refs_table_name(expr, name),
+        .InList { expr, list, .. } => {
+            if expr_refs_table_name(expr, name) { return true }
+            let li: u64 = 0u64
+            while li < list.len() {
+                if expr_refs_table_name(list[li], name) { return true }
+                li = li + 1u64
+            }
+            false
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(op) { if expr_refs_table_name(op, name) { return true } }
+            let bi: u64 = 0u64
+            while bi < branches.len() {
+                if expr_refs_table_name(branches[bi].cond, name) { return true }
+                if expr_refs_table_name(branches[bi].then_expr, name) { return true }
+                bi = bi + 1u64
+            }
+            if else_expr is .Some(ee) { if expr_refs_table_name(ee, name) { return true } }
+            false
+        }
+        .Func { args, .. } => {
+            let ai: u64 = 0u64
+            while ai < args.len() {
+                if expr_refs_table_name(args[ai], name) { return true }
+                ai = ai + 1u64
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn select_refs_table_name(sel: SelectStmt, name: str) -> bool {
+    let ci: u64 = 0u64
+    while ci < sel.ctes.len() {
+        if select_refs_table_name(sel.ctes[ci].query, name) { return true }
+        ci = ci + 1u64
+    }
+    if sel.from is .Some(tf) {
+        if factor_refs_table_name(tf, name) { return true }
+    }
+    let ji: u64 = 0u64
+    while ji < sel.joins.len() {
+        if factor_refs_table_name(sel.joins[ji].right, name) { return true }
+        if sel.joins[ji].on_expr is .Some(onx) {
+            if expr_refs_table_name(onx, name) { return true }
+        }
+        ji = ji + 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < sel.items.len() {
+        if expr_refs_table_name(sel.items[ii].expr, name) { return true }
+        ii = ii + 1u64
+    }
+    if sel.where_expr is .Some(wx) {
+        if expr_refs_table_name(wx, name) { return true }
+    }
+    if sel.union_next is .Some(un) {
+        if select_refs_table_name(un, name) { return true }
+    }
+    false
+}
+
+// Validate CTE definitions before execution: explicit column lists must match the
+// body's output column count when statically countable (no star items), and a
+// RECURSIVE-flagged CTE that references itself is rejected explicitly because the
+// executor does not support iterative recursive evaluation yet.
+pub fn cte_definition_error(sel: SelectStmt) -> Option<(u16, str)> {
+    let ci: u64 = 0u64
+    while ci < sel.ctes.len() {
+        let cte = sel.ctes[ci]
+        if cte.recursive {
+            if select_refs_table_name(cte.query, ascii_to_lower(cte.name)) {
+                return .Some((1235u16, "This version of BloodDB doesn't yet support 'recursive CTE'"))
+            }
+        }
+        if cte.cols.len() > 0u64 {
+            let body = cte.query
+            let countable = true
+            let nout: u64 = 0u64
+            let ii: u64 = 0u64
+            while ii < body.items.len() {
+                if body.items[ii].expr is .Star { .. } {
+                    countable = false
+                    break
+                }
+                nout = nout + 1u64
+                ii = ii + 1u64
+            }
+            if countable && nout != cte.cols.len() {
+                return .Some((1222u16, "The used SELECT statements have a different number of columns"))
+            }
+        }
+        // nested CTEs inside the body validate recursively
+        if cte_definition_error(cte.query) is .Some(e) { return .Some(e) }
+        ci = ci + 1u64
+    }
+    if sel.union_next is .Some(un) {
+        if cte_definition_error(un) is .Some(e) { return .Some(e) }
+    }
+    .None
+}
+
 priv fn select_missing_table_scoped(eng: Engine, sess: Session, sel: SelectStmt, cte_scope: [str]) -> Option<(u16, str)> {
     let scope: Vec<str> = Vec.with_capacity(cte_scope.len() + sel.ctes.len())
     let sc: u64 = 0u64
@@ -3855,6 +3987,9 @@ pub fn eval_expr(
         }
         .IsNull { expr, negated } => {
             let v = eval_expr(eng, sess, expr, row, params)
+            // nullness is a truth decision on the VALUE: an overflow marker must
+            // propagate as the pending 1690 error, never collapse into a boolean
+            if v is .Dec(dv) && Decimal.is_overflow(dv) { return v.clone() }
             let is_n = Value.is_null(v)
             .Int(if negated { if is_n { 0 } else { 1 } } else { if is_n { 1 } else { 0 } })
         }
@@ -3862,6 +3997,9 @@ pub fn eval_expr(
             let v = eval_expr(eng, sess, expr, row, params)
             let lv = eval_expr(eng, sess, lo, row, params)
             let hv = eval_expr(eng, sess, hi, row, params)
+            if v is .Dec(dvb) && Decimal.is_overflow(dvb) { return v.clone() }
+            if lv is .Dec(dvl) && Decimal.is_overflow(dvl) { return lv.clone() }
+            if hv is .Dec(dvh) && Decimal.is_overflow(dvh) { return hv.clone() }
             if Value.is_null(v) || Value.is_null(lv) || Value.is_null(hv) { return .Null }
             let inside = Value.cmp(v, lv) != Ordering.Less && Value.cmp(v, hv) != Ordering.Greater
             .Int(if negated { if inside { 0 } else { 1 } } else { if inside { 1 } else { 0 } })
@@ -4082,6 +4220,12 @@ priv fn exec_select(
     if select_missing_table_error(eng, sess, sel) is .Some((mt_code, mt_msg)) {
         return .Err { code: mt_code, sqlstate: "42S02", msg: mt_msg }
     }
+    if cte_definition_error(sel) is .Some((cte_code, cte_msg)) {
+        return .Err { code: cte_code, sqlstate: "42000", msg: cte_msg }
+    }
+    if cte_definition_error(sel) is .Some((cte_code, cte_msg)) {
+        return .Err { code: cte_code, sqlstate: "42000", msg: cte_msg }
+    }
     // Handle lock acquisition for FOR UPDATE / FOR SHARE
     let lock_mode = sel.lock_mode
     let needs_lock = lock_mode != .None && sess.tx.active
@@ -4206,7 +4350,7 @@ struct FastGroupPlan {
 struct FastAggState {
     count: u64,
     sum_val: Option<Value>,
-    sum_dec: Decimal,
+    sum_acc: DecAcc,
     best: Option<Value>,
     distinct_seen: Map<Vec<u8>, u8>,
 }
@@ -4229,7 +4373,7 @@ priv fn avg_div_decimal(sum_d: Decimal, cnt: i64) -> Decimal {
 }
 
 priv fn fast_agg_state_new() -> FastAggState {
-    FastAggState { count: 0u64, sum_val: .None, sum_dec: Decimal.zero(0u8), best: .None, distinct_seen: Map.new() }
+    FastAggState { count: 0u64, sum_val: .None, sum_acc: DecAcc.new(), best: .None, distinct_seen: Map.new() }
 }
 
 priv fn fast_col_index(
@@ -4949,13 +5093,19 @@ priv fn fast_update_agg(st: FastAggState, spec: FastAggSpec, vals: [Value]) -> F
         .Sum => {
             if has_val && !Value.is_null(v) {
                 let prev_opt = out.sum_val.clone()
-                out.sum_val = if prev_opt is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v) }
+                let decish = v is .Dec(_) || (prev_opt is .Some(pd) && pd is .Dec(_))
+                if decish && Value.as_decimal(v) is .Some(dv) {
+                    out.sum_acc = DecAcc.add(out.sum_acc, dv)
+                    out.sum_val = .Some(.Dec(DecAcc.to_decimal(out.sum_acc)))
+                } else {
+                    out.sum_val = if prev_opt is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v) }
+                }
             }
         }
         .Avg => {
             if has_val && !Value.is_null(v) {
                 if Value.as_decimal(v) is .Some(d) {
-                    out.sum_dec = Decimal.add(out.sum_dec, d)
+                    out.sum_acc = DecAcc.add(out.sum_acc, d)
                     out.count = out.count + 1u64
                 }
             }
@@ -4980,7 +5130,7 @@ priv fn fast_agg_result(spec: FastAggSpec, st: FastAggState) -> Value {
         .Sum => st.sum_val.clone() ?? .Null,
         .Avg => {
             if st.count == 0u64 { return .Null }
-            .Dec(avg_div_decimal(st.sum_dec, st.count.to_i64()))
+            .Dec(DecAcc.div_int(st.sum_acc, st.count, 4u8))
         }
         .Min | .Max => st.best.clone() ?? .Null,
     }
@@ -5471,13 +5621,19 @@ priv fn fast_update_agg_direct(st: FastAggState, kind: FastAggKind, v: Value) ->
         .Sum => {
             if !Value.is_null(v) {
                 let prev_opt = out.sum_val.clone()
-                out.sum_val = if prev_opt is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v.clone()) }
+                let decish2 = v is .Dec(_) || (prev_opt is .Some(pd2) && pd2 is .Dec(_))
+                if decish2 && Value.as_decimal(v) is .Some(dv2) {
+                    out.sum_acc = DecAcc.add(out.sum_acc, dv2)
+                    out.sum_val = .Some(.Dec(DecAcc.to_decimal(out.sum_acc)))
+                } else {
+                    out.sum_val = if prev_opt is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v.clone()) }
+                }
             }
         }
         .Avg => {
             if !Value.is_null(v) {
                 if Value.as_decimal(v) is .Some(d) {
-                    out.sum_dec = Decimal.add(out.sum_dec, d)
+                    out.sum_acc = DecAcc.add(out.sum_acc, d)
                     out.count = out.count + 1u64
                 }
             }
@@ -6602,15 +6758,21 @@ priv fn try_fast_join_group_probe(
                                         if !Value.is_null(av) {
                                             let scaled = if mult == 1u64 { av.clone() } else { eval_arith(.Mul, av, .Int(mult.to_i64())) }
                                             let prev_opt = gstates[gix][ai].sum_val.clone()
-                                            gstates[gix][ai].sum_val = if prev_opt is .Some(prev) {
-                                                .Some(eval_arith(.Add, prev, scaled))
-                                            } else { .Some(scaled) }
+                                            let decish3 = scaled is .Dec(_) || (prev_opt is .Some(pd3) && pd3 is .Dec(_))
+                                            if decish3 && Value.as_decimal(scaled) is .Some(dv3) {
+                                                gstates[gix][ai].sum_acc = DecAcc.add(gstates[gix][ai].sum_acc, dv3)
+                                                gstates[gix][ai].sum_val = .Some(.Dec(DecAcc.to_decimal(gstates[gix][ai].sum_acc)))
+                                            } else {
+                                                gstates[gix][ai].sum_val = if prev_opt is .Some(prev) {
+                                                    .Some(eval_arith(.Add, prev, scaled))
+                                                } else { .Some(scaled) }
+                                            }
                                         }
                                     } else if akind == .Avg {
                                         if !Value.is_null(av) {
                                             if Value.as_decimal(av) is .Some(dv) {
                                                 let scaled = if mult == 1u64 { dv } else { Decimal.mul(dv, Decimal { val: mult.to_i64(), scale: 0u8 }) }
-                                                gstates[gix][ai].sum_dec = Decimal.add(gstates[gix][ai].sum_dec, scaled)
+                                                gstates[gix][ai].sum_acc = DecAcc.add(gstates[gix][ai].sum_acc, scaled)
                                                 gstates[gix][ai].count = gstates[gix][ai].count + mult
                                             }
                                         }
@@ -7010,7 +7172,7 @@ priv fn try_fast_join_group_flat(
     let pool_cnt: Vec<Vec<u64>> = []
     let pool_sumv: Vec<Vec<Value>> = []
     let pool_has: Vec<Vec<u8>> = []
-    let pool_sumd: Vec<Vec<Decimal>> = []
+    let pool_sumd: Vec<Vec<DecAcc>> = []
     let pool_best: Vec<Vec<Value>> = []
     let pai: u64 = 0u64
     while pai < naggs {
@@ -7064,7 +7226,7 @@ priv fn try_fast_join_group_flat(
                                         if zkind == .CountStar || zkind == .CountCol || zkind == .Avg { pool_cnt[zai].push(0u64) }
                                         if zkind == .Sum { pool_sumv[zai].push(.Null) }
                                         if zkind == .Sum { pool_has[zai].push(0u8) }
-                                        if zkind == .Avg { pool_sumd[zai].push(Decimal.zero(0u8)) }
+                                        if zkind == .Avg { pool_sumd[zai].push(DecAcc.new()) }
                                         if zkind == .Min || zkind == .Max { pool_best[zai].push(.Null) }
                                         zai = zai + 1u64
                                     }
@@ -7088,9 +7250,14 @@ priv fn try_fast_join_group_flat(
                                             if !Value.is_null(av) { pool_cnt[ai][slot] = pool_cnt[ai][slot] + 1u64 }
                                         } else if akind == .Sum {
                                             if !Value.is_null(av) {
-                                                if pool_has[ai][slot] == 1u8 {
-                                                    let prev = pool_sumv[ai][slot].clone()
-                                                    pool_sumv[ai][slot] = eval_arith(.Add, prev, av)
+                                                let prevf = pool_sumv[ai][slot].clone()
+                                                let decishp = av is .Dec(_) || (pool_has[ai][slot] == 1u8 && prevf is .Dec(_))
+                                                if decishp && Value.as_decimal(av) is .Some(dvp) {
+                                                    pool_sumd[ai][slot] = DecAcc.add(pool_sumd[ai][slot], dvp)
+                                                    pool_sumv[ai][slot] = .Dec(DecAcc.to_decimal(pool_sumd[ai][slot]))
+                                                    pool_has[ai][slot] = 1u8
+                                                } else if pool_has[ai][slot] == 1u8 {
+                                                    pool_sumv[ai][slot] = eval_arith(.Add, prevf, av)
                                                 } else {
                                                     pool_sumv[ai][slot] = av.clone()
                                                     pool_has[ai][slot] = 1u8
@@ -7099,7 +7266,7 @@ priv fn try_fast_join_group_flat(
                                         } else if akind == .Avg {
                                             if !Value.is_null(av) {
                                                 if Value.as_decimal(av) is .Some(dv) {
-                                                    pool_sumd[ai][slot] = Decimal.add(pool_sumd[ai][slot], dv)
+                                                    pool_sumd[ai][slot] = DecAcc.add(pool_sumd[ai][slot], dv)
                                                     pool_cnt[ai][slot] = pool_cnt[ai][slot] + 1u64
                                                 }
                                             }
@@ -7242,12 +7409,12 @@ priv fn try_fast_join_group_flat(
                 let st_sumv: Option<Value> = if akind == .Sum {
                     if pool_has[aix][slot] == 1u8 { .Some(pool_sumv[aix][slot].clone()) } else { .None }
                 } else { .None }
-                let st_sumd = if akind == .Avg { pool_sumd[aix][slot] } else { Decimal.zero(0u8) }
+                let st_suma = if akind == .Avg { pool_sumd[aix][slot] } else { DecAcc.new() }
                 let st_best: Option<Value> = if akind == .Min || akind == .Max {
                     let bv = pool_best[aix][slot].clone()
                     if bv is .Null { .None } else { .Some(bv) }
                 } else { .None }
-                let st = FastAggState { count: st_cnt, sum_val: st_sumv, sum_dec: st_sumd, best: st_best, distinct_seen: Map.new() }
+                let st = FastAggState { count: st_cnt, sum_val: st_sumv, sum_acc: st_suma, best: st_best, distinct_seen: Map.new() }
                 vals_out.push(fast_agg_result(fspec, st))
             } else if item_kind[pj3] == 1u64 {
                 vals_out.push(.Int(keys_t[wi]))
@@ -7461,13 +7628,19 @@ priv fn try_fast_group_select(
                                                 }
                                                 .Sum => {
                                                     let prev_opt = accs[gidx].states[ai].sum_val.clone()
-                                                    accs[gidx].states[ai].sum_val = if prev_opt is .Some(prev) {
-                                                        .Some(eval_arith(.Add, prev, v))
-                                                    } else { .Some(v) }
+                                                    let decishf = v is .Dec(_) || (prev_opt is .Some(pdf) && pdf is .Dec(_))
+                                                    if decishf && Value.as_decimal(v) is .Some(dvf) {
+                                                        accs[gidx].states[ai].sum_acc = DecAcc.add(accs[gidx].states[ai].sum_acc, dvf)
+                                                        accs[gidx].states[ai].sum_val = .Some(.Dec(DecAcc.to_decimal(accs[gidx].states[ai].sum_acc)))
+                                                    } else {
+                                                        accs[gidx].states[ai].sum_val = if prev_opt is .Some(prev) {
+                                                            .Some(eval_arith(.Add, prev, v))
+                                                        } else { .Some(v) }
+                                                    }
                                                 }
                                                 .Avg => {
                                                     if Value.as_decimal(v) is .Some(dv) {
-                                                        accs[gidx].states[ai].sum_dec = Decimal.add(accs[gidx].states[ai].sum_dec, dv)
+                                                        accs[gidx].states[ai].sum_acc = DecAcc.add(accs[gidx].states[ai].sum_acc, dv)
                                                         accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
                                                     }
                                                 }
@@ -7854,12 +8027,19 @@ priv fn window_agg_values(
     if name == "SUM" {
         if args.len() == 0u64 { return .Null }
         let acc: Option<Value> = .None
+        let wacc = DecAcc.new()
         let pi = sp
         while pi <= ep {
             let rix = sorted[pi.to_u64()]
             let v = eval_expr(eng, sess, args[0], rows[rix].eval_row, params)
             if !Value.is_null(v) {
-                acc = if acc is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v) }
+                let decishw = v is .Dec(_) || (acc is .Some(pw) && pw is .Dec(_))
+                if decishw && Value.as_decimal(v) is .Some(dvw) {
+                    wacc = DecAcc.add(wacc, dvw)
+                    acc = .Some(.Dec(DecAcc.to_decimal(wacc)))
+                } else {
+                    acc = if acc is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v) }
+                }
             }
             if pi == ep { break }
             pi = pi + 1
@@ -7868,7 +8048,7 @@ priv fn window_agg_values(
     }
     if name == "AVG" {
         if args.len() == 0u64 { return .Null }
-        let sum_d = Decimal.zero(0u8)
+        let sum_w = DecAcc.new()
         let cnt: i64 = 0
         let pi = sp
         while pi <= ep {
@@ -7876,7 +8056,7 @@ priv fn window_agg_values(
             let v = eval_expr(eng, sess, args[0], rows[rix].eval_row, params)
             if !Value.is_null(v) {
                 if Value.as_decimal(v) is .Some(d) {
-                    sum_d = Decimal.add(sum_d, d)
+                    sum_w = DecAcc.add(sum_w, d)
                     cnt = cnt + 1
                 }
             }
@@ -7884,7 +8064,7 @@ priv fn window_agg_values(
             pi = pi + 1
         }
         if cnt == 0 { return .Null }
-        return .Dec(avg_div_decimal(sum_d, cnt))
+        return .Dec(DecAcc.div_int(sum_w, cnt.to_u64(), 4u8))
     }
     if name == "MIN" || name == "MAX" {
         if args.len() == 0u64 { return .Null }
@@ -9009,11 +9189,18 @@ priv fn eval_agg_expr(
             if name == "SUM" {
                 if args.len() == 0u64 { return .Null }
                 let acc: Option<Value> = .None
+                let wacc = DecAcc.new()
                 let i: u64 = 0u64
                 while i < grp.len {
                     let v = eval_expr(eng, sess, args[0], grp[i].eval_row, params)
                     if !Value.is_null(v) {
-                        acc = if acc is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v) }
+                        let decishg = v is .Dec(_) || (acc is .Some(pg) && pg is .Dec(_))
+                        if decishg && Value.as_decimal(v) is .Some(dvg) {
+                            wacc = DecAcc.add(wacc, dvg)
+                            acc = .Some(.Dec(DecAcc.to_decimal(wacc)))
+                        } else {
+                            acc = if acc is .Some(prev) { .Some(eval_arith(.Add, prev, v)) } else { .Some(v) }
+                        }
                     }
                     i = i + 1u64
                 }
@@ -9021,21 +9208,21 @@ priv fn eval_agg_expr(
             }
             if name == "AVG" {
                 if args.len() == 0u64 { return .Null }
-                let sum_d = Decimal.zero(0u8)
+                let sum_w = DecAcc.new()
                 let cnt: i64 = 0
                 let i: u64 = 0u64
                 while i < grp.len {
                     let v = eval_expr(eng, sess, args[0], grp[i].eval_row, params)
                     if !Value.is_null(v) {
                         if Value.as_decimal(v) is .Some(d) {
-                            sum_d = Decimal.add(sum_d, d)
+                            sum_w = DecAcc.add(sum_w, d)
                             cnt = cnt + 1
                         }
                     }
                     i = i + 1u64
                 }
                 if cnt == 0 { return .Null }
-                return .Dec(avg_div_decimal(sum_d, cnt))
+                return .Dec(DecAcc.div_int(sum_w, cnt.to_u64(), 4u8))
             }
             if name == "MIN" || name == "MAX" {
                 if args.len() == 0u64 { return .Null }
@@ -10981,6 +11168,16 @@ priv fn check_fk_parents(
     .Ok(())
 }
 
+// Look up a value by bare (unqualified, lowercase) column name in an eval row.
+priv fn eval_row_bare_lookup(row: EvalRow, name: str) -> Option<Value> {
+    let i: u64 = 0u64
+    while i < row.col_names.len() {
+        if row.col_names[i] == name { return .Some(row.vals[i].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
 priv fn exec_update(
     mut eng: Engine,
     mut sess: Session,
@@ -11001,9 +11198,30 @@ priv fn exec_update(
         return .Err { code: lk_code, sqlstate: "HY000", msg: lk_msg }
     }
     let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
+    // A table-qualified assignment must target the update's own table: applying it
+    // by bare column name would overwrite the wrong table's column or silently do
+    // nothing, and writing joined tables is not supported — reject loudly.
+    let sq: u64 = 0u64
+    while sq < sets.len {
+        if !sets[sq].table.is_empty() {
+            let qk = ascii_to_lower(sets[sq].table)
+            if qk != eff_alias && qk != tbl_k {
+                return .Err { code: 1105u16, sqlstate: "HY000", msg: "Updating joined table '${sets[sq].table}' is not supported; only the update target can be assigned" }
+            }
+        }
+        sq = sq + 1u64
+    }
 
-    let scan_res: Option<(Vec<ColDef>, Vec<LiveRow>)> = if try_indexed_scan(eng, sess, db_k, tbl_k, where_clause, params) is .Some(p) {
-        Option.Some(p)
+    // Joined updates must not prefilter the target scan through the single-table
+    // index extractor: WHERE predicates reference columns of every joined table,
+    // and dropping the qualifier would apply another table's filter to the target
+    // and lose matching rows before the join.
+    let scan_res: Option<(Vec<ColDef>, Vec<LiveRow>)> = if joins.len() == 0u64 {
+        if try_indexed_scan(eng, sess, db_k, tbl_k, where_clause, params) is .Some(p) {
+            Option.Some(p)
+        } else {
+            scan_table_visible(eng, sess, db_k, tbl_k)
+        }
     } else {
         scan_table_visible(eng, sess, db_k, tbl_k)
     }
@@ -11083,6 +11301,27 @@ priv fn exec_update(
                         let merged = merge_eval_rows(combos[ci2], sh.rows[rj2].eval_row)
                         let on_ok = if jc.on_expr is .Some(onx) {
                             Value.is_truthy(eval_expr(eng, sess, onx, merged, params))
+                        } else if jc.using_cols.len() > 0u64 {
+                            // USING (c1, ...): pairwise non-NULL SQL equality on every
+                            // listed column, resolved bare on each side of the join
+                            let all_eq = true
+                            let ui: u64 = 0u64
+                            while ui < jc.using_cols.len() {
+                                let uc = ascii_to_lower(jc.using_cols[ui])
+                                let lv = eval_row_bare_lookup(combos[ci2], uc)
+                                let rv = eval_row_bare_lookup(sh.rows[rj2].eval_row, uc)
+                                if lv is .Some(lvv) && rv is .Some(rvv) {
+                                    if Value.is_null(lvv) || Value.is_null(rvv) || Value.cmp(lvv, rvv) != Ordering.Equal {
+                                        all_eq = false
+                                        break
+                                    }
+                                } else {
+                                    all_eq = false
+                                    break
+                                }
+                                ui = ui + 1u64
+                            }
+                            all_eq
                         } else { true }
                         if on_ok {
                             next.push(merged)
@@ -13192,12 +13431,11 @@ test "decimal SUM and AVG aggregates never wrap silently" {
         assert execute_sql(mut eng, mut sa, "INSERT INTO big SELECT id + 20, v FROM big", []) is .Ok { .. }
         assert execute_sql(mut eng, mut sa, "INSERT INTO big SELECT id + 40, v FROM big", []) is .Ok { .. }
         let r1 = execute_sql(mut eng, mut sa, "SELECT SUM(v) FROM big", [])
-        // adaptive scale reduction: 16 x 9999999999999999.99 exceeds i64 at scale 2
-        // but fits in magnitude at reduced scale (sub-ulp rounding on these
-        // 18-digit-saturated inputs) instead of erroring
+        // the wide accumulator keeps the exact total 159999999999999999.84 across
+        // all 16 rows and rounds exactly once at the final representable scale
         assert r1 is .Rows { .. }
         if r1 is .Rows { rows, .. } {
-            assert Value.to_text(rows[0][0]) == "159999999999999999.9"
+            assert Value.to_text(rows[0][0]) == "159999999999999999.8"
         }
 
         // AVG of the same values is exact and correct

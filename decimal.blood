@@ -246,8 +246,8 @@ pub fn Decimal.exceeds_precision(d: Decimal, prec: u8, scale: u8) -> bool {
     let mag: u64 = if neg { (0 - d.val).to_u64() } else { d.val.to_u64() }
     // integer-part magnitude: anything beyond scale ~18 is zero in the i64
     // representation anyway, so clamping the shift is exact for every storable value
-    let sh = if d.scale > 18u8 { 18u8 } else { d.scale }
-    let ipart = mag / pow10_u64(sh)
+    if d.scale > 18u8 { return false }
+    let ipart = mag / pow10_u64(d.scale)
     if ipart == 0u64 { return false }
     // smallest power of ten strictly greater than ipart == its digit count
     let digits: u64 = 0u64
@@ -267,7 +267,9 @@ pub fn Decimal.exceeds_precision(d: Decimal, prec: u8, scale: u8) -> bool {
 // true 1690 overflow is signalled only when even scale 0 cannot fit.
 pub fn Decimal.rescale_adaptive(d: Decimal, target_scale: u8) -> Decimal {
     if Decimal.is_overflow(d) { return d }
-    let sc = target_scale
+    // scales above 18 exceed what pow10-dependent formatting and conversion can
+    // represent exactly, so the adaptive search starts at most at scale 18
+    let sc = if target_scale > 18u8 { 18u8 } else { target_scale }
     while true {
         let r = Decimal.rescale(d, sc)
         if !Decimal.is_overflow(r) { return r }
@@ -275,6 +277,217 @@ pub fn Decimal.rescale_adaptive(d: Decimal, target_scale: u8) -> Decimal {
         sc = sc - 1u8
     }
     Decimal.overflow()
+}
+
+// Unsigned 128-bit helpers over (hi, lo) u64 pairs for exact widened arithmetic.
+// u128_add_of returns (hi, lo, overflow) where overflow is the carry out of bit 128.
+priv fn u128_add_of(a: (u64, u64), b: (u64, u64)) -> (u64, u64, bool) {
+    let lo = a.1.wrapping_add(b.1)
+    let carry: u64 = if lo < a.1 { 1u64 } else { 0u64 }
+    let hi1 = a.0.wrapping_add(b.0)
+    let of1 = hi1 < a.0
+    let hi2 = hi1.wrapping_add(carry)
+    let of2 = hi2 < hi1
+    (hi2, lo, of1 || of2)
+}
+
+// a - b for a >= b
+priv fn u128_sub(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+    let borrow: u64 = if a.1 < b.1 { 1u64 } else { 0u64 }
+    (a.0.wrapping_sub(b.0).wrapping_sub(borrow), a.1.wrapping_sub(b.1))
+}
+
+priv fn u128_geq(a: (u64, u64), b: (u64, u64)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    a.1 >= b.1
+}
+
+// (hi, lo) * m with explicit u128 overflow detection
+priv fn u128_mul_u64(hi: u64, lo: u64, m: u64) -> (u64, u64, bool) {
+    let lp = mul_u64_wide(lo, m)
+    let hp = mul_u64_wide(hi, m)
+    if hp.0 != 0u64 { return (0u64, 0u64, true) }
+    let new_hi = hp.1 + lp.0
+    if new_hi < hp.1 { return (0u64, 0u64, true) }
+    (new_hi, lp.1, false)
+}
+
+// Reduce an exact u128 scaled magnitude at `scale` to the highest scale (<= scale)
+// whose value fits the signed i64 decimal representation, rounding half-up exactly
+// once at the final scale. Returns the overflow sentinel when even scale 0 cannot
+// hold the magnitude.
+priv fn u128_to_decimal(hi: u64, lo: u64, scale: u8, neg: bool) -> Decimal {
+    let k: u8 = 0u8
+    while k <= scale {
+        let div = pow10_u64(k)
+        if hi < div {
+            let qr = div_u128_by_u64(hi, lo, div)
+            let half = div / 2u64
+            let q: u64 = if k > 0u8 && qr.1 >= half {
+                if qr.0 == 18446744073709551615u64 { qr.0 } else { qr.0 + 1u64 }
+            } else { qr.0 }
+            if q <= mag_limit(neg) {
+                let signed: i64 = if neg { 0 - q.to_i64() } else { q.to_i64() }
+                return Decimal { val: signed, scale: scale - k }
+            }
+        }
+        k = k + 1u8
+    }
+    Decimal.overflow()
+}
+
+priv fn dec_mag_u64(v: i64) -> u64 {
+    if v < 0 {
+        // i64::MIN has no positive counterpart; negate in u64 space via wrapping
+        if v == -9223372036854775807 - 1 { return 9223372036854775808u64 }
+        (0 - v).to_u64()
+    } else { v.to_u64() }
+}
+
+// Wide exact decimal accumulator for aggregates: sign + u128 scaled magnitude at a
+// fixed scale, so running SUM/AVG totals never round per row. The scale grows
+// (exactly, powers of ten in u128) to the widest input scale seen, and conversion
+// back to a Decimal rounds exactly once at the end. scale 255 mirrors the Decimal
+// overflow sentinel for upstream error propagation.
+@derive(Copy, Eq)
+pub struct DecAcc {
+    pub neg: bool,
+    pub hi: u64,
+    pub lo: u64,
+    pub scale: u8,
+    pub has: bool,
+}
+
+pub fn DecAcc.new() -> DecAcc {
+    DecAcc { neg: false, hi: 0u64, lo: 0u64, scale: 0u8, has: false }
+}
+
+pub fn DecAcc.is_overflow(acc: DecAcc) -> bool {
+    acc.scale == 255u8
+}
+
+pub fn DecAcc.add(acc: DecAcc, d: Decimal) -> DecAcc {
+    if DecAcc.is_overflow(acc) { return acc }
+    if Decimal.is_overflow(d) {
+        return DecAcc { neg: false, hi: 0u64, lo: 0u64, scale: 255u8, has: true }
+    }
+    // normalize input scale into the exactly-representable range
+    let dd = if d.scale > 18u8 { Decimal.rescale(d, 18u8) } else { d }
+    if Decimal.is_overflow(dd) {
+        return DecAcc { neg: false, hi: 0u64, lo: 0u64, scale: 255u8, has: true }
+    }
+    if !acc.has {
+        return DecAcc { neg: dd.val < 0, hi: 0u64, lo: dec_mag_u64(dd.val), scale: dd.scale, has: true }
+    }
+    let ahi = acc.hi
+    let alo = acc.lo
+    let asc = acc.scale
+    if dd.scale > asc {
+        // grow the accumulator scale exactly in u128
+        let diff = dd.scale - asc
+        let grown = u128_mul_u64(ahi, alo, pow10_u64(diff))
+        if grown.2 {
+            return DecAcc { neg: false, hi: 0u64, lo: 0u64, scale: 255u8, has: true }
+        }
+        ahi = grown.0
+        alo = grown.1
+        asc = dd.scale
+    }
+    // widen the input to the accumulator scale exactly (mag <= 2^63, diff <= 18:
+    // the u128 product always fits)
+    let idiff = asc - dd.scale
+    let iw = mul_u64_wide(dec_mag_u64(dd.val), pow10_u64(idiff))
+    let aw = (ahi, alo)
+    let i_neg = dd.val < 0
+    let res_neg = acc.neg
+    let res: (u64, u64) = (0u64, 0u64)
+    if acc.neg == i_neg {
+        let summed = u128_add_of(aw, iw)
+        if summed.2 {
+            return DecAcc { neg: false, hi: 0u64, lo: 0u64, scale: 255u8, has: true }
+        }
+        res = (summed.0, summed.1)
+        res_neg = acc.neg
+    } else {
+        if u128_geq(aw, iw) {
+            res = u128_sub(aw, iw)
+            res_neg = acc.neg
+        } else {
+            res = u128_sub(iw, aw)
+            res_neg = i_neg
+        }
+    }
+    DecAcc { neg: res_neg, hi: res.0, lo: res.1, scale: asc, has: true }
+}
+
+pub fn DecAcc.to_decimal(acc: DecAcc) -> Decimal {
+    if DecAcc.is_overflow(acc) { return Decimal.overflow() }
+    if !acc.has { return Decimal.zero(0u8) }
+    u128_to_decimal(acc.hi, acc.lo, acc.scale, acc.neg)
+}
+
+// Full 128-bit unsigned division by a u64 divisor: (quotient (hi, lo), remainder).
+// Bit-by-bit long division over all 128 bits with the wrap-safe remainder shift.
+priv fn u128_divmod_u64(hi: u64, lo: u64, d: u64) -> ((u64, u64), u64) {
+    let rem: u64 = 0u64
+    let qhi: u64 = 0u64
+    let qlo: u64 = 0u64
+    let bit: u64 = 128u64
+    while bit > 0u64 {
+        bit = bit - 1u64
+        let nb: u64 = if bit >= 64u64 { (hi >> (bit - 64u64)) & 1u64 } else { (lo >> bit) & 1u64 }
+        let carry = rem >> 63u64
+        rem = (rem << 1u64) | nb
+        if carry != 0u64 || rem >= d {
+            rem = rem.wrapping_sub(d)
+            if bit >= 64u64 {
+                qhi = qhi | (1u64 << (bit - 64u64))
+            } else {
+                qlo = qlo | (1u64 << bit)
+            }
+        }
+    }
+    ((qhi, qlo), rem)
+}
+
+// Divide a wide accumulator total by a row count exactly: integer division in the
+// accumulator's scale, then up to `extra` further fractional digits generated
+// digit-by-digit from the remainder, so the result rounds exactly once at the
+// final representable scale instead of dividing a pre-rounded total.
+pub fn DecAcc.div_int(acc: DecAcc, cnt: u64, extra: u8) -> Decimal {
+    if DecAcc.is_overflow(acc) { return Decimal.overflow() }
+    if cnt == 0u64 { return Decimal.zero(0u8) }
+    let qr = u128_divmod_u64(acc.hi, acc.lo, cnt)
+    let qhi = qr.0.0
+    let qlo = qr.0.1
+    let rem = qr.1
+    let scale = acc.scale + extra
+    // append up to `extra` exact fractional digits to the quotient in u128
+    let e: u8 = 0u8
+    while e < extra {
+        if rem == 0u64 {
+            // remaining digits are all zero: just rescale the quotient
+            let grown = u128_mul_u64(qhi, qlo, pow10_u64(extra - e))
+            if grown.2 { return Decimal.overflow() }
+            return u128_to_decimal(grown.0, grown.1, scale, acc.neg)
+        }
+        let grown = u128_mul_u64(qhi, qlo, 10u64)
+        if grown.2 {
+            // quotient digits exceed u128: fall back to fewer extra digits
+            return u128_to_decimal(qhi, qlo, acc.scale + e, acc.neg)
+        }
+        rem = rem * 10u64
+        let digit = rem / cnt
+        rem = rem % cnt
+        let with_digit = u128_add_of((grown.0, grown.1), (0u64, digit))
+        if with_digit.2 {
+            return u128_to_decimal(qhi, qlo, acc.scale + e, acc.neg)
+        }
+        qhi = with_digit.0
+        qlo = with_digit.1
+        e = e + 1u8
+    }
+    u128_to_decimal(qhi, qlo, scale, acc.neg)
 }
 
 // Shared add/sub core: align at the larger scale, but when the aligned operands
@@ -286,34 +499,37 @@ pub fn Decimal.rescale_adaptive(d: Decimal, target_scale: u8) -> Decimal {
 pub fn Decimal.addsub_scaled(a: Decimal, b: Decimal, sub: bool) -> Decimal {
     if Decimal.is_overflow(a) { return a }
     if Decimal.is_overflow(b) { return b }
-    let sc = if a.scale >= b.scale { a.scale } else { b.scale }
-    while true {
-        let aa = Decimal.rescale(a, sc)
-        let bb = Decimal.rescale(b, sc)
-        let bad = Decimal.is_overflow(aa) || Decimal.is_overflow(bb)
-        if !bad {
-            if sub {
-                // a - b == a + (-b); i64::MIN has no positive counterpart.
-                if bb.val == I64_MIN {
-                    if aa.val < 0 {
-                        // Exact in two's complement: result in (0, 2^63) which always fits.
-                        return Decimal { val: aa.val - bb.val, scale: sc }
-                    }
-                } else {
-                    if checked_add_i64(aa.val, 0 - bb.val) is .Some(v) {
-                        return Decimal { val: v, scale: sc }
-                    }
-                }
-            } else {
-                if checked_add_i64(aa.val, bb.val) is .Some(v) {
-                    return Decimal { val: v, scale: sc }
-                }
-            }
+    // Align both operands EXACTLY in a widened u128 representation at the common
+    // scale, combine with exact signed magnitude arithmetic, and round exactly
+    // once at the highest output scale whose result fits i64. Cancellation is
+    // therefore precise (a large minus a large can yield an exactly-representable
+    // small difference), and retained digits never lose fractions that carry in.
+    let aa = if a.scale > 18u8 { Decimal.rescale(a, 18u8) } else { a }
+    let bb = if b.scale > 18u8 { Decimal.rescale(b, 18u8) } else { b }
+    let sc = if aa.scale >= bb.scale { aa.scale } else { bb.scale }
+    let wa = mul_u64_wide(dec_mag_u64(aa.val), pow10_u64(sc - aa.scale))
+    let wb = mul_u64_wide(dec_mag_u64(bb.val), pow10_u64(sc - bb.scale))
+    let a_neg = aa.val < 0
+    let b_neg = if sub { bb.val >= 0 } else { bb.val < 0 }
+    let b_zero = bb.val == 0
+    let res_neg = false
+    let res: (u64, u64) = (0u64, 0u64)
+    let eff_b_neg = if b_zero { a_neg } else { b_neg }
+    if a_neg == eff_b_neg {
+        let summed = u128_add_of(wa, wb)
+        if summed.2 { return Decimal.overflow() }
+        res = (summed.0, summed.1)
+        res_neg = a_neg
+    } else {
+        if u128_geq(wa, wb) {
+            res = u128_sub(wa, wb)
+            res_neg = a_neg
+        } else {
+            res = u128_sub(wb, wa)
+            res_neg = eff_b_neg
         }
-        if sc == 0u8 { return Decimal.overflow() }
-        sc = sc - 1u8
     }
-    Decimal.overflow()
+    u128_to_decimal(res.0, res.1, sc, res_neg)
 }
 
 pub fn Decimal.add(a: Decimal, b: Decimal) -> Decimal {
@@ -428,54 +644,66 @@ pub fn Decimal.mul(a: Decimal, b: Decimal) -> Decimal {
     Decimal { val: signed, scale: out_scale }
 }
 
-pub fn Decimal.div(a: Decimal, b: Decimal, extra_scale: u8) -> Option<Decimal> {
+// Exact decimal division: computes (ma * 10^(out_scale + b.scale - a.scale)) / mb
+// at the highest output scale (capped at 8) whose intermediate numerator and
+// quotient fit the representation. Trailing powers of ten in the divisor
+// coefficient are cancelled first — padding a divisor like 0.400000000000000000
+// must not inflate the shift and destroy result precision. When `trunc` is set
+// (integer DIV semantics) the quotient is truncated toward zero instead of
+// rounded half-up, so callers never receive a pre-rounded integer quotient.
+pub fn Decimal.div_mode(a: Decimal, b: Decimal, extra_scale: u8, trunc: bool) -> Option<Decimal> {
     if Decimal.is_overflow(a) { return .Some(a) }
     if Decimal.is_overflow(b) { return .Some(b) }
     if b.val == 0 { return .None }
     let neg = (a.val < 0) != (b.val < 0)
-    let ma: u64 = if a.val < 0 { (0 - a.val).to_u64() } else { a.val.to_u64() }
-    let mba: u64 = if b.val < 0 { (0 - b.val).to_u64() } else { b.val.to_u64() }
+    let ma: u64 = dec_mag_u64(a.val)
+    let mb: u64 = dec_mag_u64(b.val)
+    let bscale: u8 = b.scale
+    while mb % 10u64 == 0u64 && bscale > 0u8 {
+        mb = mb / 10u64
+        bscale = bscale - 1u8
+    }
     let out_scale_raw = a.scale + extra_scale
     let out_scale: u8 = if out_scale_raw > 8u8 { 8u8 } else { out_scale_raw }
-    // Compute (ma * 10^(out_scale + b.scale - a.scale)) / mb at the highest
-    // output scale whose intermediate numerator and quotient fit the scaled
-    // integer representation; reduce the output scale one digit at a time on
-    // overflow (mirroring Decimal.add/mul) instead of erroring on ordinary
-    // magnitudes, and only signal true overflow when even scale 0 cannot fit.
     while true {
-        let shift: i64 = out_scale.to_i64() + b.scale.to_i64() - a.scale.to_i64()
+        let shift: i64 = out_scale.to_i64() + bscale.to_i64() - a.scale.to_i64()
         let num_hi: u64 = 0u64
         let num_lo: u64 = ma
-        let mb: u64 = mba
+        let mbb: u64 = mb
         let fits = true
         if shift > 0 {
-            if shift > 18 {
-                fits = false
-            } else {
-                let f = pow10_u64(shift.to_u8())
-                let w = mul_u64_wide(ma, f)
-                num_hi = w.0
-                num_lo = w.1
+            // wide-scale the numerator in checked u128 steps of at most 10^18
+            let rem_shift = shift
+            num_lo = ma
+            num_hi = 0u64
+            while rem_shift > 0 && fits {
+                let step: u8 = if rem_shift > 18 { 18u8 } else { rem_shift.to_u8() }
+                let scaled = u128_mul_u64(num_hi, num_lo, pow10_u64(step))
+                if scaled.2 {
+                    fits = false
+                } else {
+                    num_hi = scaled.0
+                    num_lo = scaled.1
+                }
+                rem_shift = rem_shift - step.to_i64()
             }
         } else if shift < 0 {
             if 0 - shift > 18 {
                 fits = false
             } else {
                 let f = pow10_u64((0 - shift).to_u8())
-                let wmb = mul_u64_wide(mb, f)
+                let wmb = mul_u64_wide(mbb, f)
                 if wmb.0 != 0u64 {
-                    // Divisor exceeds u64: exact long division unsupported; never wrap silently.
                     fits = false
                 } else {
-                    mb = wmb.1
+                    mbb = wmb.1
                 }
             }
         }
-        if fits && num_hi < mb {
-            let qr = div_u128_by_u64(num_hi, num_lo, mb)
-            // Round half up without overflowing: qr.1 < mb so (mb - qr.1) is exact.
-            let q: u64 = if qr.1 >= mb - qr.1 {
-                if qr.0 == 18446744073709551615u64 { 18446744073709551615u64 } else { qr.0 + 1u64 }
+        if fits && num_hi < mbb {
+            let qr = div_u128_by_u64(num_hi, num_lo, mbb)
+            let q: u64 = if !trunc && qr.1 >= mbb - qr.1 {
+                if qr.0 == 18446744073709551615u64 { qr.0 } else { qr.0 + 1u64 }
             } else { qr.0 }
             if q <= mag_limit(neg) {
                 let signed: i64 = if neg { 0 - q.to_i64() } else { q.to_i64() }
@@ -486,6 +714,10 @@ pub fn Decimal.div(a: Decimal, b: Decimal, extra_scale: u8) -> Option<Decimal> {
         out_scale = out_scale - 1u8
     }
     .Some(Decimal.overflow())
+}
+
+pub fn Decimal.div(a: Decimal, b: Decimal, extra_scale: u8) -> Option<Decimal> {
+    Decimal.div_mode(a, b, extra_scale, false)
 }
 
 pub fn Decimal.cmp(a: Decimal, b: Decimal) -> Ordering {
@@ -705,4 +937,42 @@ test "debug wide div" {
     assert w.1 == 2003764205206896640u64
     let qr2 = div_u128_by_u64(w.0, w.1, 1000000000000u64)
     assert qr2.0 == 1000000000000u64
+}
+
+test "review decimal examples exact" {
+    // cancellation: exactly representable difference must survive
+    let a = Decimal.parse("9300000000000") ?? Decimal.zero(0u8)
+    let b = Decimal.parse("9000000000000.000001") ?? Decimal.zero(6u8)
+    let d = Decimal.sub(a, b)
+    assert !Decimal.is_overflow(d)
+    assert Decimal.to_str(d) == "299999999999.999999"
+    // single rounding of exact sum: .44+.44 = .88 -> .9 at scale 1
+    let c = Decimal.parse("50000000000000000.44") ?? Decimal.zero(2u8)
+    let s = Decimal.add(c, c)
+    assert !Decimal.is_overflow(s)
+    assert Decimal.to_str(s) == "100000000000000000.9"
+    // division trailing-zero cancellation: 1 / 0.4 = 2.5 at any padding
+    let z = Decimal { val: 400000000000000000, scale: 18u8 }
+    let q = Decimal.div(Decimal.from_i64(1, 0u8), z, 4u8) ?? Decimal.zero(0u8)
+    assert !Decimal.is_overflow(q)
+    assert Decimal.to_str(q) == "2.5000"
+    // trunc mode: DIV quotient must not round up at scale 0
+    let big = Decimal.from_i64(3000000000000000000, 0u8)
+    let half3 = Decimal.parse("1.5") ?? Decimal.zero(1u8)
+    let tq = Decimal.div_mode(big, half3, 4u8, true) ?? Decimal.zero(0u8)
+    assert !Decimal.is_overflow(tq)
+    assert tq.val / pow10_i64(tq.scale) == 2000000000000000000
+}
+
+test "wide acc sum exact" {
+    let acc = DecAcc.new()
+    let d = Decimal.parse("9000000000000000.01") ?? Decimal.zero(2u8)
+    let i: i64 = 0
+    while i < 16 {
+        acc = DecAcc.add(acc, d)
+        i = i + 1
+    }
+    let out = DecAcc.to_decimal(acc)
+    assert !Decimal.is_overflow(out)
+    assert Decimal.to_str(out) == "144000000000000000.2"
 }

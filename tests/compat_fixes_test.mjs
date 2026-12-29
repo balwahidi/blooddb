@@ -258,6 +258,104 @@ async function run() {
     await a.query('INSERT INTO dprec VALUES (999.99)');
     ok('DECIMAL(p,s) column integer-digit range enforcement intact');
 
+
+    // ── review round: exact widened decimal arithmetic ──
+    [r] = await a.query('SELECT 9300000000000 - 9000000000000.000001 AS x');
+    assert.equal(r[0].x, '299999999999.999999');
+    ok('decimal cancellation exact (widened alignment)');
+
+    [r] = await a.query('SELECT 50000000000000000.44 + 50000000000000000.44 AS x');
+    assert.equal(r[0].x, '100000000000000000.9');
+    ok('oversized sum rounds exactly once at final scale');
+
+    [r] = await a.query('SELECT CAST(0.5 AS DECIMAL(21,20)) AS x');
+    assert.equal(parseFloat(r[0].x), 0.5);
+    assert.ok(r[0].x.startsWith('0.5'), 'not tenfold inflated');
+    ok('high-scale cast of fraction stays fraction-scale');
+
+    [r] = await a.query('SELECT 1 / CAST(0.4 AS DECIMAL(18,18)) AS x');
+    assert.equal(r[0].x, '2.5000');
+    ok('division cancels divisor padding zeros');
+
+    [r] = await a.query('SELECT 3000000000000000001 DIV 1.5 AS x');
+    assert.equal(String(r[0].x), '2000000000000000000');
+    ok('integer DIV truncates instead of rounding up');
+
+    await a.query('DROP TABLE IF EXISTS agg16');
+    await a.query('CREATE TABLE agg16 (v DECIMAL(18,2))');
+    await a.query('INSERT INTO agg16 VALUES ' + Array(16).fill('(9000000000000000.01)').join(','));
+    [r] = await a.query('SELECT SUM(v) AS x, AVG(v) AS y FROM agg16');
+    assert.equal(r[0].x, '144000000000000000.2');
+    assert.equal(r[0].y, '9000000000000000.010');
+    ok('SUM/AVG accumulate exact wide totals (no per-row drift)');
+
+    // ── review round: overflow propagation through functions and truth tests ──
+    await a.query('DROP TABLE IF EXISTS bigr');
+    await a.query('CREATE TABLE bigr (n BIGINT PRIMARY KEY, digest VARCHAR(64) NULL)');
+    await a.query("INSERT INTO bigr VALUES (9223372036854775807, 'keep')");
+    await assert.rejects(a.query('UPDATE bigr SET digest = SHA2(n + 1, 256)'), (e) => e.errno === 1690);
+    [r] = await a.query('SELECT digest FROM bigr');
+    assert.equal(r[0].digest, 'keep');
+    ok('SHA2 overflow argument errors 1690 and leaves rows unchanged');
+
+    await assert.rejects(a.query('UPDATE bigr SET digest = \'x\' WHERE SHA2(n + 1, 256) IS NOT NULL'), (e) => e.errno === 1690);
+    ok('overflow nested inside IS NOT NULL still errors');
+
+    [r] = await a.query("SELECT SHA2('abc', 256) AS x");
+    assert.equal(r[0].x, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    ok('SHA2 normal inputs unchanged');
+
+    // ── review round: unimplemented JSON functions error instead of silent NULL ──
+    await a.query('DROP TABLE IF EXISTS jdoc');
+    await a.query('CREATE TABLE jdoc (id INT PRIMARY KEY, doc TEXT)');
+    await a.query('INSERT INTO jdoc VALUES (1, \'{"status":"old"}\')');
+    await assert.rejects(a.query("UPDATE jdoc SET doc = JSON_SET(doc, '$.status', 'new')"), (e) => e.errno === 1305);
+    [r] = await a.query('SELECT doc FROM jdoc');
+    assert.equal(r[0].doc, '{"status":"old"}');
+    ok('JSON_SET raises 1305 and document survives');
+
+    // ── review round: UPDATE JOIN correctness ──
+    await a.query('DROP TABLE IF EXISTS uj_t');
+    await a.query('DROP TABLE IF EXISTS uj_s');
+    await a.query('CREATE TABLE uj_t (id INT PRIMARY KEY, v INT)');
+    await a.query('CREATE TABLE uj_s (id INT PRIMARY KEY, t_id INT, v INT)');
+    await a.query('INSERT INTO uj_t VALUES (1, 10), (2, 20)');
+    await a.query('INSERT INTO uj_s VALUES (1, 1, 100), (7, 1, 700)');
+    await a.query('UPDATE uj_t JOIN uj_s USING (id) SET uj_t.v = 5');
+    [r] = await a.query('SELECT v FROM uj_t WHERE id = 2');
+    assert.equal(r[0].v, 20);
+    ok('USING join leaves nonmatching rows untouched');
+    [r] = await a.query('SELECT v FROM uj_t WHERE id = 1');
+    assert.equal(r[0].v, 5);
+    ok('USING join updates matching rows');
+
+    await assert.rejects(a.query('UPDATE uj_t JOIN uj_s USING (id) SET uj_s.v = 99'), (e) => e.errno === 1105);
+    [r] = await a.query('SELECT v FROM uj_s WHERE id = 1');
+    assert.equal(r[0].v, 100);
+    ok('qualified assignment to joined table rejected loudly, no wrong-table write');
+
+    await a.query('UPDATE uj_t JOIN uj_s ON uj_t.id = uj_s.t_id SET uj_t.v = 9 WHERE uj_s.id = 7');
+    [r] = await a.query('SELECT v FROM uj_t WHERE id = 1');
+    assert.equal(r[0].v, 9);
+    ok('joined-table WHERE filter applies after the join, not as target prefilter');
+
+    // ── review round: advisory locks in conditional expressions ──
+    [r] = await a.query("SELECT CASE WHEN 1=1 THEN GET_LOCK('case_lock', 1) ELSE 0 END AS x");
+    assert.equal(val(r), 1);
+    await a.query("SELECT RELEASE_LOCK('case_lock')");
+    ok('GET_LOCK inside CASE evaluates instead of recursing forever');
+
+    // ── review round: CTE validation ──
+    await assert.rejects(a.query('WITH x (a) AS (SELECT 1 AS p, 2 AS q) SELECT * FROM x'), (e) => e.errno === 1222);
+    ok('CTE column-list length mismatch errors 1222');
+
+    await assert.rejects(a.query('WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<3) SELECT n FROM seq'), (e) => e.errno === 1235);
+    ok('self-recursive CTE rejected explicitly instead of seed-only wrong results');
+
+    [r] = await a.query('WITH RECURSIVE x (n) AS (SELECT 42) SELECT n FROM x');
+    assert.equal(r[0].n, 42);
+    ok('non-recursive CTE written with RECURSIVE keyword still works');
+
     
     console.log(`compat fixes wire test: ${passed} groups passed`);
   } finally {
