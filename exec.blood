@@ -3144,7 +3144,7 @@ priv fn fast_expr_is_simple(e: Expr, t: Table, tbl_k: str, alias: str) -> bool {
         .Binary { op, left, right } => {
             let ok_op = match op {
                 .NullSafeEq | .Eq | .Neq | .Lt | .Le | .Gt | .Ge | .And | .Or |
-                .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor => true,
+                .Add | .Sub | .Mul | .Div | .IntDiv | .Mod | .BitAnd | .BitOr | .BitXor => true,
                 _ => false,
             }
             ok_op && fast_expr_is_simple(left, t, tbl_k, alias) && fast_expr_is_simple(right, t, tbl_k, alias)
@@ -3413,7 +3413,7 @@ priv fn fast_eval_simple_expr(
                         .Le => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Greater { 1 } else { 0 }) }) },
                         .Gt => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) == Ordering.Greater { 1 } else { 0 }) }) },
                         .Ge => if fast_dec_ovf(lv, rv) { .Some(.Dec(Decimal.overflow())) } else { .Some(if Value.is_null(lv) || Value.is_null(rv) { .Null } else { .Int(if Value.cmp(lv, rv) != Ordering.Less { 1 } else { 0 }) }) },
-                        .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor => .Some(eval_arith(op, lv, rv)),
+                        .Add | .Sub | .Mul | .Div | .IntDiv | .Mod | .BitAnd | .BitOr | .BitXor => .Some(eval_arith(op, lv, rv)),
                         _ => .None,
                     }
                 } else { .None }
@@ -6496,7 +6496,7 @@ priv fn eval_agg_expr(
         .Binary { op, left, right } => {
             let lv = eval_agg_expr(eng, sess, left, grp, params)
             let rv = eval_agg_expr(eng, sess, right, grp, params)
-            if op == .Add || op == .Sub || op == .Mul || op == .Div || op == .Mod {
+            if op == .Add || op == .Sub || op == .Mul || op == .Div || op == .IntDiv || op == .Mod {
                 return eval_arith(op, lv, rv)
             }
             // logical operators keep eval_expr's short-circuit value semantics:
