@@ -4671,6 +4671,67 @@ priv fn try_fast_join_group_flat(
     let bp = eng.page_store.tables.view_linear()[rt.page_table_id].pages.view_linear()
     let seen_b: u64 = 0u64
     let bail = false
+
+    // pass 1: scan key range only. ERP keys are dense small integers
+    // (sequential ids); when the span is narrow a direct-indexed array
+    // replaces the hash map entirely — ~8 bytes per key slot instead of
+    // hash-table buckets plus entries, and probe lookup becomes one subtract.
+    let kmin: i64 = 9_223_372_036_854_775_807i64
+    let kmax: i64 = -9_223_372_036_854_775_807i64 - 1i64
+    let any_key = false
+    let pi0: u64 = 0u64
+    let seen_p1: u64 = 0u64
+    while pi0 < bp.len && seen_p1 < rrc && !bail {
+        std.sync.Shared.with(bp[pi0]) { pg =>
+            let si: u64 = 0u64
+            while si < pg.lens.len() && seen_p1 < rrc && !bail {
+                if pg.alive[si] == 1u8 {
+                    seen_p1 = seen_p1 + 1u64
+                    if rkci < pg.lens[si].to_u64() {
+                        let kv = pg.flat[si * pg.ncols + rkci].clone()
+                        if kv is .Int(kn) {
+                            if !any_key || kn < kmin { kmin = kn }
+                            if !any_key || kn > kmax { kmax = kn }
+                            any_key = true
+                        } else if !(kv is .Null) {
+                            bail = true
+                        }
+                    }
+                }
+                si = si + 1u64
+            }
+        }
+        pi0 = pi0 + 1u64
+    }
+    if bail { return .None }
+
+    // dense when span is bounded relative to rows seen (at most 4x rows,
+    // hard-capped at 4M slots = 32 MiB worst case, usually far smaller)
+    let use_direct = false
+    let dmin: i64 = 0i64
+    let dmax: i64 = 0i64
+    let dspan: u64 = 0u64
+    if any_key && kmax >= kmin {
+        // overflow-safe span: kmax - kmin overflows i64 when keys span more
+        // than i64::MAX (e.g. min = i64::MIN, max = 1). Guard first: when
+        // kmin < 0 and kmax > i64::MAX + kmin the span cannot fit, so the
+        // dense array stays off and the Map path handles those keys.
+        let span_fits = if kmin < 0 { kmax <= 9_223_372_036_854_775_807i64 + kmin } else { true }
+        if span_fits {
+            let span_u = (kmax - kmin).to_u64() + 1u64
+            let cap_rows = if seen_p1 * 4u64 > 4_000_000u64 { 4_000_000u64 } else { seen_p1 * 4u64 }
+            if span_u <= cap_rows {
+                use_direct = true
+                dmin = kmin
+                dmax = kmax
+                dspan = span_u
+            }
+        }
+    }
+    let big_sentinel: u64 = 1_844_674_407_370_000_000u64
+    let direct: Vec<u64> = if use_direct { Vec.filled(dspan, move big_sentinel) } else { [] }
+
+    // pass 2: assign ordinals
     let pi: u64 = 0u64
     while pi < bp.len && seen_b < rrc && !bail {
         std.sync.Shared.with(bp[pi]) { pg =>
@@ -4681,13 +4742,26 @@ priv fn try_fast_join_group_flat(
                     if rkci < pg.lens[si].to_u64() {
                         let kv = pg.flat[si * pg.ncols + rkci].clone()
                         if kv is .Int(kn) {
-                            if key_to_ord.lookup(kn) is .Some(existing) {
-                                ord_mult[existing] = ord_mult[existing] + 1u64
+                            if use_direct {
+                                let dx = (kn - dmin).to_u64()
+                                if direct[dx] == big_sentinel {
+                                    direct[dx] = nord
+                                    ord_mult.push(1u64)
+                                    ord_key.push(kn)
+                                    nord = nord + 1u64
+                                } else {
+                                    let existing = direct[dx]
+                                    ord_mult[existing] = ord_mult[existing] + 1u64
+                                }
                             } else {
-                                key_to_ord.insert(kn, nord)
-                                ord_mult.push(1u64)
-                                ord_key.push(kn)
-                                nord = nord + 1u64
+                                if key_to_ord.lookup(kn) is .Some(existing) {
+                                    ord_mult[existing] = ord_mult[existing] + 1u64
+                                } else {
+                                    key_to_ord.insert(kn, nord)
+                                    ord_mult.push(1u64)
+                                    ord_key.push(kn)
+                                    nord = nord + 1u64
+                                }
                             }
                         } else if !(kv is .Null) {
                             // type-shifted stored values (e.g. Dec after ALTER
@@ -4710,7 +4784,27 @@ priv fn try_fast_join_group_flat(
     // only for matched ordinals so wide sparse joins carry zero per-key state
     let sentinel: u64 = 1_844_674_407_370_000_000u64
     let group_slot: Vec<u64> = Vec.filled(nord, move sentinel)
-    let flat_states: Vec<FastAggState> = []
+    // columnar per-aggregate pools instead of Vec<FastAggState>: a uniform
+    // struct pays for sum/best/decimal fields on every aggregate of every
+    // group (~100 bytes each), while each kind only needs a fraction.
+    // pool vecs grow in lockstep with matched_ord so [ai][slot] is the state.
+    let pool_cnt: Vec<Vec<u64>> = []
+    let pool_sumv: Vec<Vec<Value>> = []
+    let pool_has: Vec<Vec<u8>> = []
+    let pool_sumd: Vec<Vec<Decimal>> = []
+    let pool_best: Vec<Vec<Value>> = []
+    let pai: u64 = 0u64
+    while pai < naggs {
+        let (pkind, _pc) = jaggs[pai]
+        if pkind == .CountStar || pkind == .CountCol || pkind == .Avg {
+            pool_cnt.push([])
+        } else { pool_cnt.push([]) }
+        if pkind == .Sum { pool_sumv.push([]) } else { pool_sumv.push([]) }
+        if pkind == .Sum { pool_has.push([]) } else { pool_has.push([]) }
+        if pkind == .Avg { pool_sumd.push([]) } else { pool_sumd.push([]) }
+        if pkind == .Min || pkind == .Max { pool_best.push([]) } else { pool_best.push([]) }
+        pai = pai + 1u64
+    }
     let matched_ord: Vec<u64> = []
 
     // ── probe phase: stream left rows, accumulate in place ──
@@ -4727,7 +4821,19 @@ priv fn try_fast_join_group_flat(
                     if lkci < pg.lens[si].to_u64() {
                         let pkv = pg.flat[si * pg.ncols + lkci].clone()
                         if pkv is .Int(kn) {
-                            if key_to_ord.lookup(kn) is .Some(ord) {
+                            let ord_found: u64 = big_sentinel
+                            if use_direct {
+                                // range-check both ends BEFORE subtracting: with
+                                // dmin < 0 a large positive kn overflows i64 in
+                                // (kn - dmin) ahead of the bound comparison
+                                if kn >= dmin && kn <= dmax {
+                                    ord_found = direct[(kn - dmin).to_u64()]
+                                }
+                            } else {
+                                if key_to_ord.lookup(kn) is .Some(o9) { ord_found = o9 }
+                            }
+                            if ord_found != big_sentinel {
+                                let ord = ord_found
                                 let slot = group_slot[ord]
                                 if slot == sentinel {
                                     slot = matched_ord.len()
@@ -4735,7 +4841,12 @@ priv fn try_fast_join_group_flat(
                                     matched_ord.push(ord)
                                     let zai: u64 = 0u64
                                     while zai < naggs {
-                                        flat_states.push(fast_agg_state_new())
+                                        let (zkind, _zc) = jaggs[zai]
+                                        if zkind == .CountStar || zkind == .CountCol || zkind == .Avg { pool_cnt[zai].push(0u64) }
+                                        if zkind == .Sum { pool_sumv[zai].push(.Null) }
+                                        if zkind == .Sum { pool_has[zai].push(0u8) }
+                                        if zkind == .Avg { pool_sumd[zai].push(Decimal.zero(0u8)) }
+                                        if zkind == .Min || zkind == .Max { pool_best[zai].push(.Null) }
                                         zai = zai + 1u64
                                     }
                                 }
@@ -4751,8 +4862,42 @@ priv fn try_fast_join_group_flat(
                                         } else if acol < pg.lens[si].to_u64() {
                                             pg.flat[si * pg.ncols + acol].clone()
                                         } else { .Null }
-                                        let six = slot * naggs + ai
-                                        flat_states[six] = fast_update_agg_direct(flat_states[six].clone(), akind, av)
+                                        // same semantics as fast_update_agg_direct, columnar
+                                        if akind == .CountStar {
+                                            pool_cnt[ai][slot] = pool_cnt[ai][slot] + 1u64
+                                        } else if akind == .CountCol {
+                                            if !Value.is_null(av) { pool_cnt[ai][slot] = pool_cnt[ai][slot] + 1u64 }
+                                        } else if akind == .Sum {
+                                            if !Value.is_null(av) {
+                                                if pool_has[ai][slot] == 1u8 {
+                                                    let prev = pool_sumv[ai][slot].clone()
+                                                    pool_sumv[ai][slot] = eval_arith(.Add, prev, av)
+                                                } else {
+                                                    pool_sumv[ai][slot] = av.clone()
+                                                    pool_has[ai][slot] = 1u8
+                                                }
+                                            }
+                                        } else if akind == .Avg {
+                                            if !Value.is_null(av) {
+                                                if Value.as_decimal(av) is .Some(dv) {
+                                                    pool_sumd[ai][slot] = Decimal.add(pool_sumd[ai][slot], dv)
+                                                    pool_cnt[ai][slot] = pool_cnt[ai][slot] + 1u64
+                                                }
+                                            }
+                                        } else {
+                                            if !Value.is_null(av) {
+                                                let is_max = akind == .Max
+                                                let pb = pool_best[ai][slot].clone()
+                                                if pb is .Null {
+                                                    pool_best[ai][slot] = av.clone()
+                                                } else {
+                                                    let c = Value.cmp(av.clone(), pb.clone())
+                                                    if (is_max && c == Ordering.Greater) || (!is_max && c == Ordering.Less) {
+                                                        pool_best[ai][slot] = av.clone()
+                                                    }
+                                                }
+                                            }
+                                        }
                                         ai = ai + 1u64
                                     }
                                     mi = mi + 1u64
@@ -4871,9 +5016,20 @@ priv fn try_fast_join_group_flat(
         let pj3: u64 = 0u64
         while pj3 < sel.items.len() {
             if item_kind[pj3] == 0u64 {
-                let (akind, acol) = jaggs[item_agg_ix[pj3]]
+                let aix = item_agg_ix[pj3]
+                let (akind, acol) = jaggs[aix]
                 let fspec = FastAggSpec { kind: akind, col_idx: if acol == 1_844_674_407_370_000_000u64 { .None } else { .Some(acol) }, arg_expr: .None, item_ix: pj3 }
-                vals_out.push(fast_agg_result(fspec, flat_states[slot * naggs + item_agg_ix[pj3]].clone()))
+                let st_cnt = if akind == .CountStar || akind == .CountCol || akind == .Avg { pool_cnt[aix][slot] } else { 0u64 }
+                let st_sumv: Option<Value> = if akind == .Sum {
+                    if pool_has[aix][slot] == 1u8 { .Some(pool_sumv[aix][slot].clone()) } else { .None }
+                } else { .None }
+                let st_sumd = if akind == .Avg { pool_sumd[aix][slot] } else { Decimal.zero(0u8) }
+                let st_best: Option<Value> = if akind == .Min || akind == .Max {
+                    let bv = pool_best[aix][slot].clone()
+                    if bv is .Null { .None } else { .Some(bv) }
+                } else { .None }
+                let st = FastAggState { count: st_cnt, sum_val: st_sumv, sum_dec: st_sumd, best: st_best }
+                vals_out.push(fast_agg_result(fspec, st))
             } else if item_kind[pj3] == 1u64 {
                 vals_out.push(.Int(keys_t[wi]))
             } else {
