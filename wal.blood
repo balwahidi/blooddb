@@ -631,11 +631,15 @@ priv fn snapshot_encoded_size(eng: Engine, ddls: [SchemaDdl]) -> u64 {
                         while pi < pv.len && seen < rc {
                             std.sync.Shared.with(pv[pi]) { pg =>
                                 let si: u64 = 0u64
-                                while si < pg.slots.len() && seen < rc {
-                                    if pg.slots[si].alive {
+                                while si < pg.lens.len() && seen < rc {
+                                    if pg.alive[si] == 1u8 {
                                         size = size + 4u64
-                                        for v in pg.slots[si].vals {
-                                            size = size + encoded_value_len(v)
+                                        let vlen = pg.lens[si].to_u64()
+                                        let vbase = si * pg.ncols
+                                        let vi: u64 = 0u64
+                                        while vi < vlen {
+                                            size = size + encoded_value_len(pg.flat[vbase + vi])
+                                            vi = vi + 1u64
                                         }
                                     }
                                     seen = seen + 1u64
@@ -758,13 +762,17 @@ priv fn encode_snapshot(eng: Engine, cpid: u64, ddls: [SchemaDdl]) -> Vec<u8> {
                         while pi < pv.len && seen < rc {
                             std.sync.Shared.with(pv[pi]) { pg =>
                                 let si: u64 = 0u64
-                                while si < pg.slots.len() && seen < rc {
-                                    let alive = pg.slots[si].alive
+                                while si < pg.lens.len() && seen < rc {
+                                    let alive = pg.alive[si] == 1u8
                                     out.push_byte(if alive { 1u8 } else { 0u8 })
                                     if alive {
-                                        out.push_u32_le(pg.slots[si].vals.len().to_u32())
-                                        for v in pg.slots[si].vals {
-                                            encode_value(mut out, v)
+                                        let vlen = pg.lens[si].to_u64()
+                                        out.push_u32_le(vlen.to_u32())
+                                        let vbase = si * pg.ncols
+                                        let vi: u64 = 0u64
+                                        while vi < vlen {
+                                            encode_value(mut out, pg.flat[vbase + vi])
+                                            vi = vi + 1u64
                                         }
                                     }
                                     seen = seen + 1u64
@@ -2318,12 +2326,16 @@ pub fn write_pinned_checkpoint_file(pc: PinnedCheckpoint) -> u64 needs { std.sys
                 while p_idx < pv.len && seen < rc {
                     std.sync.Shared.with(pv[p_idx]) { pg =>
                         let si: u64 = 0u64
-                        while si < pg.slots.len() && seen < rc {
-                            if pg.slots[si].alive {
+                        while si < pg.lens.len() && seen < rc {
+                            if pg.alive[si] == 1u8 {
                                 out.push_byte(1u8)
-                                out.push_u32_le(pg.slots[si].vals.len().to_u32())
-                                for v in pg.slots[si].vals {
-                                    encode_value(mut out, v)
+                                let vlen = pg.lens[si].to_u64()
+                                out.push_u32_le(vlen.to_u32())
+                                let vbase = si * pg.ncols
+                                let vi: u64 = 0u64
+                                while vi < vlen {
+                                    encode_value(mut out, pg.flat[vbase + vi])
+                                    vi = vi + 1u64
                                 }
                             } else {
                                 out.push_byte(0u8)
@@ -2416,12 +2428,16 @@ pub fn encode_pinned_checkpoint(pc: PinnedCheckpoint) -> Vec<u8> {
             while p_idx < pv.len && seen < rc {
                 std.sync.Shared.with(pv[p_idx]) { pg =>
                     let si: u64 = 0u64
-                    while si < pg.slots.len() && seen < rc {
-                        if pg.slots[si].alive {
+                    while si < pg.lens.len() && seen < rc {
+                        if pg.alive[si] == 1u8 {
                             out.push_byte(1u8)
-                            out.push_u32_le(pg.slots[si].vals.len().to_u32())
-                            for v in pg.slots[si].vals {
-                                encode_value(mut out, v)
+                            let vlen = pg.lens[si].to_u64()
+                            out.push_u32_le(vlen.to_u32())
+                            let vbase = si * pg.ncols
+                            let vi: u64 = 0u64
+                            while vi < vlen {
+                                encode_value(mut out, pg.flat[vbase + vi])
+                                vi = vi + 1u64
                             }
                         } else {
                             out.push_byte(0u8)
