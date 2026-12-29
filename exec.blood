@@ -3186,23 +3186,33 @@ pub struct RangeBounds {
 // inclusive bounds are a superset of their strict counterparts. Multiple
 // same-side conjuncts are likewise safe — the first one scanned already
 // covers the conjunction.
-priv fn extract_range_bounds(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value]) -> Option<RangeBounds> needs { std.sys.Clock } {
+priv fn range_col_binds(col_tbl: str, eff: str, strict: bool) -> bool {
+    if col_tbl.is_empty() { return !strict }
+    ascii_to_lower(col_tbl) == eff
+}
+
+priv fn extract_range_bounds(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value], strict: bool) -> Option<RangeBounds> needs { std.sys.Clock } {
     let eff = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
     let col_out: str = ""
     let lo_out: Option<Value> = .None
     let hi_out: Option<Value> = .None
-    collect_range_bounds(e, eff, eng, sess, params, mut col_out, mut lo_out, mut hi_out)
+    collect_range_bounds(e, eff, strict, eng, sess, params, mut col_out, mut lo_out, mut hi_out)
     if lo_out is .Some(_) || hi_out is .Some(_) {
         return .Some(RangeBounds { col: col_out.clone(), lo: lo_out.clone(), hi: hi_out.clone() })
     }
     .None
 }
 
-priv fn collect_range_bounds(e: Expr, eff: str, eng: Engine, sess: Session, params: [Value], mut col_out: str, mut lo_out: Option<Value>, mut hi_out: Option<Value>) needs { std.sys.Clock } {
+// strict=true (join driving pushdown): only exact effective-alias-qualified
+// columns bind — an unqualified column could belong to another joined factor.
+// strict=false (single-table scan execution): unqualified columns are safe
+// because SQL resolves them to the innermost table whenever it has the column,
+// and extraction against a column the table lacks simply yields no scan.
+priv fn collect_range_bounds(e: Expr, eff: str, strict: bool, eng: Engine, sess: Session, params: [Value], mut col_out: str, mut lo_out: Option<Value>, mut hi_out: Option<Value>) needs { std.sys.Clock } {
     if e is .Between { expr, lo, hi, negated } {
         if !negated && col_out.is_empty() {
             if expr is .Col { table: ct, name: cn } {
-                if col_matches_effective(ct, eff) && is_const_expr(lo) && is_const_expr(hi) {
+                if range_col_binds(ct, eff, strict) && is_const_expr(lo) && is_const_expr(hi) {
                     let lv = eval_expr(eng, sess, lo, EvalRow.empty(), params)
                     let hv = eval_expr(eng, sess, hi, EvalRow.empty(), params)
                     if !probe_val_overflows(lv.clone()) && !probe_val_overflows(hv.clone()) {
@@ -3217,14 +3227,14 @@ priv fn collect_range_bounds(e: Expr, eff: str, eng: Engine, sess: Session, para
     }
     if e is .Binary { op, left, right } {
         if op == .And {
-            collect_range_bounds(left, eff, eng, sess, params, mut col_out, mut lo_out, mut hi_out)
-            collect_range_bounds(right, eff, eng, sess, params, mut col_out, mut lo_out, mut hi_out)
+            collect_range_bounds(left, eff, strict, eng, sess, params, mut col_out, mut lo_out, mut hi_out)
+            collect_range_bounds(right, eff, strict, eng, sess, params, mut col_out, mut lo_out, mut hi_out)
             return
         }
         if op == .Ge || op == .Gt || op == .Le || op == .Lt {
             // col OP const  or  const OP col (mirrored)
             if left is .Col { table: ct, name: cn } {
-                if col_matches_effective(ct, eff) && is_const_expr(right) {
+                if range_col_binds(ct, eff, strict) && is_const_expr(right) {
                     let cnl = ascii_to_lower(cn)
                     // both bounds must bind the SAME column — mixing columns in one
                     // scan would drop rows the conjunction actually matches
@@ -3245,7 +3255,7 @@ priv fn collect_range_bounds(e: Expr, eff: str, eng: Engine, sess: Session, para
                 }
             }
             if right is .Col { table: ct2, name: cn2 } {
-                if col_matches_effective(ct2, eff) && is_const_expr(left) {
+                if range_col_binds(ct2, eff, strict) && is_const_expr(left) {
                     let cn2l = ascii_to_lower(cn2)
                     let col_ok2 = col_out.is_empty() || col_out == cn2l
                     let v = eval_expr(eng, sess, left, EvalRow.empty(), params)
@@ -3268,6 +3278,10 @@ priv fn collect_range_bounds(e: Expr, eff: str, eng: Engine, sess: Session, para
     }
 }
 
+// scan_eff is the effective alias range predicates may be qualified with;
+// physical-table qualification only binds when the factor is not aliased —
+// once aliased, that qualifier either is invalid SQL or names a correlated
+// outer row, never the scanned table.
 priv fn try_indexed_scan(
     eng: Engine,
     sess: Session,
@@ -3275,6 +3289,18 @@ priv fn try_indexed_scan(
     tbl_k: str,
     where_opt: Option<Expr>,
     params: [Value],
+) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
+    return try_indexed_scan_eff(eng, sess, db_k, tbl_k, where_opt, params, tbl_k)
+}
+
+priv fn try_indexed_scan_eff(
+    eng: Engine,
+    sess: Session,
+    db_k: str,
+    tbl_k: str,
+    where_opt: Option<Expr>,
+    params: [Value],
+    scan_eff: str,
 ) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
     // REPEATABLE READ consistent reads probe the live index but read row
     // images from the transaction's pinned snapshot, so they stay correct
@@ -3533,17 +3559,48 @@ priv fn try_indexed_scan(
         // superset of the matching rows because the exact WHERE predicate is
         // re-evaluated on the result rows afterwards.
         if !rr_pin && !tx_touches_table(sess.tx, db_k, tbl_k) {
-            if extract_range_bounds(w, tbl_k, tbl_k, eng, sess, params) is .Some(rb) {
+            if extract_range_bounds(w, tbl_k, scan_eff, eng, sess, params, false) is .Some(rb) {
                 if eng.dbs.get_view(db_k) is .Some(d) {
                     if d.tables.get_view(tbl_k) is .Some(t) {
                         if t.col_index(rb.col.clone()) is .Some(ci) {
-                            // float/double key bytes are text-encoded and not
-                            // order-preserving — decline those to the exact scan
-                            let is_float_col = match t.cols[ci].ty {
-                                .Float | .Double => true,
-                                _ => false,
+                            // key bytes are not order-preserving for every
+                            // type/value combination — decline those to the exact scan:
+                            //  - float/double: text-encoded keys
+                            //  - blob: keys sort by length before content, Value.cmp by content
+                            //  - wide decimals: values beyond scale-6 i64 normalization fall
+                            //    back to tag-6 text keys which sort after all ordinary decimals
+                            let scan_type_ok = match t.cols[ci].ty {
+                                .Float | .Double | .Blob => false,
+                                _ => true,
                             }
-                            if !is_float_col {
+                            if t.cols[ci].ty is .Decimal { prec, scale } {
+                                // worst-case rescale-to-6 magnitude is 10^(prec-scale+6);
+                                // once that can exceed i64 the fallback text encoding
+                                // breaks range ordering, so only narrow decimals scan
+                                if scale < 6u8 && prec.to_i64() - scale.to_i64() + 6 > 18 {
+                                    scan_type_ok = false
+                                }
+                            }
+                            // a numeric bound on a text-ish column compares numerically
+                            // under Value.cmp (numeric text like '100' matches range 9..x)
+                            // but encodes as text — the btree scan cannot represent that
+                            if scan_type_ok {
+                                let texty = match t.cols[ci].ty {
+                                    .Varchar | .Text | .Enum | .Date | .DateTime | .Timestamp => true,
+                                    _ => false,
+                                }
+                                if texty {
+                                    let numeric_bound = false
+                                    if rb.lo is .Some(lv2) {
+                                        if lv2 is .Int(_) || lv2 is .Dec(_) || lv2 is .Float(_) { numeric_bound = true }
+                                    }
+                                    if rb.hi is .Some(hv2) {
+                                        if hv2 is .Int(_) || hv2 is .Dec(_) || hv2 is .Float(_) { numeric_bound = true }
+                                    }
+                                    if numeric_bound { scan_type_ok = false }
+                                }
+                            }
+                            if scan_type_ok {
                                 let idx_pos: u64 = 18446744073709551615u64
                                 let ii: u64 = 0u64
                                 while ii < t.indexes.len() {
@@ -8244,7 +8301,9 @@ priv fn precompute_window_values_agg(
                     let fsum_d = Decimal.zero(0u8)
                     let favg_cnt: i64 = 0
                     let fbest: Option<Value> = .None
-                    let fk_i = start_pos
+                    // clamp a PRECEDING bound crossing the partition start to the
+                    // first row — an unclamped negative start voided the whole frame
+                    let fk_i = if start_pos < 0 { 0 } else { start_pos }
                     while fk_i >= 0 && fk_i <= end_pos && fk_i < len_i {
                         let fk = fk_i.to_u64()
                         let v: Value = if argvals.len() > 0u64 { argvals[fk].clone() } else { .Null }
@@ -9150,10 +9209,12 @@ priv fn run_select_joined_scoped(
                     if sel.where_expr is .Some(w0) {
                         if const_overflow_scan(w0, eng, sess, params) { scan_ovf = true }
                     }
-                    if !shadowed && !scan_ovf && try_indexed_scan(eng, sess, db_k, tbl_k, sel.where_expr, params) is .Some((tcols, lrows)) {
-                        let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
-                        working = build_joined_from_live(db_k, tbl_k, eff_alias, tcols, lrows, outer_row)
-                        used_fast = true
+                    if !shadowed && !scan_ovf {
+                        let eff_alias0 = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
+                        if try_indexed_scan_eff(eng, sess, db_k, tbl_k, sel.where_expr, params, eff_alias0) is .Some((tcols, lrows)) {
+                            working = build_joined_from_live(db_k, tbl_k, eff_alias0, tcols, lrows, outer_row)
+                            used_fast = true
+                        }
                     }
                 }
             }
@@ -9198,7 +9259,7 @@ priv fn run_select_joined_scoped(
                             // inclusive bounds narrow the index scan while the
                             // full WHERE is re-evaluated on joined rows.
                             if !drove_fast && !w_ovf {
-                                if extract_range_bounds(w, tbl_k, eff_alias, eng, sess, params) is .Some(rbb) {
+                                if extract_range_bounds(w, tbl_k, eff_alias, eng, sess, params, true) is .Some(rbb) {
                                     if eng.dbs.get_view(db_k) is .Some(dvr) {
                                         if dvr.tables.get_view(tbl_k) is .Some(trv) {
                                             if trv.col_index(rbb.col.clone()) is .Some(cir) {
@@ -12585,7 +12646,7 @@ priv fn is_fast_indexed_single_table_select(
             }
             // ordered range scans over non-float secondary indexes are also fast
             // single-table selects: they probe the live btree inside the mutex
-            if extract_range_bounds(w, tbl_k, tbl_k, eng, sess, params) is .Some(rb2) {
+            if extract_range_bounds(w, tbl_k, tbl_k, eng, sess, params, false) is .Some(rb2) {
                 if t.col_index(rb2.col.clone()) is .Some(ci2) {
                     let is_float_col2 = match t.cols[ci2].ty {
                         .Float | .Double => true,
