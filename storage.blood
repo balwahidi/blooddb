@@ -1055,6 +1055,17 @@ pub struct PreparedStmt {
     pub param_count: u64,
 }
 
+// materialized semi-join key set for one decorrelated correlated EXISTS
+// subquery (see exec.blood): the inner key tuples satisfying the inner-only
+// residual, plus the outer expressions and expected key variants needed to
+// probe it. An entry with empty outer_exprs is a negative marker meaning the
+// subquery was analyzed and found not decorrelatable for this statement.
+pub struct ExistsSemiEntry {
+    pub keyset: Map<Vec<u8>, bool>,
+    pub outer_exprs: Vec<Expr>,
+    pub key_kinds: Vec<str>,
+}
+
 pub struct Session {
     pub conn_id: u64,
     pub current_db: str,
@@ -1078,6 +1089,10 @@ pub struct Session {
     pub isolation_level: str,
     pub next_tx_isolation: str,
     pub where_overflow: bool,
+    // per-statement semi-join key sets for decorrelated correlated EXISTS
+    // subqueries: fingerprint -> set of encoded inner key tuples. Cleared at
+    // every statement boundary; reads within one statement are snapshot-stable.
+    pub exists_semi: Map<str, ExistsSemiEntry>,
 }
 
 pub fn Session.new(conn_id: u64, default_db: str) -> Session {
@@ -1104,6 +1119,7 @@ pub fn Session.new(conn_id: u64, default_db: str) -> Session {
         isolation_level: "REPEATABLE READ",
         next_tx_isolation: "",
         where_overflow: false,
+        exists_semi: Map.new(),
     }
 }
 

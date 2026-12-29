@@ -1,7 +1,7 @@
 // SQL Abstract Syntax Tree for BloodDB.
 namespace blooddb;
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum BinOp {
     Add,
     Sub,
@@ -26,14 +26,14 @@ pub enum BinOp {
     JsonExtractText, // ->>
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum UnOp {
     Neg,
     Not,
     BitNot,
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum JoinKind {
     Inner,
     Left,
@@ -41,7 +41,7 @@ pub enum JoinKind {
     Cross,
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum LockMode {
     None,
     ForUpdate,
@@ -50,7 +50,7 @@ pub enum LockMode {
     ForShare,
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum FkAction {
     Restrict,
     Cascade,
@@ -59,7 +59,7 @@ pub enum FkAction {
 }
 
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum WindowFrameBound {
     UnboundedPreceding,
     Preceding(u64),
@@ -68,22 +68,26 @@ pub enum WindowFrameBound {
     UnboundedFollowing,
 }
 
+@derive(std.Show)
 pub struct WindowFrame {
     pub start: WindowFrameBound,
     pub end: WindowFrameBound,
 }
 
+@derive(std.Show)
 pub struct WindowSpec {
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<OrderItem>,
     pub frame: Option<WindowFrame>,
 }
 
+@derive(std.Show)
 pub struct WhenBranch {
     pub cond: Expr,
     pub then_expr: Expr,
 }
 
+@derive(std.Show)
 pub enum Expr {
     Lit(Value),
     Placeholder(u64), // 0-based index
@@ -110,17 +114,20 @@ pub enum Expr {
     DefaultVal,
 }
 
+@derive(std.Show)
 pub struct SelectItem {
     pub expr: Expr,
     pub alias: str,
 }
 
+@derive(std.Show)
 pub enum TableFactor {
     Base { db: str, name: str, alias: str },
     Subquery { query: SelectStmt, alias: str },
     Grouped { left: TableFactor, joins: Vec<JoinClause> },
 }
 
+@derive(std.Show)
 pub struct JoinClause {
     pub kind: JoinKind,
     pub right: TableFactor,
@@ -128,23 +135,26 @@ pub struct JoinClause {
     pub using_cols: Vec<str>,
 }
 
+@derive(std.Show)
 pub struct OrderItem {
     pub expr: Expr,
     pub desc: bool,
 }
 
+@derive(std.Show)
 pub struct CteDef {
     pub name: str,
     pub query: SelectStmt,
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum SetOp {
     Union,
     Intersect,
     Except,
 }
 
+@derive(std.Show)
 pub struct SelectStmt {
     pub ctes: Vec<CteDef>,
     pub distinct: bool,
@@ -179,7 +189,7 @@ pub struct ColDef {
     pub check_expr: Option<Expr>,
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum IndexKind {
     Primary,
     Unique,
@@ -216,13 +226,13 @@ pub struct SetVarItem {
 }
 
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum TriggerTiming {
     Before,
     After,
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum TriggerEvent {
     Insert,
     Update,

@@ -337,6 +337,9 @@ pub fn execute_stmt(
     params: [Value],
     log_wal: bool,
 ) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
+    // statement boundary: drop semi-join key sets materialized for decorrelated
+    // EXISTS probes by the previous statement
+    sess.exists_semi = Map.new()
     match stmt {
         .Noop => .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" },
 
@@ -3293,6 +3296,511 @@ priv fn is_const_expr(e: Expr) -> bool {
     }
 }
 
+// ─── Correlated EXISTS semi-join decorrelation ───────────────────────────────
+//
+// A correlated EXISTS of the shape
+//   EXISTS (SELECT ... FROM t WHERE t.k = <outer expr> AND <inner-only terms>)
+// is re-executed as a full scan per outer row by the generic evaluator — O(outer
+// x inner). When every correlation predicate is an equality between an inner
+// column and an inner-ref-free expression, and all remaining predicates are
+// inner-only, the inner side is materialized ONCE per statement into a hash set
+// of key tuples (through the normal select machinery, so visibility, overlays
+// and predicates keep their exact semantics) and each outer row then probes the
+// set in O(1). Rows whose outer key values are typed incompatibly with the
+// inner key columns fall back to naive per-row evaluation, so cross-type
+// comparison semantics are never approximated. Key sets are prebuilt in
+// run_select_joined_scoped (which owns a mutable session) before row
+// evaluation; expressions evaluated outside that path simply use the naive
+// fallback.
+
+priv struct ExistsSemiPlan {
+    probe: SelectStmt,
+    outer_exprs: Vec<Expr>,
+    key_kinds: Vec<str>,
+}
+
+priv fn exists_split_and(e: Expr) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    if e is .Binary { op, left, right } {
+        if op == .And {
+            let ls = exists_split_and(left)
+            let rs = exists_split_and(right)
+            let i: u64 = 0u64
+            while i < ls.len() { out.push(ls[i].clone()); i = i + 1u64 }
+            let j: u64 = 0u64
+            while j < rs.len() { out.push(rs[j].clone()); j = j + 1u64 }
+            return move out
+        }
+    }
+    out.push(e.clone())
+    move out
+}
+
+// any column reference qualified with something other than the inner table's
+// exposed name is an outer reference
+priv fn expr_has_outer_ref(e: Expr, exposed: str) -> bool {
+    match e {
+        .Col { table, .. } => !table.is_empty() && table != exposed,
+        .Unary { expr, .. } => expr_has_outer_ref(expr, exposed),
+        .Binary { left, right, .. } => expr_has_outer_ref(left, exposed) || expr_has_outer_ref(right, exposed),
+        .IsNull { expr, .. } => expr_has_outer_ref(expr, exposed),
+        .Between { expr, lo, hi, .. } => expr_has_outer_ref(expr, exposed) || expr_has_outer_ref(lo, exposed) || expr_has_outer_ref(hi, exposed),
+        .InList { expr, list, .. } => {
+            if expr_has_outer_ref(expr, exposed) { return true }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if expr_has_outer_ref(list[i].clone(), exposed) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .InSubquery { .. } | .Subquery(_) | .Exists { .. } => true,
+        .Like { expr, pattern, .. } => expr_has_outer_ref(expr, exposed) || expr_has_outer_ref(pattern, exposed),
+        .Func { args, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                if expr_has_outer_ref(args[i].clone(), exposed) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(op) {
+                if expr_has_outer_ref(op.clone(), exposed) { return true }
+            }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if expr_has_outer_ref(branches[i].cond.clone(), exposed) { return true }
+                if expr_has_outer_ref(branches[i].then_expr.clone(), exposed) { return true }
+                i = i + 1u64
+            }
+            if else_expr is .Some(ee) {
+                if expr_has_outer_ref(ee.clone(), exposed) { return true }
+            }
+            false
+        }
+        .Cast { expr, .. } => expr_has_outer_ref(expr, exposed),
+        .MatchAgainst { cols, query, .. } => {
+            let i: u64 = 0u64
+            while i < cols.len() {
+                if expr_has_outer_ref(cols[i].clone(), exposed) { return true }
+                i = i + 1u64
+            }
+            expr_has_outer_ref(query, exposed)
+        }
+        .Interval { expr, .. } => expr_has_outer_ref(expr, exposed),
+        .AssignVar { expr, .. } => expr_has_outer_ref(expr, exposed),
+        _ => false,
+    }
+}
+
+// does the expression reference the inner table at all? unqualified columns
+// count as inner when they exist in the inner schema (SQL innermost-scope
+// resolution); anything qualified with the exposed name is inner
+priv fn expr_has_inner_ref(e: Expr, exposed: str, schema_cols: Map<str, bool>) -> bool {
+    match e {
+        .Col { table, name } => {
+            if table.is_empty() { return schema_cols.lookup(ascii_to_lower(name)) is .Some(_) }
+            table == exposed
+        }
+        .Unary { expr, .. } => expr_has_inner_ref(expr, exposed, schema_cols),
+        .Binary { left, right, .. } => expr_has_inner_ref(left, exposed, schema_cols) || expr_has_inner_ref(right, exposed, schema_cols),
+        .IsNull { expr, .. } => expr_has_inner_ref(expr, exposed, schema_cols),
+        .Between { expr, lo, hi, .. } => expr_has_inner_ref(expr, exposed, schema_cols) || expr_has_inner_ref(lo, exposed, schema_cols) || expr_has_inner_ref(hi, exposed, schema_cols),
+        .InList { expr, list, .. } => {
+            if expr_has_inner_ref(expr, exposed, schema_cols) { return true }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if expr_has_inner_ref(list[i].clone(), exposed, schema_cols) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Like { expr, pattern, .. } => expr_has_inner_ref(expr, exposed, schema_cols) || expr_has_inner_ref(pattern, exposed, schema_cols),
+        .Func { args, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                if expr_has_inner_ref(args[i].clone(), exposed, schema_cols) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(op) {
+                if expr_has_inner_ref(op.clone(), exposed, schema_cols) { return true }
+            }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if expr_has_inner_ref(branches[i].cond.clone(), exposed, schema_cols) { return true }
+                if expr_has_inner_ref(branches[i].then_expr.clone(), exposed, schema_cols) { return true }
+                i = i + 1u64
+            }
+            if else_expr is .Some(ee) {
+                if expr_has_inner_ref(ee.clone(), exposed, schema_cols) { return true }
+            }
+            false
+        }
+        .Cast { expr, .. } => expr_has_inner_ref(expr, exposed, schema_cols),
+        .MatchAgainst { cols, query, .. } => {
+            let i: u64 = 0u64
+            while i < cols.len() {
+                if expr_has_inner_ref(cols[i].clone(), exposed, schema_cols) { return true }
+                i = i + 1u64
+            }
+            expr_has_inner_ref(query, exposed, schema_cols)
+        }
+        .Interval { expr, .. } => expr_has_inner_ref(expr, exposed, schema_cols),
+        .AssignVar { expr, .. } => expr_has_inner_ref(expr, exposed, schema_cols),
+        .InSubquery { .. } | .Subquery(_) | .Exists { .. } => true,
+        _ => false,
+    }
+}
+
+// inner-only check: no subqueries, no outer refs, and every unqualified column
+// must resolve inside the inner table's schema (otherwise SQL scoping would
+// bind it to an outer query — evaluating it against an empty outer row in the
+// probe would silently change semantics)
+priv fn expr_inner_refs_ok(e: Expr, exposed: str, schema_cols: Map<str, bool>) -> bool {
+    match e {
+        .Col { table, name } => {
+            if table.is_empty() { return schema_cols.lookup(ascii_to_lower(name)) is .Some(_) }
+            table == exposed
+        }
+        .Unary { expr, .. } => expr_inner_refs_ok(expr, exposed, schema_cols),
+        .Binary { left, right, .. } => expr_inner_refs_ok(left, exposed, schema_cols) && expr_inner_refs_ok(right, exposed, schema_cols),
+        .IsNull { expr, .. } => expr_inner_refs_ok(expr, exposed, schema_cols),
+        .Between { expr, lo, hi, .. } => expr_inner_refs_ok(expr, exposed, schema_cols) && expr_inner_refs_ok(lo, exposed, schema_cols) && expr_inner_refs_ok(hi, exposed, schema_cols),
+        .InList { expr, list, .. } => {
+            if !expr_inner_refs_ok(expr, exposed, schema_cols) { return false }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if !expr_inner_refs_ok(list[i].clone(), exposed, schema_cols) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        .InSubquery { .. } | .Subquery(_) | .Exists { .. } => false,
+        .Like { expr, pattern, .. } => expr_inner_refs_ok(expr, exposed, schema_cols) && expr_inner_refs_ok(pattern, exposed, schema_cols),
+        .Func { args, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                if !expr_inner_refs_ok(args[i].clone(), exposed, schema_cols) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(op) {
+                if !expr_inner_refs_ok(op.clone(), exposed, schema_cols) { return false }
+            }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if !expr_inner_refs_ok(branches[i].cond.clone(), exposed, schema_cols) { return false }
+                if !expr_inner_refs_ok(branches[i].then_expr.clone(), exposed, schema_cols) { return false }
+                i = i + 1u64
+            }
+            if else_expr is .Some(ee) {
+                if !expr_inner_refs_ok(ee.clone(), exposed, schema_cols) { return false }
+            }
+            true
+        }
+        .Cast { expr, .. } => expr_inner_refs_ok(expr, exposed, schema_cols),
+        .MatchAgainst { cols, query, .. } => {
+            let i: u64 = 0u64
+            while i < cols.len() {
+                if !expr_inner_refs_ok(cols[i].clone(), exposed, schema_cols) { return false }
+                i = i + 1u64
+            }
+            expr_inner_refs_ok(query, exposed, schema_cols)
+        }
+        .Interval { expr, .. } => expr_inner_refs_ok(expr, exposed, schema_cols),
+        .AssignVar { .. } => false,
+        _ => true,
+    }
+}
+
+// is this column type usable for strict-variant hash probing?
+priv fn semi_key_kind(ct: ColType) -> str {
+    match ct {
+        .TinyInt => "int",
+        .SmallInt => "int",
+        .Int => "int",
+        .BigInt => "int",
+        .Decimal { .. } => "dec",
+        .Float => "float",
+        .Double => "float",
+        .Varchar => "text",
+        .Text => "text",
+        _ => "",
+    }
+}
+
+// adapt an outer key value to the inner key column's encoding domain; .None
+// means the types are not exactly compatible and the row must fall back to
+// naive evaluation so cross-type comparison semantics stay intact
+priv fn semi_adapt_val(v: Value, kind: str) -> Option<Value> {
+    if kind == "int" {
+        if v is .Int(_) { return .Some(v.clone()) }
+        return .None
+    }
+    if kind == "dec" {
+        if v is .Dec(_) { return .Some(v.clone()) }
+        if v is .Int(n) { return .Some(.Dec(Decimal.from_i64(n, 0u8))) }
+        return .None
+    }
+    if kind == "float" {
+        if v is .Float(_) { return .Some(v.clone()) }
+        return .None
+    }
+    if kind == "text" {
+        if v is .Text(_) { return .Some(v.clone()) }
+        return .None
+    }
+    .None
+}
+
+priv fn try_exists_semi_plan(eng: Engine, sess: Session, query: SelectStmt) -> Option<ExistsSemiPlan> {
+    if !query.ctes.is_empty() { return .None }
+    if query.union_next is .Some(_) { return .None }
+    if !query.group_by.is_empty() { return .None }
+    if query.having is .Some(_) { return .None }
+    if query.limit is .Some(_) || query.offset is .Some(_) { return .None }
+    if !query.joins.is_empty() { return .None }
+    if query.where_expr is .None { return .None }
+    if query.from is .None { return .None }
+    if query.from is .Some(f0) {
+        if f0 is .Base { db, name, alias } {
+            let exposed = if !alias.is_empty() { alias.clone() } else { name.clone() }
+            let db_k = resolve_db(db.clone(), sess)
+            let tbl_k = ascii_to_lower(name.clone())
+            let schema_cols: Map<str, bool> = Map.new()
+            let col_kinds: Map<str, str> = Map.new()
+            let have_schema = false
+            if eng.dbs.get_view(db_k.clone()) is .Some(d) {
+                if d.tables.get_view(tbl_k.clone()) is .Some(t) {
+                    have_schema = true
+                    let ci: u64 = 0u64
+                    while ci < t.cols.len() {
+                        schema_cols.insert(ascii_to_lower(t.cols[ci].name.clone()), true)
+                        col_kinds.insert(ascii_to_lower(t.cols[ci].name.clone()), semi_key_kind(t.cols[ci].ty))
+                        ci = ci + 1u64
+                    }
+                }
+            }
+            if !have_schema { return .None }
+            if query.where_expr is .Some(wexpr) {
+                let terms = exists_split_and(wexpr.clone())
+                let pair_inner: Vec<str> = []
+                let pair_outer: Vec<Expr> = []
+                let residual: Vec<Expr> = []
+                let ti: u64 = 0u64
+                let bad = false
+                while ti < terms.len() {
+                    let term = terms[ti].clone()
+                    let matched_pair = false
+                    if term is .Binary { op, left, right } {
+                        if op == .Eq {
+                            if left is .Col { table, name } {
+                                if (table.is_empty() || table == exposed) && !expr_has_inner_ref(right.clone(), exposed.clone(), schema_cols) && !expr_has_subquery_or_ft(right.clone()) {
+                                    if schema_cols.lookup(ascii_to_lower(name.clone())) is .Some(_) {
+                                        pair_inner.push(ascii_to_lower(name.clone()))
+                                        pair_outer.push(right.clone())
+                                        matched_pair = true
+                                    }
+                                }
+                            }
+                            if !matched_pair && right is .Col { table, name } {
+                                if (table.is_empty() || table == exposed) && !expr_has_inner_ref(left.clone(), exposed.clone(), schema_cols) && !expr_has_subquery_or_ft(left.clone()) {
+                                    if schema_cols.lookup(ascii_to_lower(name.clone())) is .Some(_) {
+                                        pair_inner.push(ascii_to_lower(name.clone()))
+                                        pair_outer.push(left.clone())
+                                        matched_pair = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !matched_pair {
+                        if expr_has_outer_ref(term.clone(), exposed.clone()) || expr_has_subquery_or_ft(term.clone()) || !expr_inner_refs_ok(term.clone(), exposed.clone(), schema_cols) {
+                            bad = true
+                            break
+                        }
+                        residual.push(term.clone())
+                    }
+                    ti = ti + 1u64
+                }
+                if bad { return .None }
+                if pair_inner.is_empty() { return .None }
+                let kinds: Vec<str> = []
+                let ki: u64 = 0u64
+                while ki < pair_inner.len() {
+                    let kd = col_kinds.lookup(pair_inner[ki].clone()) ?? ""
+                    if kd.is_empty() { return .None }
+                    kinds.push(kd)
+                    ki = ki + 1u64
+                }
+                // probe query: the inner-only residual over the inner table,
+                // projecting the correlation columns — executed once through the
+                // normal select machinery so visibility and predicate semantics
+                // are inherited exactly
+                let probe = query.clone()
+                let items: Vec<SelectItem> = []
+                let ii2: u64 = 0u64
+                while ii2 < pair_inner.len() {
+                    items.push(SelectItem { expr: .Col { table: "", name: pair_inner[ii2].clone() }, alias: "" })
+                    ii2 = ii2 + 1u64
+                }
+                probe.items = move items
+                if residual.is_empty() {
+                    probe.where_expr = .None
+                } else {
+                    let acc = residual[0].clone()
+                    let ri2: u64 = 1u64
+                    while ri2 < residual.len() {
+                        acc = .Binary { op: .And, left: acc.clone(), right: residual[ri2].clone() }
+                        ri2 = ri2 + 1u64
+                    }
+                    probe.where_expr = .Some(move acc)
+                }
+                probe.order_by = []
+                probe.distinct = false
+                return .Some(ExistsSemiPlan { probe: move probe, outer_exprs: move pair_outer, key_kinds: move kinds })
+            }
+        }
+    }
+    .None
+}
+
+// collect every EXISTS subquery appearing anywhere in an expression tree,
+// including inside OR/CASE branches — but not inside other subqueries, which
+// prebuild their own when they are evaluated
+priv fn collect_exists_exprs(e: Expr, mut out: Vec<SelectStmt>) {
+    match e {
+        .Exists { query, .. } => {
+            out.push(query.clone())
+        }
+        .Unary { expr, .. } => collect_exists_exprs(expr, mut out),
+        .Binary { left, right, .. } => {
+            collect_exists_exprs(left, mut out)
+            collect_exists_exprs(right, mut out)
+        }
+        .IsNull { expr, .. } => collect_exists_exprs(expr, mut out),
+        .Between { expr, lo, hi, .. } => {
+            collect_exists_exprs(expr, mut out)
+            collect_exists_exprs(lo, mut out)
+            collect_exists_exprs(hi, mut out)
+        }
+        .InList { expr, list, .. } => {
+            collect_exists_exprs(expr, mut out)
+            let i: u64 = 0u64
+            while i < list.len() {
+                collect_exists_exprs(list[i].clone(), mut out)
+                i = i + 1u64
+            }
+        }
+        .Like { expr, pattern, .. } => {
+            collect_exists_exprs(expr, mut out)
+            collect_exists_exprs(pattern, mut out)
+        }
+        .Func { args, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                collect_exists_exprs(args[i].clone(), mut out)
+                i = i + 1u64
+            }
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(op) { collect_exists_exprs(op.clone(), mut out) }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                collect_exists_exprs(branches[i].cond.clone(), mut out)
+                collect_exists_exprs(branches[i].then_expr.clone(), mut out)
+                i = i + 1u64
+            }
+            if else_expr is .Some(ee) { collect_exists_exprs(ee.clone(), mut out) }
+        }
+        .Cast { expr, .. } => collect_exists_exprs(expr, mut out),
+        .MatchAgainst { cols, query, .. } => {
+            let i: u64 = 0u64
+            while i < cols.len() {
+                collect_exists_exprs(cols[i].clone(), mut out)
+                i = i + 1u64
+            }
+            collect_exists_exprs(query, mut out)
+        }
+        .Interval { expr, .. } => collect_exists_exprs(expr, mut out),
+        .AssignVar { expr, .. } => collect_exists_exprs(expr, mut out),
+        _ => {}
+    }
+}
+
+// materialize key sets for every decorrelatable EXISTS in this select before
+// row evaluation begins; negative entries are recorded too so probe-time
+// lookups never re-run the analysis per row
+priv fn prebuild_exists_semi(eng: Engine, mut sess: Session, sel: SelectStmt, params: [Value]) needs { std.sys.Clock } {
+    let subs: Vec<SelectStmt> = []
+    if sel.where_expr is .Some(w) { collect_exists_exprs(w.clone(), mut subs) }
+    if sel.having is .Some(h) { collect_exists_exprs(h.clone(), mut subs) }
+    let ji: u64 = 0u64
+    while ji < sel.joins.len() {
+        if sel.joins[ji].on_expr is .Some(onx) { collect_exists_exprs(onx.clone(), mut subs) }
+        ji = ji + 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < sel.items.len() {
+        collect_exists_exprs(sel.items[ii].expr.clone(), mut subs)
+        ii = ii + 1u64
+    }
+    let si: u64 = 0u64
+    while si < subs.len() {
+        let sub = subs[si].clone()
+        let fp = std.text.show(sub.clone())
+        if !(sess.exists_semi.lookup(fp.clone()) is .Some(_)) {
+            if try_exists_semi_plan(eng, sess, sub.clone()) is .Some(plan) {
+                let sub_sess = sess.clone()
+                sub_sess.where_overflow = false
+                let (_, rows) = run_select_readonly(eng, mut sub_sess, plan.probe.clone(), EvalRow.empty(), params)
+                let keyset: Map<Vec<u8>, bool> = Map.new()
+                let ri: u64 = 0u64
+                while ri < rows.len() {
+                    keyset.insert(encode_index_key(rows[ri].view_of()), true)
+                    ri = ri + 1u64
+                }
+                sess.exists_semi.insert(fp.clone(), ExistsSemiEntry { keyset: move keyset, outer_exprs: plan.outer_exprs.clone(), key_kinds: plan.key_kinds.clone() })
+            } else {
+                sess.exists_semi.insert(fp.clone(), ExistsSemiEntry { keyset: Map.new(), outer_exprs: [], key_kinds: [] })
+            }
+        }
+        si = si + 1u64
+    }
+}
+
+// probe a decorrelated EXISTS for the current outer row:
+//   .Some(hit) — definitive answer from the semi-join key set
+//   .None      — not decorrelatable here or a type-incompatible row: caller
+//                must use naive per-row subquery evaluation instead
+priv fn exists_semi_probe(eng: Engine, sess: Session, query: SelectStmt, row: EvalRow, params: [Value]) -> Option<bool> needs { std.sys.Clock } {
+    let fp = std.text.show(query.clone())
+    if sess.exists_semi.lookup(fp) is .Some(entry) {
+        if entry.outer_exprs.is_empty() { return .None }
+        let vals: Vec<Value> = []
+        let oi: u64 = 0u64
+        while oi < entry.outer_exprs.len() {
+            let ov = eval_expr(eng, sess, entry.outer_exprs[oi].clone(), row, params)
+            if Value.is_null(ov) { return .Some(false) }
+            if semi_adapt_val(ov.clone(), entry.key_kinds[oi].clone()) is .Some(av) {
+                vals.push(move av)
+            } else {
+                return .None
+            }
+            oi = oi + 1u64
+        }
+        let key = encode_index_key(vals.view_of())
+        return .Some(entry.keyset.lookup(key) is .Some(_))
+    }
+    .None
+}
+
 // ─── Full expression evaluation (with subqueries & FULLTEXT) ──────────────────
 
 pub fn eval_expr(
@@ -3452,6 +3960,9 @@ pub fn eval_expr(
             .Int(if negated { if matched { 0 } else { 1 } } else { if matched { 1 } else { 0 } })
         }
         .Exists { query, negated } => {
+            if exists_semi_probe(eng, sess, query.clone(), row, params) is .Some(hit) {
+                return .Int(if negated { if hit { 0 } else { 1 } } else { if hit { 1 } else { 0 } })
+            }
             let (sub_rows, pred_ovf, _) = eval_subquery_rows(eng, sess, query, row, params)
             if pred_ovf { return .Dec(Decimal.overflow()) }
             let has = sub_rows.len() > 0u64
@@ -7737,6 +8248,10 @@ priv fn run_select_joined_scoped(
     inherited_ctes: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<JoinedRow>) needs { std.sys.Clock } {
+    // materialize semi-join key sets for decorrelatable correlated EXISTS
+    // subqueries before any row is evaluated (idempotent per statement via the
+    // fingerprint cache; probe queries contain no EXISTS so recursion ends)
+    prebuild_exists_semi(eng, mut sess, sel.clone(), params)
     let cte_shadows_from = false
     if inherited_ctes.len() > 0u64 {
         if sel.from is .Some(.Base { name, .. }) {

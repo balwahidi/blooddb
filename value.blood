@@ -1,7 +1,7 @@
 // Compact SQL Value representation, type coercion, comparison, and binary index key encoding.
 namespace blooddb;
 
-@derive(Eq)
+@derive(Eq, std.Show)
 pub enum Value {
     Null,
     Int(i64),
@@ -318,7 +318,7 @@ pub fn encode_index_key(vals: [Value]) -> Vec<u8> {
 }
 
 // Column logical type for schema metadata and MySQL wire protocol type mapping.
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum ColType {
     TinyInt,
     SmallInt,

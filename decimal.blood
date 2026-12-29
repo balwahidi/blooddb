@@ -4,7 +4,7 @@
 // HALF_UP rounding so money math never suffers floating-point drift or i64 overflow.
 namespace blooddb;
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub struct Decimal {
     pub val: i64,
     pub scale: u8,
