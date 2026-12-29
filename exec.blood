@@ -1728,16 +1728,13 @@ priv fn add_index_to_table(mut t: Table, ps: PageStore, idef: IndexDef) {
         }
         t.fulltext.push(move ft)
     } else {
-        let tidx = TableIndex { def: idef.clone(), col_idxs, entries: Map.new(), ordered: std.BTreeMap.new() }
+        let tidx = TableIndex { def: idef.clone(), col_idxs, ordered: std.BTreeMap.new() }
         let ri: u64 = 0u64
         while ri < rc {
             if ps.read_slot(t.page_table_id, ri) is .Some(rs) {
                 if rs.alive {
                     let kv = extract_key_vals(rs.vals.view_of(), tidx.col_idxs.view_of())
                     let key = encode_index_key(kv.0.view_of())
-                    let list = tidx.entries.remove(key) ?? []
-                    list.push(ri)
-                    tidx.entries.insert(key.clone(), move list)
                     let olist = tidx.ordered.remove(key.clone()) ?? []
                     olist.push(ri)
                     tidx.ordered.insert(move key, move olist)
@@ -1981,7 +1978,7 @@ priv fn sim_key_conflicts(t: Table, db: str, table: str, vals: [Value], sim_adde
                         }
                     }
                 } else {
-                    if t.indexes[ui].entries.get_view(ukey) is .Some(rids) {
+                    if t.indexes[ui].ordered.get_view(ukey) is .Some(rids) {
                         if rids.len() > 0u64 { base_has = true }
                     }
                 }
@@ -3421,6 +3418,274 @@ priv fn where_has_col_arith(e: Expr) -> bool {
     }
 }
 
+// Collect every column reference in an expression tree into out as
+// (qualifier, name) pairs — qualifier empty when unqualified.
+priv fn collect_col_refs(e: Expr, mut out: Vec<(str, str)>) {
+    match e {
+        .Col { table, name } => out.push((ascii_to_lower(table), ascii_to_lower(name))),
+        .Binary { left, right, .. } => {
+            collect_col_refs(left, mut out)
+            collect_col_refs(right, mut out)
+        }
+        .Unary { expr, .. } | .IsNull { expr, .. } | .Cast { expr, .. } | .Interval { expr, .. } => collect_col_refs(expr, mut out),
+        .Between { expr, lo, hi, .. } => {
+            collect_col_refs(expr, mut out)
+            collect_col_refs(lo, mut out)
+            collect_col_refs(hi, mut out)
+        }
+        .InList { expr, list, .. } => {
+            collect_col_refs(expr, mut out)
+            let i: u64 = 0u64
+            while i < list.len() {
+                collect_col_refs(list[i], mut out)
+                i = i + 1u64
+            }
+        }
+        .InSubquery { expr, .. } => collect_col_refs(expr, mut out),
+        .Like { expr, pattern, .. } => {
+            collect_col_refs(expr, mut out)
+            collect_col_refs(pattern, mut out)
+        }
+        .Func { args, over, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                collect_col_refs(args[i], mut out)
+                i = i + 1u64
+            }
+            if over is .Some(ws) {
+                let pi: u64 = 0u64
+                while pi < ws.partition_by.len() {
+                    collect_col_refs(ws.partition_by[pi], mut out)
+                    pi = pi + 1u64
+                }
+                let oi: u64 = 0u64
+                while oi < ws.order_by.len() {
+                    collect_col_refs(ws.order_by[oi].expr, mut out)
+                    oi = oi + 1u64
+                }
+            }
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(opx) { collect_col_refs(opx, mut out) }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                collect_col_refs(branches[i].cond, mut out)
+                collect_col_refs(branches[i].then_expr, mut out)
+                i = i + 1u64
+            }
+            if else_expr is .Some(el) { collect_col_refs(el, mut out) }
+        }
+        _ => (),
+    }
+}
+
+// Conservative non-correlation proof for IN-subquery materialization: the
+// subquery must select from a single base table without joins or nested
+// subqueries anywhere, and every column reference inside must bind to that
+// table — qualified references only through its name/alias, unqualified ones
+// only when the table actually has the column. Anything else (derived FROM,
+// grouped joins, nested subqueries) is treated as correlated and never cached.
+priv fn in_subquery_noncorrelated(q: SelectStmt, eng: Engine, sess: Session) -> bool {
+    if q.joins.len() > 0u64 { return false }
+    if q.ctes.len() > 0u64 { return false }
+    let tbl_k: str = ""
+    let alias_k: str = ""
+    let ncols: Vec<str> = []
+    if q.from is .Some(ftf) {
+        if ftf is .Base { db, name, alias } {
+            let db_k = resolve_db(db, sess)
+            if db_k.is_empty() || db_k == "information_schema" { return false }
+            tbl_k = ascii_to_lower(name)
+            alias_k = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
+            if eng.dbs.get_view(db_k) is .Some(d) {
+                if d.tables.get_view(tbl_k) is .Some(t) {
+                    let ci: u64 = 0u64
+                    while ci < t.cols.len() {
+                        ncols.push(ascii_to_lower(t.cols[ci].name))
+                        ci = ci + 1u64
+                    }
+                } else { return false }
+            } else { return false }
+        } else { return false }
+    }
+    // gather every expression the subquery evaluates
+    let exprs: Vec<Expr> = []
+    let ii: u64 = 0u64
+    while ii < q.items.len() {
+        exprs.push(q.items[ii].expr.clone())
+        ii = ii + 1u64
+    }
+    if q.where_expr is .Some(we) { exprs.push(we.clone()) }
+    if q.having is .Some(he) { exprs.push(he.clone()) }
+    let gi: u64 = 0u64
+    while gi < q.group_by.len() {
+        exprs.push(q.group_by[gi].clone())
+        gi = gi + 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < exprs.len() {
+        if expr_has_subquery_or_ft(exprs[ei]) { return false }
+        ei = ei + 1u64
+    }
+    let refs: Vec<(str, str)> = []
+    let ri: u64 = 0u64
+    while ri < exprs.len() {
+        collect_col_refs(exprs[ri], mut refs)
+        ri = ri + 1u64
+    }
+    let ci2: u64 = 0u64
+    while ci2 < refs.len() {
+        let (qual, cname) = refs[ci2].clone()
+        if qual.is_empty() {
+            // unqualified must resolve to a real column of the inner table —
+            // otherwise it is a correlated reference to the outer row
+            if tbl_k.is_empty() { return false }
+            let found = false
+            let fi: u64 = 0u64
+            while fi < ncols.len() {
+                if ncols[fi] == cname { found = true; break }
+                fi = fi + 1u64
+            }
+            if !found { return false }
+        } else {
+            if tbl_k.is_empty() { return false }
+            // strict binding: once the inner table is aliased, its physical
+            // name no longer binds inside — it would name an outer row
+            if qual != alias_k { return false }
+        }
+        ci2 = ci2 + 1u64
+    }
+    true
+}
+
+// Rewrite non-correlated IN (SELECT ...) / NOT IN (SELECT ...) nodes into
+// IN-lists of materialized literals: the subquery executes exactly once per
+// statement instead of once per row. NULL rows become literal NULL entries,
+// so InList's exact 3-valued logic decides — including empty subquery and
+// NULL IN (...) cases.
+priv fn rewrite_in_materialize(move e: Expr, eng: Engine, sess: Session, params: [Value]) -> Expr needs { std.sys.Clock } {
+    let fallback = e.clone()
+    match move e {
+        .InSubquery { expr, query, negated } => {
+            let inner = rewrite_in_materialize(expr, eng, sess, params)
+            if in_subquery_noncorrelated(query, eng, sess) {
+                let (sub_rows, pred_ovf, out_ovf) = eval_subquery_rows(eng, sess, query, EvalRow.empty(), params)
+                if !pred_ovf && !out_ovf {
+                    let lits: Vec<Expr> = []
+                    let ri: u64 = 0u64
+                    while ri < sub_rows.len() {
+                        if sub_rows[ri].len() > 0u64 {
+                            lits.push(Expr.Lit(sub_rows[ri][0].clone()))
+                        }
+                        ri = ri + 1u64
+                    }
+                    return Expr.InList { expr: inner, list: move lits, negated }
+                }
+            }
+            Expr.InSubquery { expr: inner, query, negated }
+        }
+        .Binary { op, left, right } => Expr.Binary { op, left: rewrite_in_materialize(left, eng, sess, params), right: rewrite_in_materialize(right, eng, sess, params) },
+        .Unary { op, expr } => Expr.Unary { op, expr: rewrite_in_materialize(expr, eng, sess, params) },
+        .IsNull { expr, negated } => Expr.IsNull { expr: rewrite_in_materialize(expr, eng, sess, params), negated },
+        .Between { expr, lo, hi, negated } => Expr.Between { expr: rewrite_in_materialize(expr, eng, sess, params), lo: rewrite_in_materialize(lo, eng, sess, params), hi: rewrite_in_materialize(hi, eng, sess, params), negated },
+        .InList { expr, list, negated } => {
+            let nl: Vec<Expr> = []
+            let i: u64 = 0u64
+            while i < list.len() {
+                nl.push(rewrite_in_materialize(list[i].clone(), eng, sess, params))
+                i = i + 1u64
+            }
+            Expr.InList { expr: rewrite_in_materialize(expr, eng, sess, params), list: move nl, negated }
+        }
+        .Like { expr, pattern, negated } => Expr.Like { expr: rewrite_in_materialize(expr, eng, sess, params), pattern: rewrite_in_materialize(pattern, eng, sess, params), negated },
+        .Func { name, args, distinct, over } => {
+            let na: Vec<Expr> = []
+            let i: u64 = 0u64
+            while i < args.len() {
+                na.push(rewrite_in_materialize(args[i].clone(), eng, sess, params))
+                i = i + 1u64
+            }
+            Expr.Func { name, args: move na, distinct, over }
+        }
+        .Case { operand, branches, else_expr } => {
+            let nop: Option<Expr> = if operand is .Some(opx) { .Some(rewrite_in_materialize(opx, eng, sess, params)) } else { .None }
+            let nb: Vec<WhenBranch> = []
+            let i: u64 = 0u64
+            while i < branches.len() {
+                nb.push(WhenBranch { cond: rewrite_in_materialize(branches[i].cond.clone(), eng, sess, params), then_expr: rewrite_in_materialize(branches[i].then_expr.clone(), eng, sess, params) })
+                i = i + 1u64
+            }
+            let nel: Option<Expr> = if else_expr is .Some(el) { .Some(rewrite_in_materialize(el, eng, sess, params)) } else { .None }
+            Expr.Case { operand: nop, branches: move nb, else_expr: nel }
+        }
+        .Cast { expr, target } => Expr.Cast { expr: rewrite_in_materialize(expr, eng, sess, params), target },
+        _ => fallback,
+    }
+}
+
+priv fn contains_insubquery(e: Expr) -> bool {
+    match e {
+        .InSubquery { .. } => true,
+        .Binary { left, right, .. } => contains_insubquery(left) || contains_insubquery(right),
+        .Unary { expr, .. } | .IsNull { expr, .. } | .Cast { expr, .. } | .Interval { expr, .. } => contains_insubquery(expr),
+        .Between { expr, lo, hi, .. } => contains_insubquery(expr) || contains_insubquery(lo) || contains_insubquery(hi),
+        .InList { expr, list, .. } => {
+            if contains_insubquery(expr) { return true }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if contains_insubquery(list[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Like { expr, pattern, .. } => contains_insubquery(expr) || contains_insubquery(pattern),
+        .Func { args, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                if contains_insubquery(args[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(opx) { if contains_insubquery(opx) { return true } }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if contains_insubquery(branches[i].cond) || contains_insubquery(branches[i].then_expr) { return true }
+                i = i + 1u64
+            }
+            if else_expr is .Some(el) { return contains_insubquery(el) }
+            false
+        }
+        _ => false,
+    }
+}
+
+// One-shot materialization entry: clone the statement with its WHERE clause
+// rewritten so each non-correlated IN/NOT IN (SELECT ...) executes exactly
+// once per statement instead of once per scanned row.
+priv fn materialize_sel_where(sel: SelectStmt, eng: Engine, sess: Session, params: [Value]) -> SelectStmt needs { std.sys.Clock } {
+    if sel.where_expr is .Some(w) {
+        if contains_insubquery(w) {
+            let sc = sel.clone()
+            sc.where_expr = .Some(rewrite_in_materialize(w.clone(), eng, sess, params))
+            return sc
+        }
+    }
+    sel.clone()
+}
+
+priv fn flatten_or(e: Expr, mut out: Vec<Expr>) {
+    if e is .Binary { op, left, right } {
+        if op == .Or {
+            flatten_or(left, mut out)
+            flatten_or(right, mut out)
+            return
+        }
+    }
+    out.push(e.clone())
+}
+
 // scan_eff is the effective alias range predicates may be qualified with;
 // physical-table qualification only binds when the factor is not aliased —
 // once aliased, that qualifier either is invalid SQL or names a correlated
@@ -3450,6 +3715,44 @@ priv fn try_indexed_scan_eff(
     // under concurrent commits without falling back to full-table scans.
     let rr_pin = sess.tx.active && !sess.tx_current_read && sess.tx.isolation_level == "REPEATABLE READ"
     if where_opt is .Some(w) {
+        // Disjunctive index-union scan: when the WHERE is an OR tree and every
+        // flattened branch independently yields an index probe (equality,
+        // ordered range, or fulltext — all superset candidates re-filtered by
+        // the exact WHERE afterwards), union and deduplicate the candidate row
+        // ids instead of full-scanning. Any un-probeable branch, column
+        // arithmetic, or overflowing constant declines the whole OR cleanly.
+        if w is .Binary { op: orop, .. } && orop == .Or {
+            if !rr_pin && !tx_touches_table(sess.tx, db_k, tbl_k) {
+                if !where_has_col_arith(w) && !const_overflow_scan(w, eng, sess, params) {
+                    let branches: Vec<Expr> = []
+                    flatten_or(w, mut branches)
+                    let union_rows: Vec<LiveRow> = []
+                    let seen_rids: Set<u64> = Set.new()
+                    let union_cols: Vec<ColDef> = []
+                    let all_probed = branches.len() > 1u64
+                    let bi: u64 = 0u64
+                    while bi < branches.len() {
+                        if try_indexed_scan_eff(eng, sess, db_k, tbl_k, .Some(branches[bi].clone()), params, scan_eff.clone()) is .Some((bcols, brows)) {
+                            if union_cols.len() == 0u64 { union_cols = bcols.clone() }
+                            let ui: u64 = 0u64
+                            while ui < brows.len() {
+                                if seen_rids.insert(brows[ui].row_id) {
+                                    union_rows.push(brows[ui].clone())
+                                }
+                                ui = ui + 1u64
+                            }
+                        } else {
+                            all_probed = false
+                            break
+                        }
+                        bi = bi + 1u64
+                    }
+                    if all_probed {
+                        return .Some((move union_cols, move union_rows))
+                    }
+                }
+            }
+        }
         if extract_eq_pred(w, eng, sess, params) is .Some((col_name, val)) {
             if eng.dbs.get_view(db_k) is .Some(d) {
                 if d.tables.get_view(tbl_k) is .Some(t) {
@@ -4129,14 +4432,23 @@ pub fn eval_expr(
             let (sub_rows, pred_ovf, out_ovf) = eval_subquery_rows(eng, sess, query, row, params)
             if pred_ovf || out_ovf { return .Dec(Decimal.overflow()) }
             let matched = false
+            let saw_null_sub = false
             let i: u64 = 0u64
             while i < sub_rows.len() {
-                if sub_rows[i].len() > 0u64 && Value.cmp(v, sub_rows[i][0]) == Ordering.Equal {
-                    matched = true
-                    break
+                if sub_rows[i].len() > 0u64 {
+                    if Value.is_null(sub_rows[i][0]) {
+                        saw_null_sub = true
+                    } else if Value.cmp(v, sub_rows[i][0]) == Ordering.Equal {
+                        matched = true
+                        break
+                    }
                 }
                 i = i + 1u64
             }
+            if matched { return .Int(if negated { 0 } else { 1 }) }
+            // SQL 3-valued logic: no match but the subquery produced a NULL —
+            // the result is UNKNOWN, never plain true/false
+            if saw_null_sub { return .Null }
             .Int(if negated { if matched { 0 } else { 1 } } else { if matched { 1 } else { 0 } })
         }
         .Exists { query, negated } => {
@@ -9267,6 +9579,7 @@ priv fn run_select_joined_scoped(
     inherited_ctes: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
     params: [Value],
 ) -> (Vec<ResultCol>, Vec<JoinedRow>) needs { std.sys.Clock } {
+    let sel = materialize_sel_where(sel, eng, sess, params)
     let cte_shadows_from = false
     if inherited_ctes.len() > 0u64 {
         if sel.from is .Some(.Base { name, .. }) {
@@ -9466,12 +9779,16 @@ priv fn run_select_joined_scoped(
     // 3. WHERE filter
     let filtered: Vec<JoinedRow> = []
     if sel.where_expr is .Some(w) {
+        // consume the join output in place: surviving rows are moved into the
+        // filtered vec instead of deep-cloned (every joined row carries its
+        // full column-name/qualifier/value vectors, so cloning here doubled
+        // the allocation cost of every scan)
         let i: u64 = 0u64
-        while i < working.len() {
+        for jr in move working {
             if (i & 255u64) == 0u64 && eng.is_snapshot_aborted() { return ([], []) }
-            let v = eval_expr(eng, sess, w, working[i].eval_row, params)
+            let v = eval_expr(eng, sess, w, jr.eval_row, params)
             if where_truthy(mut sess, v) {
-                filtered.push(working[i].clone())
+                filtered.push(move jr)
             }
             i = i + 1u64
         }
@@ -12046,7 +12363,7 @@ priv fn find_duplicate_row_indexed(
                         let kv = extract_key_vals(vals, t.indexes[ii].col_idxs.view_of())
                         if idx_kind == .Primary || !kv.1 {
                             let key = encode_index_key(kv.0.view_of())
-                            if t.indexes[ii].entries.get_view(key) is .Some(rids) {
+                            if t.indexes[ii].ordered.get_view(key) is .Some(rids) {
                                 let ri2: u64 = 0u64
                                 while ri2 < rids.len() {
                                     if base_hit_still_conflicts_indexed(sess, t, rids[ri2], vals, dup_idx) {
