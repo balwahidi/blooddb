@@ -100,6 +100,36 @@ const dt = Date.now() - t0;
 chk('bulk fk seed fast', dt < 2000);
 console.log('bulk fk seed ms:', dt);
 
+
+// decimal ref columns: distinct values past scale 6 must not false-positive
+// through the rounded index-key encoding
+await conn.query('CREATE TABLE dp2 (id INT PRIMARY KEY, dc DECIMAL(20,8), KEY ix_dc2 (dc))');
+await conn.query('CREATE TABLE dc2 (id INT PRIMARY KEY, ref DECIMAL(20,8), KEY ix_ref2 (ref), CONSTRAINT fk_ref2 FOREIGN KEY (ref) REFERENCES dp2 (dc))');
+await conn.query("INSERT INTO dp2 VALUES (1, 1.00000002)");
+let ed1 = null;
+try { await conn.query("INSERT INTO dc2 VALUES (1, 1.00000001)") } catch (e) { ed1 = e.errno }
+chk('decimal near-value correctly rejected', ed1 === 1452);
+let ed2 = null;
+try { await conn.query("INSERT INTO dc2 VALUES (2, 1.00000002)") } catch (e) { ed2 = e.errno }
+chk('decimal exact value accepted', ed2 === null);
+
+// datetime ref columns fall back cleanly and enforce correctly
+await conn.query('CREATE TABLE dt1 (id INT PRIMARY KEY, ts DATETIME, KEY ix_ts (ts))');
+await conn.query('CREATE TABLE dt2 (id INT PRIMARY KEY, ref DATETIME, KEY ix_refdt (ref), CONSTRAINT fk_refdt FOREIGN KEY (ref) REFERENCES dt1 (ts))');
+await conn.query("INSERT INTO dt1 VALUES (1, '2026-12-29 10:00:00')");
+let ed3 = null;
+try { await conn.query("INSERT INTO dt2 VALUES (1, '2026-12-29 10:00:00')") } catch (e) { ed3 = e.errno }
+chk('datetime exact match accepted', ed3 === null);
+let ed4 = null;
+try { await conn.query("INSERT INTO dt2 VALUES (2, '2026-12-29 11:00:00')") } catch (e) { ed4 = e.errno }
+chk('datetime mismatch enforced', ed4 === 1452);
+
+// float probe against decimal ref column: scan fallback keeps exact semantics
+await conn.query('CREATE TABLE fl1 (id INT PRIMARY KEY, dc DECIMAL(10,2), KEY ix_fl1 (dc))');
+await conn.query("INSERT INTO fl1 VALUES (1, 1.50)");
+const [fr1] = await conn.query('SELECT id FROM fl1 WHERE dc = CAST(1.5 AS DOUBLE)');
+chk('float probe on decimal column correct', fr1.length === 1);
+
 console.log(`oltp-fk: ${pass} pass ${fail} fail`);
 await conn.end();
 await conn2.end();

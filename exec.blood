@@ -3000,7 +3000,7 @@ priv fn scan_table_visible(eng: Engine, sess: Session, db_k: str, tbl_k: str) ->
         let oi: u64 = 0u64
         while oi < sess.tx.ops.len() {
             let op = sess.tx.ops[oi]
-            if op.db == db_k && op.table == tbl_k && (op.table_id == 0u64 || op.table_id == scanned_table_id) {
+            if op.db == db_k && op.table == tbl_k && op.table_id == scanned_table_id {
                 let op_key = "${op.row_id}:${op.row_gen}"
                 let aligned_vals: Vec<Value> = if op.vals.len() == cols.len() {
                     op.vals.clone()
@@ -3140,7 +3140,7 @@ priv fn try_indexed_scan(
                                     let oi: u64 = 0u64
                                     while oi < sess.tx.ops.len() {
                                         let op = sess.tx.ops[oi]
-                                        if op.db == db_k && op.table == tbl_k && (op.table_id == 0u64 || op.table_id == t.page_table_id) {
+                                        if op.db == db_k && op.table == tbl_k && op.table_id == t.page_table_id {
                                             let op_key = "${op.row_id}:${op.row_gen}"
                                             let pos: u64 = 0u64
                                             if o_pos.lookup(op_key.clone()) is .Some(ep) {
@@ -10585,7 +10585,14 @@ priv fn fk_parent_exists_indexed(
                     if !(v is .Int(_)) { return .None }
                 } else if is_text_col {
                     if !(v is .Text(_)) { return .None }
+                } else {
+                    // Date/DateTime/Timestamp/Bool/Blob and anything else: no
+                    // exact encoding domain is guaranteed here — scan fallback
+                    return .None
                 }
+                // an overflow sentinel must never become a probe key: it would
+                // silently miss every row and hide the pending 1690
+                if probe is .Dec(ovd) && Decimal.is_overflow(ovd) { return .None }
                 if t.lookup_by_col(rci, probe.clone()) is .Some(base_rids) {
                     // ordered overlay application over rows relevant to this key:
                     // a row matches when its final overlaid image has ref_col == v,
@@ -10600,7 +10607,7 @@ priv fn fk_parent_exists_indexed(
                         let oi: u64 = 0u64
                         while oi < sess.tx.ops.len() {
                             let op = sess.tx.ops[oi]
-                            if op.db == db_k && op.table == ref_tbl && (op.table_id == 0u64 || op.table_id == t.page_table_id) {
+                            if op.db == db_k && op.table == ref_tbl && op.table_id == t.page_table_id {
                                 let op_key = "${op.row_id}:${op.row_gen}"
                                 match op.kind {
                                     .Insert | .Update => {
@@ -10633,9 +10640,13 @@ priv fn fk_parent_exists_indexed(
                                 let rg = eng.page_store.read_slot_gen(t.page_table_id, rid)
                                 let bkey = "${rid}:${rg}"
                                 if !(overlay_rows.lookup(bkey) is .Some(false)) {
-                                    // exact probe encoding guarantees equality for
-                                    // the adapted domains above
-                                    return .Some(true)
+                                    // index keys can collapse distinct values (decimals
+                                    // rounded to scale 6 in the key encoding), so the
+                                    // hit only counts when the stored row compares
+                                    // exactly equal under full comparison semantics
+                                    if rci < rs.vals.len() && Value.cmp(rs.vals[rci], v) == Ordering.Equal {
+                                        return .Some(true)
+                                    }
                                 }
                             }
                         }
