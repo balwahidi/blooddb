@@ -7263,11 +7263,8 @@ priv fn try_fast_join_group_flat(
                                                 let prevf = pool_sumv[ai][slot].clone()
                                                 let decishp = av is .Dec(_) || (pool_has[ai][slot] == 1u8 && prevf is .Dec(_))
                                                 if decishp && Value.as_decimal(av) is .Some(dvp) {
-                                                    if pool_has[ai][slot] == 1u8 && !Value.is_null(prevf) {
-                                                        let already_wide = prevf is .Dec(_)
-                                                        if !already_wide {
-                                                            if Value.as_decimal(prevf) is .Some(pdp) { pool_sumd[ai][slot] = DecAcc.add(pool_sumd[ai][slot], pdp) }
-                                                        }
+                                                    if !pool_sumd[ai][slot].has && pool_has[ai][slot] == 1u8 && !Value.is_null(prevf) {
+                                                        if Value.as_decimal(prevf) is .Some(pdp) { pool_sumd[ai][slot] = DecAcc.add(pool_sumd[ai][slot], pdp) }
                                                     }
                                                     pool_sumd[ai][slot] = DecAcc.add(pool_sumd[ai][slot], dvp)
                                                     pool_sumv[ai][slot] = .Dec(DecAcc.to_decimal(pool_sumd[ai][slot]))

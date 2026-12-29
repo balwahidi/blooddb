@@ -317,13 +317,37 @@ priv fn u128_mul_u64(hi: u64, lo: u64, m: u64) -> (u64, u64, bool) {
 // once at the final scale. Returns the overflow sentinel when even scale 0 cannot
 // hold the magnitude.
 priv fn u128_to_decimal(hi: u64, lo: u64, scale: u8, neg: bool) -> Decimal {
+    u128_to_decimal_rem(hi, lo, scale, neg, 0u64, 1u64)
+}
+
+// Like u128_to_decimal, but the value carries an exact fractional tail rem/cnt
+// (in units of one final-scale digit, 0 <= rem < cnt) from an unfinished division.
+// Rounding at whatever scale the value is finally represented at is decided from
+// the dropped digits AND the tail together, so no intermediate rounding can create
+// a false midpoint. u64-safe boundary logic:
+//   exact residue comparison is (2*r10*cnt + 2*rem) vs (10^k * cnt); with
+//   twice = 2*r10 and half = 10^k this reduces to: twice >= half -> up,
+//   twice + 1 == half -> up iff 2*rem >= cnt, otherwise down.
+priv fn u128_to_decimal_rem(hi: u64, lo: u64, scale: u8, neg: bool, rem: u64, cnt: u64) -> Decimal {
     let k: u8 = 0u8
     while k <= scale {
         let div = pow10_u64(k)
         if hi < div {
             let qr = div_u128_by_u64(hi, lo, div)
-            let half = div / 2u64
-            let q: u64 = if k > 0u8 && qr.1 >= half {
+            let round_up = false
+            if k == 0u8 {
+                // no digits dropped: round at the generated scale from the tail alone
+                round_up = rem >= cnt - rem
+            } else {
+                // round up iff r10 + rem/cnt >= div/2, i.e. twice + 2*rem/cnt >= div
+                let twice = qr.1 * 2u64
+                if twice >= div {
+                    round_up = true
+                } else if twice + 1u64 == div {
+                    round_up = rem >= cnt - rem
+                }
+            }
+            let q: u64 = if round_up {
                 if qr.0 == 18446744073709551615u64 { qr.0 } else { qr.0 + 1u64 }
             } else { qr.0 }
             if q <= mag_limit(neg) {
@@ -491,14 +515,9 @@ pub fn DecAcc.div_int(acc: DecAcc, cnt: u64, extra: u8) -> Decimal {
         qlo = with_digit.1
         e = e + 1u8
     }
-    // round half-up on the first discarded fraction digit instead of truncating:
-    // rem/cnt is the leftover fraction at the final scale
-    if rem >= cnt - rem {
-        let rounded = u128_add_of((qhi, qlo), (0u64, 1u64))
-        if rounded.2 { return Decimal.overflow() }
-        return u128_to_decimal(rounded.0, rounded.1, scale, acc.neg)
-    }
-    u128_to_decimal(qhi, qlo, scale, acc.neg)
+    // no intermediate rounding here: the exact remainder tail travels into the
+    // final representation step, which rounds exactly once at the output scale
+    u128_to_decimal_rem(qhi, qlo, scale, acc.neg, rem, cnt)
 }
 
 // Shared add/sub core: align at the larger scale, but when the aligned operands

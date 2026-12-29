@@ -1229,6 +1229,8 @@ pub fn eval_scalar_func(
     }
     if name == "IF" {
         if args.len >= 3u64 {
+            // the condition is always consumed: an overflow marker there is a real error
+            if args[0] is .Dec(dc) && Decimal.is_overflow(dc) { return args[0].clone() }
             return if Value.is_truthy(args[0]) { args[1].clone() } else { args[2].clone() }
         }
         return .Null

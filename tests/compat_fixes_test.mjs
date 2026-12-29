@@ -399,6 +399,33 @@ async function run() {
     assert.equal(parseFloat(r[0].x), 0.5);
     ok('high-scale averages not inflated beyond representable scale');
 
+
+    // ── review round 3: lazy-branch precision, overflow propagation ──
+    await assert.rejects(a.query('SELECT IF(9223372036854775807 + 1, 1, 2) AS x'), e => e.errno === 1690);
+    ok('IF propagates overflow from its consumed condition');
+    [r] = await a.query('SELECT IF(0, 9223372036854775807 + 1, 5) AS x');
+    assert.equal(r[0].x, 5);
+    ok('IF still ignores overflow in the unselected branch');
+
+    await a.query('DROP TABLE IF EXISTS avgbig');
+    await a.query('CREATE TABLE avgbig (v BIGINT)');
+    const avgrows = [];
+    for (let i = 0; i < 5; i++) avgrows.push([1000000000000000]);
+    for (let i = 0; i < 6; i++) avgrows.push([1000000000000001]);
+    await a.query('INSERT INTO avgbig VALUES ?', [avgrows]);
+    [r] = await a.query('SELECT AVG(v) AS x FROM avgbig');
+    assert.equal(r[0].x, '1000000000000000.545');
+    ok('AVG rounds exactly once when reducing scale (no false midpoint)');
+
+    await a.query('DROP TABLE IF EXISTS ov_l');
+    await a.query('DROP TABLE IF EXISTS ov_r');
+    await a.query('CREATE TABLE ov_l (k INT PRIMARY KEY, amount BIGINT)');
+    await a.query('CREATE TABLE ov_r (id INT PRIMARY KEY, k INT)');
+    await a.query('INSERT INTO ov_l VALUES (1, 4000000000000000000)');
+    await a.query('INSERT INTO ov_r VALUES (1,1),(2,1),(3,1)');
+    await assert.rejects(a.query('SELECT ov_r.k, SUM(ov_l.amount) AS x FROM ov_l JOIN ov_r ON ov_l.k = ov_r.k GROUP BY ov_r.k'), e => e.errno === 1690);
+    ok('grouped join SUM propagates BIGINT overflow instead of resetting the subtotal');
+
     
     console.log(`compat fixes wire test: ${passed} groups passed`);
   } finally {
