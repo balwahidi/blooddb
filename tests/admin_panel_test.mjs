@@ -432,6 +432,48 @@ try {
   );
   await req('DELETE', '/api/databases/admin_clone_db');
 
+  // (#12) Global autocommit=0: unwrapped SQL console & import ROLLBACK undo writes, while successful import commits
+  await req('POST', '/api/databases/admin_test_db/tables', {
+    name: 'ac_test',
+    columns: [
+      { name: 'id', type: 'INT', primaryKey: true, nullable: false },
+      { name: 'label', type: 'VARCHAR(32)', nullable: false },
+    ],
+  });
+  let acConsoleOk = false;
+  let acImportRollbackOk = false;
+  let acImportCommitOk = false;
+  try {
+    await req('POST', '/api/sql', { sql: 'SET GLOBAL autocommit = 0' });
+    const conRb = await req('POST', '/api/sql', {
+      database: 'admin_test_db',
+      sql: "INSERT INTO ac_test (id, label) VALUES (42, 'console_rb'); ROLLBACK;",
+      inTransaction: false,
+    });
+    const afterConRb = await req('GET', '/api/databases/admin_test_db/tables/ac_test/rows');
+    acConsoleOk = conRb.status === 200 && conRb.data.ok && afterConRb.data.totalRows === 0;
+
+    const impRb = await req('POST', '/api/databases/admin_test_db/import', {
+      sql: "INSERT INTO ac_test (id, label) VALUES (43, 'import_rb'); ROLLBACK;",
+    });
+    const afterImpRb = await req('GET', '/api/databases/admin_test_db/tables/ac_test/rows');
+    acImportRollbackOk = impRb.status === 200 && impRb.data.ok && afterImpRb.data.totalRows === 0;
+
+    const impCommit = await req('POST', '/api/databases/admin_test_db/import', {
+      sql: "INSERT INTO ac_test (id, label) VALUES (100, 'import_ok');",
+    });
+    const afterImpCommit = await req('GET', '/api/databases/admin_test_db/tables/ac_test/rows');
+    acImportCommitOk = impCommit.status === 200 && impCommit.data.ok &&
+      afterImpCommit.data.totalRows === 1 && String(afterImpCommit.data.rows[0].id) === '100';
+  } finally {
+    await req('POST', '/api/sql', { sql: 'SET GLOBAL autocommit = 1' });
+    await req('DELETE', '/api/databases/admin_test_db/tables/ac_test');
+  }
+  check('Global autocommit=0: console & import ROLLBACK undo writes, successful import commits',
+    acConsoleOk && acImportRollbackOk && acImportCommitOk,
+    `consoleRb=${acConsoleOk} importRb=${acImportRollbackOk} importCommit=${acImportCommitOk}`,
+  );
+
   // (#11) Malformed Host header does not crash the admin server
   const badHostStatus = await new Promise((resolve, reject) => {
     const sock = net.connect(adminPort, '127.0.0.1', () => {

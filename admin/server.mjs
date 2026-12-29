@@ -709,6 +709,9 @@ export function createAdminServer(options = {}) {
             if (body.stopOnError !== false) break;
           }
         }
+        if (failed === 0) {
+          await conn.query('COMMIT');
+        }
         return sendJson(res, 200, {
           ok: failed === 0,
           total: stmts.length,

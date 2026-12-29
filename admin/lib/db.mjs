@@ -154,7 +154,6 @@ export class SessionManager {
       multipleStatements: false,
     });
     try {
-      await conn.query('SET autocommit = 1').catch(() => {});
       if (dbName) {
         await conn.query(`USE ${quoteIdent(dbName)}`);
       }
