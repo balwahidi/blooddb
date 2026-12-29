@@ -725,12 +725,17 @@ priv fn zpad2(n: u64) -> str {
 }
 
 priv fn repeat_str(s: str, n: u64) -> str {
+    if s.is_empty() || n == 0u64 { return "" }
+    // exact repetition count, doubling build (O(log n) concatenations) with a
+    // hard 1 MiB output cap so huge n cannot burn memory or time
+    let target = if s.len() * n > 1048576u64 { 1048576u64 / s.len() } else { n }
     let out = ""
-    let i: u64 = 0u64
-    // cap output at ~1 MiB to bound memory abuse
-    while i < n && out.len() < 1_048_576u64 {
-        out = "${out}${s}"
-        i = i + 1u64
+    let unit = s.clone()
+    let remaining = target
+    while remaining > 0u64 {
+        if remaining % 2u64 == 1u64 { out = "${out}${unit}" }
+        remaining = remaining / 2u64
+        if remaining > 0u64 { unit = "${unit}${unit}" }
     }
     out
 }
@@ -742,10 +747,7 @@ priv fn pad_str(s: str, width: u64, pad: str, left: bool) -> str {
     let width = if width > 1048576u64 { 1048576u64 } else { width }
     if s.len() >= width { return s[0u64..width].clone() }
     let need = width - s.len()
-    let fill = ""
-    while fill.len() < need {
-        fill = "${fill}${pad}"
-    }
+    let fill = repeat_str(pad, need / pad.len() + 1u64)
     let extra = fill[0u64..need].clone()
     if left { "${extra}${s}" } else { "${s}${extra}" }
 }
@@ -1800,13 +1802,18 @@ pub fn eval_scalar_func(
                 if Value.as_f64(args[1]) is .Some(e) {
                     if b == 0.0 && e <= 0.0 { return .Null }
                     if b < 0.0 {
-                        // integer exponents only for negative bases
+                        // integer exponents only for negative bases;
+                        // exponentiation by squaring keeps huge exponents <= 64 steps
                         let ei = e.to_i64()
                         if ei.to_f64() != e { return .Null }
                         let acc = 1.0
+                        let base = b
                         let ae = if ei < 0 { 0 - ei } else { ei }
-                        let i: i64 = 0
-                        while i < ae { acc = acc * b; i = i + 1 }
+                        while ae > 0 {
+                            if ae % 2 == 1 { acc = acc * base }
+                            ae = ae / 2
+                            if ae > 0 { base = base * base }
+                        }
                         return fin_float(if ei < 0 { 1.0 / acc } else { acc })
                     }
                     return fin_float(f64_exp(e * f64_ln(b)))

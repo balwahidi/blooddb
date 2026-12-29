@@ -1139,6 +1139,7 @@ pub struct SchemaDdl {
 pub struct Engine {
     pub dbs: Map<str, Database>,
     pub locks: LockManager,
+    pub recovery_legacy_renames: bool,
     pub next_tx_id: u64,
     pub data_dir: str,
     pub wal_path: str,
@@ -1327,6 +1328,7 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         default_isolation_level: "REPEATABLE READ",
         wal_repair_failed: false,
         page_store: PageStore.new(RetentionPolicy.default()),
+        recovery_legacy_renames: false,
         tx_views: Vec.new_linear(),
         aborted_tx_views: Set.new(),
         snap_deadline_ns: 0u64,
