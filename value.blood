@@ -356,7 +356,7 @@ pub fn coerce_value(v: Value, ty: ColType) -> Value {
         }
         .Decimal { prec: _, scale } => {
             if Value.as_decimal(v) is .Some(d) {
-                return .Dec(Decimal.rescale(d, scale))
+                return .Dec(Decimal.rescale_adaptive(d, scale))
             }
             // numeric text rounds to the column scale first; only a genuine
             // magnitude overflow becomes a range error (1264), never zero

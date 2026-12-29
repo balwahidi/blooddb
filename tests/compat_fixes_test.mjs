@@ -240,6 +240,24 @@ async function run() {
     await assert.rejects(a.query('SELECT CAST(9223372036854775807 AS DECIMAL(18,0)) + 1 AS x'), (e) => e.errno === 1690);
     ok('true magnitude overflow still errors 1690');
 
+    [r] = await a.query('SELECT CAST(72.500 AS DECIMAL(38,20)) / 10.000000 AS x');
+    assert.equal(r[0].x, '7.25000000');
+    ok('CAST(72.500 AS DECIMAL(38,20)) / 10.000000 exact (high-scale cast adapts)');
+
+    [r] = await a.query('SELECT CAST(72.500 AS DECIMAL(38,20)) AS x');
+    assert.equal(r[0].x, '72.50000000000000000');
+    ok('high-scale DECIMAL cast reduces target scale adaptively, value exact');
+
+    [r] = await a.query("SELECT CAST('999999999999.999999' AS DECIMAL(18,6)) / 3 AS x");
+    assert.equal(r[0].x, '333333333333.3333330');
+    ok('large-magnitude division stays exact at representable scale');
+
+    await a.query('DROP TABLE IF EXISTS dprec');
+    await a.query('CREATE TABLE dprec (v DECIMAL(5,2))');
+    await assert.rejects(a.query('INSERT INTO dprec VALUES (1000.00)'), (e) => e.errno === 1264);
+    await a.query('INSERT INTO dprec VALUES (999.99)');
+    ok('DECIMAL(p,s) column integer-digit range enforcement intact');
+
     
     console.log(`compat fixes wire test: ${passed} groups passed`);
   } finally {
