@@ -1238,11 +1238,20 @@ priv fn Parser.parse_select_stmt(mut p: Parser) -> SelectStmt fails { ParseError
         let _ = p.eat_kw("RECURSIVE")
         loop {
             let name = p.parse_ident()?
+            // optional column list: WITH x (c1, c2, ...) AS (...) renames output columns
+            let ccols: Vec<str> = []
+            if p.eat_kind(.LParen) {
+                loop {
+                    ccols.push(p.parse_ident()?)
+                    if !p.eat_kind(.Comma) { break }
+                }
+                p.expect_kind(.RParen, ")")?
+            }
             p.expect_kw("AS")?
             p.expect_kind(.LParen, "(")?
             let q = p.parse_select_stmt()?
             p.expect_kind(.RParen, ")")?
-            ctes.push(CteDef { name, query: q })
+            ctes.push(CteDef { name, cols: move ccols, query: q })
             if !p.eat_kind(.Comma) { break }
         }
     }

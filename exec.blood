@@ -8229,6 +8229,14 @@ priv fn run_select_joined_scoped(
     while ci < sel.ctes.len() {
         let cname = ascii_to_lower(sel.ctes[ci].name)
         let (ccols, crows) = run_select_readonly_scoped(eng, mut sess, sel.ctes[ci].query, outer_row, clone_cte_map(cte_map), params)
+        // WITH x (c1, c2, ...) AS (...) renames the visible output columns
+        if sel.ctes[ci].cols.len() > 0u64 {
+            let rn: u64 = 0u64
+            while rn < ccols.len() && rn < sel.ctes[ci].cols.len() {
+                ccols[rn].name = sel.ctes[ci].cols[rn].clone()
+                rn = rn + 1u64
+            }
+        }
         cte_map.insert(cname, (ccols, crows))
         ci = ci + 1u64
     }

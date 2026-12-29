@@ -156,6 +156,53 @@ async function run() {
     assert.equal(val(r), 7);
     ok('PREPARE FROM IF-computed user variable executes');
 
+// ── SHA2 ──
+    [r] = await a.query("SELECT SHA2('abc', 256) AS h");
+    assert.equal(val(r), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    ok('SHA2(..., 256) matches the published digest vector');
+
+    [r] = await a.query("SELECT SHA2('abc', 224) AS h");
+    assert.equal(val(r), '23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7');
+    [r] = await a.query("SELECT SHA2('abc', 384) AS h");
+    assert.equal(val(r), 'cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7');
+    [r] = await a.query("SELECT SHA2('abc', 512) AS h");
+    assert.equal(val(r), 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f');
+    ok('SHA2 224/384/512 match published vectors');
+
+    [r] = await a.query("SELECT SHA2('abc', 0) AS h");
+    assert.equal(val(r), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    [r] = await a.query("SELECT SHA2('abc', 999) AS h");
+    assert.equal(val(r), null);
+    [r] = await a.query("SELECT SHA2(NULL, 256) AS h");
+    assert.equal(val(r), null);
+    ok('SHA2 length 0 means 256; invalid length and NULL input return NULL');
+
+    // advisory lock keys composed from function evaluation
+    [r] = await a.query("SELECT GET_LOCK(SHA2(CONCAT(DATABASE(), ':', 'k'), 256), 5) AS acquired");
+    assert.equal(val(r), 1);
+    const [kh] = await a.query("SELECT SHA2(CONCAT(DATABASE(), ':', 'k'), 256) AS x");
+    [r] = await a.query(`SELECT IS_USED_LOCK('${val(kh)}') AS y`);
+    assert.notEqual(val(r), null);
+    await a.query(`SELECT RELEASE_LOCK('${val(kh)}')`);
+    ok('GET_LOCK composes with SHA2(CONCAT(DATABASE(), ...)) key arguments');
+
+    await assert.rejects(a.query("SELECT GET_LOCK(NOPE_UNKNOWN_FN('x'), 1)"), (e) => e.errno === 1305);
+    ok('unknown function inside GET_LOCK args raises 1305 instead of folding to NULL');
+
+    // ── CTE column lists ──
+    [r] = await a.query('WITH x (a, b) AS (SELECT 1, 2) SELECT a, b FROM x');
+    assert.equal(r[0].a, 1); assert.equal(r[0].b, 2);
+    ok('WITH x (a, b) AS (...) renames output columns');
+
+    [r] = await a.query('WITH tally (n, sq) AS (SELECT 3, 9) SELECT n * sq AS prod FROM tally');
+    assert.equal(r[0].prod, 27);
+    ok('CTE column list supports arithmetic over renamed columns');
+
+    [r] = await a.query('WITH x AS (SELECT 1 AS z) SELECT z FROM x');
+    assert.equal(r[0].z, 1);
+    ok('CTEs without column lists unchanged');
+
+    
     console.log(`compat fixes wire test: ${passed} groups passed`);
   } finally {
     await a.end().catch(() => {});

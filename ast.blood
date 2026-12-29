@@ -135,6 +135,7 @@ pub struct OrderItem {
 
 pub struct CteDef {
     pub name: str,
+    pub cols: Vec<str>,
     pub query: SelectStmt,
 }
 

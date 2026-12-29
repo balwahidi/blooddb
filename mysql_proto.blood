@@ -1575,6 +1575,15 @@ priv fn exec_stmt_with_lock_retry(
     let backoff_ms: i64 = 1
     let eff_stmt = unwrap_set_stmt(stmt)
 
+    // Unknown function calls must fail loudly with 1305 instead of silently
+    // evaluating to NULL (which reads as data corruption downstream). This
+    // preflight runs before advisory-lock rewriting so an unknown function
+    // nested inside GET_LOCK(...) arguments errors instead of folding to NULL.
+    if stmt_unknown_function(eff_stmt) is .Some(ufname) {
+        let dbcb = sess.current_db.clone()
+        return .Err { code: 1305u16, sqlstate: "42000", msg: "FUNCTION $dbcb.$ufname does not exist" }
+    }
+
     // Advisory lock functions are pre-evaluated at the statement layer because
     // blocking lock acquisition cannot run inside the engine mutex. The
     // rewritten statement re-enters this pipeline so every downstream path
@@ -1585,13 +1594,6 @@ priv fn exec_stmt_with_lock_retry(
             let rw_stmt: Stmt = Stmt.Select(rewrite_advisory_select(eng_shared, sess, adv_sel, params))
             return exec_stmt_with_lock_retry(eng_shared, gc_sink, mut sess, rw_stmt, raw_sql, params)
         }
-    }
-
-    // Unknown function calls must fail loudly with 1305 instead of silently
-    // evaluating to NULL (which reads as data corruption downstream).
-    if stmt_unknown_function(eff_stmt) is .Some(ufname) {
-        let dbcb = sess.current_db.clone()
-        return .Err { code: 1305u16, sqlstate: "42000", msg: "FUNCTION $dbcb.$ufname does not exist" }
     }
 
     // 0. SQL EXECUTE prepared statement -> resolve single-shot and route through
