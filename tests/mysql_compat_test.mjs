@@ -406,6 +406,11 @@ const [l2] = await conn.query("SELECT HEX(CONVERT(CONVERT(UNHEX('C3A9') USING bi
 chk('utf8mb4 conversion keeps encoded bytes', l2.length === 1 && l2[0].h === 'C3A9', l2);
 const [tb] = await conn.query("SELECT CONVERT('abc' USING binary) = 'abc' AS eq1, 'abc' = CONVERT('abc' USING binary) AS eq2");
 chk('text/blob byte comparison both directions', tb.length === 1 && Number(tb[0].eq1) === 1 && Number(tb[0].eq2) === 1, tb);
+// GREATEST/LEAST with a binary argument compare bytes — order-independent
+const [g1] = await conn.query("SELECT GREATEST('a', 'B', CONVERT('x' USING binary)) AS g1, GREATEST(CONVERT('x' USING binary), 'B', 'a') AS g2, LEAST('a', 'B', CONVERT('x' USING binary)) AS l1, LEAST(CONVERT('x' USING binary), 'B', 'a') AS l2");
+const gstr = (v) => Buffer.isBuffer(v) ? 'buf:' + v.toString('binary') : 'txt:' + v;
+chk('greatest/least byte comparison order-independent', g1.length === 1 && gstr(g1[0].g1) === gstr(g1[0].g2) && gstr(g1[0].l1) === gstr(g1[0].l2) && gstr(g1[0].g1).endsWith('x') && gstr(g1[0].l1).endsWith('B'), g1);
+
 
 
 
