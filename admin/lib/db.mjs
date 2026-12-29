@@ -57,12 +57,9 @@ export class SessionManager {
       } finally {
         conn.release();
       }
-    } catch (err) {
+    } catch {
       await pool.end().catch(() => {});
-      throw Object.assign(
-        new Error(err.message || 'Authentication failed'),
-        { statusCode: 401, errno: err.errno, sqlState: err.sqlState },
-      );
+      throw Object.assign(new Error('Authentication failed'), { statusCode: 401 });
     }
 
     if (this.sessions.size >= MAX_SESSIONS) {

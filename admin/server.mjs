@@ -42,9 +42,25 @@ function parseCookies(header) {
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
   }
   return out;
+}
+
+function isSecureRequest(req) {
+  return Boolean(req.socket?.encrypted) || String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
+}
+
+function buildSessionCookie(req, value, maxAge = null) {
+  const parts = [`${COOKIE_NAME}=${encodeURIComponent(value)}`, 'HttpOnly', 'SameSite=Strict', 'Path=/'];
+  if (isSecureRequest(req)) parts.push('Secure');
+  if (maxAge !== null) parts.push(`Max-Age=${maxAge}`);
+  return parts.join('; ');
 }
 
 function setSecurityHeaders(res) {
@@ -251,11 +267,46 @@ export function createAdminServer(options = {}) {
   const defaultDbHost = options.defaultDbHost || process.env.BLOODDB_HOST || '127.0.0.1';
   const defaultDbPort = Number(options.defaultDbPort || process.env.BLOODDB_PORT || 3307);
   const defaultDbUser = options.defaultDbUser || process.env.BLOODDB_USER || 'root';
+  const allowCustomHost =
+    options.allowCustomHost !== undefined
+      ? Boolean(options.allowCustomHost)
+      : process.env.ADMIN_ALLOW_CUSTOM_HOST === '1';
+  const loginMaxFailures = Number(options.loginMaxFailures ?? 15);
+  const loginWindowMs = Number(options.loginWindowMs ?? 60_000);
   const backupRoot = path.resolve(
     options.backupRoot || process.env.BLOODDB_BACKUP_ROOT || path.join(os.tmpdir(), 'blooddb-backups'),
   );
 
   const sessions = new SessionManager();
+  const loginFailures = new Map(); // ip -> { count, resetAt }
+
+  function getClientIp(req) {
+    return req.socket?.remoteAddress || 'unknown';
+  }
+
+  function checkLoginRateLimit(ip) {
+    const now = Date.now();
+    const entry = loginFailures.get(ip);
+    if (!entry) return null;
+    if (now >= entry.resetAt) {
+      loginFailures.delete(ip);
+      return null;
+    }
+    if (entry.count >= loginMaxFailures) {
+      return Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    }
+    return null;
+  }
+
+  function recordLoginFailure(ip) {
+    const now = Date.now();
+    const entry = loginFailures.get(ip);
+    if (!entry || now >= entry.resetAt) {
+      loginFailures.set(ip, { count: 1, resetAt: now + loginWindowMs });
+    } else {
+      entry.count++;
+    }
+  }
 
   async function handleApi(req, res, url) {
     const method = req.method.toUpperCase();
@@ -274,19 +325,49 @@ export function createAdminServer(options = {}) {
         defaultHost: defaultDbHost,
         defaultPort: defaultDbPort,
         defaultUser: defaultDbUser,
+        allowCustomHost,
         panelVersion: '0.1.0',
       });
     }
 
     if (method === 'POST' && pathname === '/api/login') {
+      const clientIp = getClientIp(req);
+      const retryAfter = checkLoginRateLimit(clientIp);
+      if (retryAfter !== null) {
+        return sendJson(
+          res,
+          429,
+          { error: 'Too many failed login attempts; please try again later' },
+          { 'Retry-After': String(retryAfter) },
+        );
+      }
       const body = await readJsonBody(req, 64 * 1024);
-      const session = await sessions.createSession({
-        host: body.host || defaultDbHost,
-        port: body.port || defaultDbPort,
-        user: body.user || defaultDbUser,
-        password: body.password,
-      });
-      const cookie = `${COOKIE_NAME}=${encodeURIComponent(session.token)}; HttpOnly; SameSite=Strict; Path=/`;
+      let targetHost = defaultDbHost;
+      let targetPort = defaultDbPort;
+      if (allowCustomHost) {
+        targetHost = body.host ? String(body.host).trim() : defaultDbHost;
+        targetPort = body.port !== undefined && body.port !== '' ? Number(body.port) : defaultDbPort;
+      } else {
+        const reqHost = body.host !== undefined && body.host !== '' ? String(body.host).trim() : defaultDbHost;
+        const reqPort = body.port !== undefined && body.port !== '' ? Number(body.port) : defaultDbPort;
+        if (reqHost !== defaultDbHost || reqPort !== defaultDbPort) {
+          return sendJson(res, 403, { error: 'Custom database host/port is disabled by server policy' });
+        }
+      }
+      let session;
+      try {
+        session = await sessions.createSession({
+          host: targetHost,
+          port: targetPort,
+          user: body.user || defaultDbUser,
+          password: body.password,
+        });
+      } catch (err) {
+        if (err.statusCode === 401) recordLoginFailure(clientIp);
+        throw err;
+      }
+      loginFailures.delete(clientIp);
+      const cookie = buildSessionCookie(req, session.token);
       return sendJson(
         res,
         200,
@@ -310,7 +391,7 @@ export function createAdminServer(options = {}) {
         res,
         200,
         { ok: true },
-        { 'Set-Cookie': `${COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0` },
+        { 'Set-Cookie': buildSessionCookie(req, '', 0) },
       );
     }
 

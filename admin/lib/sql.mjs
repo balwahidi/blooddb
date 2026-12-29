@@ -58,6 +58,19 @@ export function sqlLiteral(val) {
   return `'${escaped}'`;
 }
 
+function formatDefaultClause(defaultValue) {
+  if (defaultValue === undefined || defaultValue === null || defaultValue === '') return '';
+  const def = String(defaultValue).trim();
+  if (!def) return '';
+  if (/^(CURRENT_TIMESTAMP|NOW\(\)|NULL)$/i.test(def)) {
+    return `DEFAULT ${def.toUpperCase()}`;
+  }
+  if (/^-?[0-9]+(\.[0-9]+)?$/.test(def)) {
+    return `DEFAULT ${def}`;
+  }
+  return `DEFAULT ${sqlLiteral(def)}`;
+}
+
 export function buildColDefSql(col) {
   const name = assertValidIdent(col.name, 'column name');
   const ty = assertValidColType(col.type);
@@ -66,16 +79,8 @@ export function buildColDefSql(col) {
   if (col.autoIncrement) parts.push('AUTO_INCREMENT');
   if (col.primaryKey) parts.push('PRIMARY KEY');
   else if (col.unique) parts.push('UNIQUE');
-  if (col.defaultValue !== undefined && col.defaultValue !== null && col.defaultValue !== '') {
-    const def = String(col.defaultValue).trim();
-    if (/^(CURRENT_TIMESTAMP|NOW\(\)|NULL)$/i.test(def)) {
-      parts.push(`DEFAULT ${def.toUpperCase()}`);
-    } else if (/^-?[0-9]+(\.[0-9]+)?$/.test(def)) {
-      parts.push(`DEFAULT ${def}`);
-    } else {
-      parts.push(`DEFAULT ${sqlLiteral(def)}`);
-    }
-  }
+  const defClause = formatDefaultClause(col.defaultValue);
+  if (defClause) parts.push(defClause);
   return parts.join(' ');
 }
 
@@ -202,6 +207,8 @@ export function buildCreateTableSql(tableName, cols, indexes) {
     if (c.extra && c.extra.toLowerCase().includes('auto_increment')) {
       parts.push('AUTO_INCREMENT');
     }
+    const defClause = formatDefaultClause(c.defaultValue);
+    if (defClause) parts.push(defClause);
     if (pkCols.length === 1 && pkCols[0] === c.name) {
       parts.push('PRIMARY KEY');
     }

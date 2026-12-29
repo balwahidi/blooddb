@@ -1724,6 +1724,12 @@ $('login-form').addEventListener('submit', async (ev) => {
     $('login-host').value = cfg.defaultHost;
     $('login-port').value = cfg.defaultPort;
     $('login-user').value = cfg.defaultUser;
+    if (!cfg.allowCustomHost) {
+      $('login-host').readOnly = true;
+      $('login-port').readOnly = true;
+      $('login-host').title = 'Locked to configured BloodDB host (set ADMIN_ALLOW_CUSTOM_HOST=1 to unlock)';
+      $('login-port').title = 'Locked to configured BloodDB port (set ADMIN_ALLOW_CUSTOM_HOST=1 to unlock)';
+    }
   } catch {
     // defaults stay
   }

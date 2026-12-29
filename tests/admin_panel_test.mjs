@@ -8,6 +8,7 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import { createAdminServer } from '../admin/server.mjs';
+import { buildCreateTableSql } from '../admin/lib/sql.mjs';
 
 const BIN = process.env.BLOODDB_BIN || path.resolve(process.cwd(), 'blooddb');
 const DB_PORT = 23100 + Math.floor(Math.random() * 400);
@@ -122,7 +123,40 @@ try {
   check('Missing X-BloodDB-Admin header returns 403', noCsrf.status === 403);
 
   const badLogin = await req('POST', '/api/login', { user: DB_USER, password: 'wrong-password' }, { withCookie: false });
-  check('Wrong DB password rejected with 401', badLogin.status === 401);
+  check('Wrong DB password rejected with generic 401',
+    badLogin.status === 401 && badLogin.data.error === 'Authentication failed',
+    JSON.stringify(badLogin.data),
+  );
+
+  // SSRF guard: custom host/port rejected by default
+  const ssrfAttempt = await req('POST', '/api/login', {
+    host: '169.254.169.254',
+    port: 80,
+    user: DB_USER,
+    password: DB_PASS,
+  }, { withCookie: false });
+  check('SSRF custom host/port rejected with 403 by default', ssrfAttempt.status === 403);
+
+  // Malformed percent-encoded Cookie must not crash with 500
+  const badCookieResp = await fetch(`${baseUrl}/api/me`, {
+    headers: { Cookie: 'x=%E0%A4%A; blooddb_admin_sid=%E0%A4%A' },
+  });
+  check('Malformed Cookie header returns 401 (no URIError 500)', badCookieResp.status === 401, `status=${badCookieResp.status}`);
+
+  // SQL export DEFAULT clause preservation unit check
+  const ddlWithDefaults = buildCreateTableSql(
+    'sample_defaults',
+    [
+      { name: 'id', type: 'INT', nullable: false, extra: 'auto_increment', defaultValue: null },
+      { name: 'status', type: 'VARCHAR(20)', nullable: false, extra: '', defaultValue: 'active' },
+      { name: 'balance', type: 'DECIMAL(18,2)', nullable: false, extra: '', defaultValue: '0.00' },
+    ],
+    [{ name: 'PRIMARY', unique: true, columns: ['id'] }],
+  );
+  check('buildCreateTableSql emits DEFAULT clauses',
+    ddlWithDefaults.includes("DEFAULT 'active'") && ddlWithDefaults.includes('DEFAULT 0.00'),
+    ddlWithDefaults,
+  );
 
   const goodLogin = await req('POST', '/api/login', {
     host: '127.0.0.1',
@@ -342,6 +376,34 @@ try {
   cookie = savedCookie; // try reusing invalidated token
   const afterLo = await req('GET', '/api/me');
   check('Logout invalidates session token', lo.status === 200 && afterLo.status === 401);
+
+  // Login brute-force throttling (429 after threshold)
+  const throttleServer = createAdminServer({
+    defaultDbHost: '127.0.0.1',
+    defaultDbPort: DB_PORT,
+    defaultDbUser: DB_USER,
+    loginMaxFailures: 3,
+    loginWindowMs: 30_000,
+  });
+  await new Promise((resolve) => throttleServer.listen(0, '127.0.0.1', resolve));
+  const tPort = throttleServer.address().port;
+  try {
+    let statuses = [];
+    for (let i = 0; i < 4; i++) {
+      const r = await fetch(`http://127.0.0.1:${tPort}/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-BloodDB-Admin': '1' },
+        body: JSON.stringify({ user: DB_USER, password: 'bad' }),
+      });
+      statuses.push(r.status);
+    }
+    check('Login brute-force throttling returns 429 after limit',
+      statuses[0] === 401 && statuses[1] === 401 && statuses[2] === 401 && statuses[3] === 429,
+      JSON.stringify(statuses),
+    );
+  } finally {
+    await throttleServer.closeAll();
+  }
 
   console.log(`\nAdmin Panel E2E Summary: ${pass} passed, ${fail} failed`);
   if (fail > 0) process.exitCode = 1;
