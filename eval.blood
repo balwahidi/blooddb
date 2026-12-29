@@ -1200,10 +1200,15 @@ pub fn eval_scalar_func(
     // An arithmetic overflow marker in ANY argument is a statement error (1690),
     // never an ordinary input: propagate it before any function can launder it
     // into data (e.g. a digest of zero, or a truth decision on the coefficient).
-    let oa: u64 = 0u64
-    while oa < args.len {
-        if args[oa] is .Dec(od) && Decimal.is_overflow(od) { return args[oa].clone() }
-        oa = oa + 1u64
+    // IF/IFNULL/COALESCE select among fallbacks: overflow in an unselected
+    // argument must not fail the expression, so they scan only their result.
+    let lazy_select = name == "IF" || name == "IFNULL" || name == "COALESCE"
+    if !lazy_select {
+        let oa: u64 = 0u64
+        while oa < args.len {
+            if args[oa] is .Dec(od) && Decimal.is_overflow(od) { return args[oa].clone() }
+            oa = oa + 1u64
+        }
     }
     if name == "COALESCE" || name == "IFNULL" {
         let i: u64 = 0u64

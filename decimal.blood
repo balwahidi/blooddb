@@ -457,6 +457,10 @@ priv fn u128_divmod_u64(hi: u64, lo: u64, d: u64) -> ((u64, u64), u64) {
 pub fn DecAcc.div_int(acc: DecAcc, cnt: u64, extra: u8) -> Decimal {
     if DecAcc.is_overflow(acc) { return Decimal.overflow() }
     if cnt == 0u64 { return Decimal.zero(0u8) }
+    // output scale must stay within the exactly-formattable range (<= 18)
+    let extra: u8 = if acc.scale + extra > 18u8 {
+        if acc.scale >= 18u8 { 0u8 } else { 18u8 - acc.scale }
+    } else { extra }
     let qr = u128_divmod_u64(acc.hi, acc.lo, cnt)
     let qhi = qr.0.0
     let qlo = qr.0.1
@@ -486,6 +490,13 @@ pub fn DecAcc.div_int(acc: DecAcc, cnt: u64, extra: u8) -> Decimal {
         qhi = with_digit.0
         qlo = with_digit.1
         e = e + 1u8
+    }
+    // round half-up on the first discarded fraction digit instead of truncating:
+    // rem/cnt is the leftover fraction at the final scale
+    if rem >= cnt - rem {
+        let rounded = u128_add_of((qhi, qlo), (0u64, 1u64))
+        if rounded.2 { return Decimal.overflow() }
+        return u128_to_decimal(rounded.0, rounded.1, scale, acc.neg)
     }
     u128_to_decimal(qhi, qlo, scale, acc.neg)
 }

@@ -1543,7 +1543,8 @@ pub fn select_missing_table_error(eng: Engine, sess: Session, sel: SelectStmt) -
 // descending into derived tables, subqueries, CTE bodies, and UNION branches.
 priv fn factor_refs_table_name(tf: TableFactor, name: str) -> bool {
     match tf {
-        .Base { name: tname, .. } => ascii_to_lower(tname) == name,
+        // a database-qualified reference names the physical table, never the CTE
+        .Base { db, name: tname, .. } => db.is_empty() && ascii_to_lower(tname) == name,
         .Subquery { query, .. } => select_refs_table_name(query, name),
         .Grouped { left, joins } => {
             if factor_refs_table_name(left, name) { return true }
@@ -5095,6 +5096,9 @@ priv fn fast_update_agg(st: FastAggState, spec: FastAggSpec, vals: [Value]) -> F
                 let prev_opt = out.sum_val.clone()
                 let decish = v is .Dec(_) || (prev_opt is .Some(pd) && pd is .Dec(_))
                 if decish && Value.as_decimal(v) is .Some(dv) {
+                    if !out.sum_acc.has && prev_opt is .Some(psx) && !Value.is_null(psx) {
+                        if Value.as_decimal(psx) is .Some(pdx) { out.sum_acc = DecAcc.add(out.sum_acc, pdx) }
+                    }
                     out.sum_acc = DecAcc.add(out.sum_acc, dv)
                     out.sum_val = .Some(.Dec(DecAcc.to_decimal(out.sum_acc)))
                 } else {
@@ -5623,6 +5627,9 @@ priv fn fast_update_agg_direct(st: FastAggState, kind: FastAggKind, v: Value) ->
                 let prev_opt = out.sum_val.clone()
                 let decish2 = v is .Dec(_) || (prev_opt is .Some(pd2) && pd2 is .Dec(_))
                 if decish2 && Value.as_decimal(v) is .Some(dv2) {
+                    if !out.sum_acc.has && prev_opt is .Some(psy) && !Value.is_null(psy) {
+                        if Value.as_decimal(psy) is .Some(pdy) { out.sum_acc = DecAcc.add(out.sum_acc, pdy) }
+                    }
                     out.sum_acc = DecAcc.add(out.sum_acc, dv2)
                     out.sum_val = .Some(.Dec(DecAcc.to_decimal(out.sum_acc)))
                 } else {
@@ -6760,6 +6767,9 @@ priv fn try_fast_join_group_probe(
                                             let prev_opt = gstates[gix][ai].sum_val.clone()
                                             let decish3 = scaled is .Dec(_) || (prev_opt is .Some(pd3) && pd3 is .Dec(_))
                                             if decish3 && Value.as_decimal(scaled) is .Some(dv3) {
+                                                if !gstates[gix][ai].sum_acc.has && prev_opt is .Some(psz) && !Value.is_null(psz) {
+                                                    if Value.as_decimal(psz) is .Some(pdz) { gstates[gix][ai].sum_acc = DecAcc.add(gstates[gix][ai].sum_acc, pdz) }
+                                                }
                                                 gstates[gix][ai].sum_acc = DecAcc.add(gstates[gix][ai].sum_acc, dv3)
                                                 gstates[gix][ai].sum_val = .Some(.Dec(DecAcc.to_decimal(gstates[gix][ai].sum_acc)))
                                             } else {
@@ -7226,7 +7236,7 @@ priv fn try_fast_join_group_flat(
                                         if zkind == .CountStar || zkind == .CountCol || zkind == .Avg { pool_cnt[zai].push(0u64) }
                                         if zkind == .Sum { pool_sumv[zai].push(.Null) }
                                         if zkind == .Sum { pool_has[zai].push(0u8) }
-                                        if zkind == .Avg { pool_sumd[zai].push(DecAcc.new()) }
+                                        if zkind == .Avg || zkind == .Sum { pool_sumd[zai].push(DecAcc.new()) }
                                         if zkind == .Min || zkind == .Max { pool_best[zai].push(.Null) }
                                         zai = zai + 1u64
                                     }
@@ -7253,6 +7263,12 @@ priv fn try_fast_join_group_flat(
                                                 let prevf = pool_sumv[ai][slot].clone()
                                                 let decishp = av is .Dec(_) || (pool_has[ai][slot] == 1u8 && prevf is .Dec(_))
                                                 if decishp && Value.as_decimal(av) is .Some(dvp) {
+                                                    if pool_has[ai][slot] == 1u8 && !Value.is_null(prevf) {
+                                                        let already_wide = prevf is .Dec(_)
+                                                        if !already_wide {
+                                                            if Value.as_decimal(prevf) is .Some(pdp) { pool_sumd[ai][slot] = DecAcc.add(pool_sumd[ai][slot], pdp) }
+                                                        }
+                                                    }
                                                     pool_sumd[ai][slot] = DecAcc.add(pool_sumd[ai][slot], dvp)
                                                     pool_sumv[ai][slot] = .Dec(DecAcc.to_decimal(pool_sumd[ai][slot]))
                                                     pool_has[ai][slot] = 1u8
@@ -7630,6 +7646,9 @@ priv fn try_fast_group_select(
                                                     let prev_opt = accs[gidx].states[ai].sum_val.clone()
                                                     let decishf = v is .Dec(_) || (prev_opt is .Some(pdf) && pdf is .Dec(_))
                                                     if decishf && Value.as_decimal(v) is .Some(dvf) {
+                                                        if !accs[gidx].states[ai].sum_acc.has && prev_opt is .Some(psf) && !Value.is_null(psf) {
+                                                            if Value.as_decimal(psf) is .Some(pdf2) { accs[gidx].states[ai].sum_acc = DecAcc.add(accs[gidx].states[ai].sum_acc, pdf2) }
+                                                        }
                                                         accs[gidx].states[ai].sum_acc = DecAcc.add(accs[gidx].states[ai].sum_acc, dvf)
                                                         accs[gidx].states[ai].sum_val = .Some(.Dec(DecAcc.to_decimal(accs[gidx].states[ai].sum_acc)))
                                                     } else {
@@ -8035,6 +8054,9 @@ priv fn window_agg_values(
             if !Value.is_null(v) {
                 let decishw = v is .Dec(_) || (acc is .Some(pw) && pw is .Dec(_))
                 if decishw && Value.as_decimal(v) is .Some(dvw) {
+                    if !wacc.has && acc is .Some(psw) && !Value.is_null(psw) {
+                        if Value.as_decimal(psw) is .Some(pdw) { wacc = DecAcc.add(wacc, pdw) }
+                    }
                     wacc = DecAcc.add(wacc, dvw)
                     acc = .Some(.Dec(DecAcc.to_decimal(wacc)))
                 } else {
@@ -9196,6 +9218,9 @@ priv fn eval_agg_expr(
                     if !Value.is_null(v) {
                         let decishg = v is .Dec(_) || (acc is .Some(pg) && pg is .Dec(_))
                         if decishg && Value.as_decimal(v) is .Some(dvg) {
+                            if !wacc.has && acc is .Some(psg) && !Value.is_null(psg) {
+                                if Value.as_decimal(psg) is .Some(pdg) { wacc = DecAcc.add(wacc, pdg) }
+                            }
                             wacc = DecAcc.add(wacc, dvg)
                             acc = .Some(.Dec(DecAcc.to_decimal(wacc)))
                         } else {

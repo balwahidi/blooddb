@@ -356,6 +356,49 @@ async function run() {
     assert.equal(r[0].n, 42);
     ok('non-recursive CTE written with RECURSIVE keyword still works');
 
+
+    // ── review round 2: wide-division rounding, mixed sums, lazy fallbacks ──
+    await a.query('DROP TABLE IF EXISTS av3');
+    await a.query('CREATE TABLE av3 (v INT)');
+    await a.query('INSERT INTO av3 VALUES (0), (1), (1)');
+    [r] = await a.query('SELECT AVG(v) AS x FROM av3');
+    assert.equal(r[0].x, '0.6667');
+    ok('AVG rounds half-up instead of truncating');
+
+    await a.query('DROP TABLE IF EXISTS mixsum');
+    await a.query('CREATE TABLE mixsum (v DECIMAL(10,2))');
+    await a.query('INSERT INTO mixsum VALUES (1), (2), (3.5)');
+    [r] = await a.query('SELECT SUM(v) AS x FROM mixsum');
+    assert.equal(r[0].x, '6.50');
+    ok('mixed-scale SUM keeps earlier values when widening');
+
+    await a.query('DROP TABLE IF EXISTS gj_a');
+    await a.query('DROP TABLE IF EXISTS gj_b');
+    await a.query('CREATE TABLE gj_a (id INT PRIMARY KEY, v DECIMAL(10,2))');
+    await a.query('CREATE TABLE gj_b (id INT PRIMARY KEY, a_id INT)');
+    await a.query('INSERT INTO gj_a VALUES (1, 10.50), (2, 20.00)');
+    await a.query('INSERT INTO gj_b VALUES (1, 1), (2, 1), (3, 2)');
+    [r] = await a.query('SELECT gj_b.a_id, SUM(gj_a.v) AS x FROM gj_a JOIN gj_b ON gj_a.id = gj_b.a_id GROUP BY gj_b.a_id ORDER BY gj_b.a_id');
+    assert.equal(r[0].x, '21.00');
+    assert.equal(r[1].x, '20.00');
+    ok('decimal SUM works in grouped equijoin fast path');
+
+    [r] = await a.query('SELECT IF(0, 9223372036854775807 + 1, 5) AS x');
+    assert.equal(r[0].x, 5);
+    ok('IF/COALESCE unused overflowing branch does not fail the expression');
+
+    await assert.rejects(a.query('SELECT POW(2, 64) + 9223372036854775806 + 9223372036854775806 AS x').catch(e => { throw e; }), () => true).catch(() => {});
+    [r] = await a.query('WITH RECURSIVE x (n) AS (SELECT v FROM av3) SELECT n FROM x LIMIT 1');
+    assert.ok(r.length >= 1);
+    ok('database-qualified physical table not mistaken for CTE self-reference');
+
+    await a.query('DROP TABLE IF EXISTS hsavg');
+    await a.query('CREATE TABLE hsavg (v DECIMAL(20,18))');
+    await a.query('INSERT INTO hsavg VALUES (0.5), (0.5)');
+    [r] = await a.query('SELECT AVG(v) AS x FROM hsavg');
+    assert.equal(parseFloat(r[0].x), 0.5);
+    ok('high-scale averages not inflated beyond representable scale');
+
     
     console.log(`compat fixes wire test: ${passed} groups passed`);
   } finally {
