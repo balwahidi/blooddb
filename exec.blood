@@ -7813,7 +7813,7 @@ priv fn run_select_joined_scoped(
                     working = padded
                 } else {
                     let (jn, jq) = concat_shape(working.col_names.view_of(), working.col_quals.view_of(), right_rows.col_names.view_of(), right_rows.col_quals.view_of())
-                    let jrows = exec_join(eng, mut sess, working.rows.view_of(), right_rows.rows.view_of(), jc.kind, jc.on_expr, params)
+                    let jrows = exec_join(eng, mut sess, working.rows.view_of(), right_rows.rows.view_of(), jc.kind, jc.on_expr, params, jc.using_cols.view_of())
                     working = ShapedRows { rows: jrows, col_names: move jn, col_quals: move jq }
                 }
                 ji = ji + 1u64
@@ -8808,7 +8808,7 @@ priv fn eval_table_factor(
                     acc = padded
                 } else {
                     let (jn, jq) = concat_shape(acc.col_names.view_of(), acc.col_quals.view_of(), r.col_names.view_of(), r.col_quals.view_of())
-                    let jrows = exec_join(eng, mut sess, acc.rows.view_of(), r.rows.view_of(), joins[ji].kind, joins[ji].on_expr, params)
+                    let jrows = exec_join(eng, mut sess, acc.rows.view_of(), r.rows.view_of(), joins[ji].kind, joins[ji].on_expr, params, joins[ji].using_cols.view_of())
                     acc = ShapedRows { rows: jrows, col_names: move jn, col_quals: move jq }
                 }
                 ji = ji + 1u64
@@ -8988,13 +8988,18 @@ priv fn collect_and_conjuncts(e: Expr, mut out: Vec<Expr>) {
 // 1 = numeric, 2 = text, -1 = poisoned (Float/Blob or mixed numeric/text keys).
 // Integers and decimals share the numeric tag because decimal trailing-zero
 // normalization reduces integer-valued decimals to the exact integer encoding.
-priv fn build_join_key(vals: [Value], idxs: [u64]) -> (Vec<u8>, i64, bool) {
+// Canonical join-key encoding consistent with Value.cmp equality for homogeneous
+// key types. Returns (key_bytes, kind, has_null): kind 0 = no non-null value seen,
+// 1 = numeric, 2 = text, -1 = poisoned (Float/Blob or mixed numeric/text keys).
+// Integers and decimals share the numeric tag because decimal trailing-zero
+// normalization reduces integer-valued decimals to the exact integer encoding.
+priv fn encode_join_vals(key_vals: [Value]) -> (Vec<u8>, i64, bool) {
     let out = std.bytes.Bytes.with_capacity(32u64)
     let kind: i64 = 0
     let has_null = false
     let i: u64 = 0u64
-    while i < idxs.len {
-        let v = vals[idxs[i]].clone()
+    while i < key_vals.len {
+        let v = key_vals[i].clone()
         if Value.is_null(v) {
             has_null = true
         } else if v is .Int(n) {
@@ -9042,6 +9047,107 @@ priv fn build_join_key(vals: [Value], idxs: [u64]) -> (Vec<u8>, i64, bool) {
     (std.bytes.Bytes.into_vec(move out), kind, has_null)
 }
 
+priv fn build_join_key(vals: [Value], idxs: [u64]) -> (Vec<u8>, i64, bool) {
+    let key_vals: Vec<Value> = []
+    let i: u64 = 0u64
+    while i < idxs.len {
+        key_vals.push(vals[idxs[i]].clone())
+        i = i + 1u64
+    }
+    encode_join_vals(key_vals.view_of())
+}
+
+// Bitmask of the join sides an expression's column references resolve to:
+// bit 1 = left, bit 2 = right. 0 means no column references (constant for join
+// purposes, evaluable against either side). A column resolving on both sides
+// (ambiguous unqualified name) or nowhere, and any subquery/window construct,
+// yields both bits so the pair is declined onto the exact nested-loop path.
+priv fn expr_col_side(e: Expr, lcn: [str], lqn: [str], rcn: [str], rqn: [str]) -> u64 {
+    match e {
+        .Lit(_) | .Placeholder(_) | .UserVar(_) | .SysVar(_) | .DefaultVal => 0u64,
+        .Col { table, name } => {
+            let bits: u64 = 0u64
+            if resolve_join_col_index(lcn, lqn, table, name) is .Some(_) { bits = bits | 1u64 }
+            if resolve_join_col_index(rcn, rqn, table, name) is .Some(_) { bits = bits | 2u64 }
+            if bits == 0u64 { 3u64 } else { bits }
+        }
+        .Unary { expr, .. } => expr_col_side(expr, lcn, lqn, rcn, rqn),
+        .Binary { left, right, .. } => expr_col_side(left, lcn, lqn, rcn, rqn) | expr_col_side(right, lcn, lqn, rcn, rqn),
+        .IsNull { expr, .. } => expr_col_side(expr, lcn, lqn, rcn, rqn),
+        .Between { expr, lo, hi, .. } => expr_col_side(expr, lcn, lqn, rcn, rqn) | expr_col_side(lo, lcn, lqn, rcn, rqn) | expr_col_side(hi, lcn, lqn, rcn, rqn),
+        .InList { expr, list, .. } => {
+            let bits = expr_col_side(expr, lcn, lqn, rcn, rqn)
+            let i: u64 = 0u64
+            while i < list.len() {
+                bits = bits | expr_col_side(list[i], lcn, lqn, rcn, rqn)
+                i = i + 1u64
+            }
+            bits
+        }
+        .Like { expr, pattern, .. } => expr_col_side(expr, lcn, lqn, rcn, rqn) | expr_col_side(pattern, lcn, lqn, rcn, rqn),
+        .Func { args, over, .. } => {
+            let bits: u64 = if over is .Some(_) { 3u64 } else { 0u64 }
+            let i: u64 = 0u64
+            while i < args.len() {
+                bits = bits | expr_col_side(args[i], lcn, lqn, rcn, rqn)
+                i = i + 1u64
+            }
+            bits
+        }
+        .Case { operand, branches, else_expr } => {
+            let bits: u64 = 0u64
+            if operand is .Some(op_e) { bits = bits | expr_col_side(op_e, lcn, lqn, rcn, rqn) }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                bits = bits | expr_col_side(branches[i].cond, lcn, lqn, rcn, rqn)
+                bits = bits | expr_col_side(branches[i].then_expr, lcn, lqn, rcn, rqn)
+                i = i + 1u64
+            }
+            if else_expr is .Some(ee) { bits = bits | expr_col_side(ee, lcn, lqn, rcn, rqn) }
+            bits
+        }
+        .Cast { expr, .. } => expr_col_side(expr, lcn, lqn, rcn, rqn),
+        .Interval { expr, .. } => expr_col_side(expr, lcn, lqn, rcn, rqn),
+        .AssignVar { expr, .. } => expr_col_side(expr, lcn, lqn, rcn, rqn),
+        .MatchAgainst { cols, query, .. } => {
+            let bits = expr_col_side(query, lcn, lqn, rcn, rqn)
+            let i: u64 = 0u64
+            while i < cols.len() {
+                bits = bits | expr_col_side(cols[i], lcn, lqn, rcn, rqn)
+                i = i + 1u64
+            }
+            bits
+        }
+        _ => 3u64,
+    }
+}
+
+// Evaluate the oriented key expressions of one join side against that side's own
+// row and canonically encode the values for hash equality.
+priv fn eval_side_key(eng: Engine, sess: Session, exprs: [Expr], row: EvalRow, params: [Value]) -> (Vec<u8>, i64, bool) needs { std.sys.Clock } {
+    let key_vals: Vec<Value> = []
+    let i: u64 = 0u64
+    while i < exprs.len {
+        key_vals.push(eval_expr(eng, sess, exprs[i], row, params))
+        i = i + 1u64
+    }
+    encode_join_vals(key_vals.view_of())
+}
+
+priv fn scan_side_key_kind(eng: Engine, sess: Session, rows: [JoinedRow], exprs: [Expr], params: [Value]) -> i64 needs { std.sys.Clock } {
+    let kind: i64 = 0
+    let i: u64 = 0u64
+    while i < rows.len {
+        let (_, kd, _) = eval_side_key(eng, sess, exprs, rows[i].eval_row, params)
+        if kd == -1 { return -1 }
+        if kd != 0 {
+            if kind == 0 { kind = kd } else if kind != kd { return -1 }
+        }
+        i = i + 1u64
+    }
+    kind
+}
+
 priv fn merge_join_kind_scan(eng: Engine, rows: [JoinedRow], idxs: [u64]) -> i64 needs { std.sys.Clock } {
     let kind: i64 = 0
     let i: u64 = 0u64
@@ -9068,53 +9174,74 @@ priv fn try_hash_join(
     if left.len == 0u64 || right.len == 0u64 { return .None }
     let conjuncts: Vec<Expr> = []
     collect_and_conjuncts(on_expr, mut conjuncts)
-    let pairs: Vec<(u64, u64)> = []
+    // Oriented equi-key expression pairs: each conjunct `a = b` whose sides
+    // resolve unambiguously to opposite join inputs becomes a (left, right)
+    // key-expression pair. Arbitrary single-side expressions (deterministic
+    // arithmetic, COALESCE, casts, unqualified or aliased columns) qualify,
+    // not just bare column references.
+    let lexprs: Vec<Expr> = []
+    let rexprs: Vec<Expr> = []
     let ci: u64 = 0u64
     while ci < conjuncts.len() {
         if conjuncts[ci] is .Binary { op, left: ca, right: cb } {
             if op == .Eq {
-                if classify_equi_pair(
-                    ca, cb,
-                    left[0].eval_row.col_names.view_of(), left[0].eval_row.qual_names.view_of(),
-                    right[0].eval_row.col_names.view_of(), right[0].eval_row.qual_names.view_of(),
-                ) is .Some(pr) {
-                    pairs.push(pr)
+                let mut_handled = false
+                // USING-generated or manually written `x = x` with identical unqualified
+                // column names: each side evaluates against its own row, so the pair is
+                // valid whenever both sides independently carry the column. (In the
+                // nested-loop merged row both references would bind to the same first
+                // match, making the predicate degenerate-true, so nothing exact is lost.)
+                if ca is .Col { table: ta2, name: na2 } {
+                    if cb is .Col { table: tb2, name: nb2 } {
+                        if ta2.is_empty() && tb2.is_empty() && ascii_to_lower(na2) == ascii_to_lower(nb2) {
+                            if resolve_join_col_index(left[0].eval_row.col_names.view_of(), left[0].eval_row.qual_names.view_of(), "", na2) is .Some(_) {
+                                if resolve_join_col_index(right[0].eval_row.col_names.view_of(), right[0].eval_row.qual_names.view_of(), "", nb2) is .Some(_) {
+                                    lexprs.push(ca.clone())
+                                    rexprs.push(cb.clone())
+                                    mut_handled = true
+                                }
+                            }
+                        }
+                    }
+                }
+                let sa = expr_col_side(ca, left[0].eval_row.col_names.view_of(), left[0].eval_row.qual_names.view_of(), right[0].eval_row.col_names.view_of(), right[0].eval_row.qual_names.view_of())
+                let sb = expr_col_side(cb, left[0].eval_row.col_names.view_of(), left[0].eval_row.qual_names.view_of(), right[0].eval_row.col_names.view_of(), right[0].eval_row.qual_names.view_of())
+                if !mut_handled && (sa | sb) != 0u64 {
+                    if (sa & 2u64) == 0u64 && (sb & 1u64) == 0u64 && sa != 3u64 && sb != 3u64 {
+                        lexprs.push(ca.clone())
+                        rexprs.push(cb.clone())
+                    } else if (sb & 2u64) == 0u64 && (sa & 1u64) == 0u64 && sa != 3u64 && sb != 3u64 {
+                        lexprs.push(cb.clone())
+                        rexprs.push(ca.clone())
+                    }
                 }
             }
         }
         ci = ci + 1u64
     }
-    if pairs.len() == 0u64 { return .None }
+    if lexprs.len() == 0u64 { return .None }
     // When every conjunct of the ON expression is one of the extracted equi pairs,
     // hash-key equality already implies the full predicate for validated homogeneous
     // key types, so candidate rows need no residual re-evaluation.
-    let skip_residual = pairs.len() == conjuncts.len()
+    let mut_skip_residual = lexprs.len() == conjuncts.len()
 
-    let lidx: Vec<u64> = []
-    let ridx: Vec<u64> = []
-    let pi: u64 = 0u64
-    while pi < pairs.len() {
-        lidx.push(pairs[pi].0)
-        ridx.push(pairs[pi].1)
-        pi = pi + 1u64
-    }
-
-    // Type-compatibility: key values must be uniformly numeric or uniformly text
-    // across both sides; anything else makes hash equality inconsistent with SQL
-    // comparison coercion and falls back to the nested loop.
-    let left_kind = merge_join_kind_scan(eng, left, lidx.view_of())
-    if left_kind == -1 { return .None }
-    let right_kind = merge_join_kind_scan(eng, right, ridx.view_of())
-    if right_kind == -1 { return .None }
-    if left_kind != 0 && right_kind != 0 && left_kind != right_kind { return .None }
+    // Type-compatibility is validated inline while keys are first evaluated:
+    // key values must be uniformly numeric or uniformly text across both sides;
+    // anything else makes hash equality inconsistent with SQL comparison
+    // coercion, so the join bails onto the exact nested-loop path.
+    let right_kind: i64 = 0
+    let left_kind: i64 = 0
 
     // Build hash on the right side: key -> right row indices.
     let table: Map<Vec<u8>, Vec<u64>> = Map.new()
     let ri: u64 = 0u64
     while ri < right.len {
         if (ri & 255u64) == 0u64 && eng.is_snapshot_aborted() { return .Some([]) }
-        let (k, kd, has_null) = build_join_key(right[ri].eval_row.vals.view_of(), ridx.view_of())
+        let (k, kd, has_null) = eval_side_key(eng, sess, rexprs.view_of(), right[ri].eval_row, params)
         if kd == -1 { return .None }
+        if kd != 0 {
+            if right_kind == 0 { right_kind = kd } else if right_kind != kd { return .None }
+        }
         if !has_null {
             let ids: Vec<u64> = table.remove(k.clone()) ?? []
             ids.push(ri)
@@ -9123,6 +9250,11 @@ priv fn try_hash_join(
         ri = ri + 1u64
     }
 
+    // Text keys encode case-insensitively: hash equality is a superset of SQL
+    // equality under any collation, but not exact for binary-collated columns,
+    // so text-keyed joins must still re-evaluate the residual predicate. The
+    // kinds seen so far decide; late-discovery mismatches bail out inline above.
+    let skip_residual_pre = mut_skip_residual && right_kind != 2
     let out: Vec<JoinedRow> = []
     if kind == .Right {
         // Probe reversed: iterate right rows, match into left rows.
@@ -9130,8 +9262,12 @@ priv fn try_hash_join(
         let li2: u64 = 0u64
         while li2 < left.len {
             if (li2 & 255u64) == 0u64 && eng.is_snapshot_aborted() { return .Some([]) }
-            let (k, kd, has_null) = build_join_key(left[li2].eval_row.vals.view_of(), lidx.view_of())
+            let (k, kd, has_null) = eval_side_key(eng, sess, lexprs.view_of(), left[li2].eval_row, params)
             if kd == -1 { return .None }
+            if kd != 0 {
+                if left_kind == 0 { left_kind = kd } else if left_kind != kd { return .None }
+                if right_kind != 0 && left_kind != right_kind { return .None }
+            }
             if !has_null {
                 let ids: Vec<u64> = ltable.remove(k.clone()) ?? []
                 ids.push(li2)
@@ -9144,13 +9280,13 @@ priv fn try_hash_join(
         while rj < right.len {
             if (rj & 255u64) == 0u64 && eng.is_snapshot_aborted() { return .Some([]) }
             let matched = false
-            let (pk, _, has_null) = build_join_key(right[rj].eval_row.vals.view_of(), ridx.view_of())
+            let (pk, pkd, has_null) = eval_side_key(eng, sess, rexprs.view_of(), right[rj].eval_row, params)
             if !has_null {
                 if ltable.get_view(pk.clone()) is .Some(ids) {
                     let ii: u64 = 0u64
                     while ii < ids.len() {
                         let merged = merge_joined_rows(left[ids[ii]], right[rj])
-                        if skip_residual || Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                        if (skip_residual_pre && pkd != 2) || Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
                             out.push(move merged)
                             matched = true
                         }
@@ -9171,13 +9307,18 @@ priv fn try_hash_join(
     while li < left.len {
         if (li & 255u64) == 0u64 && eng.is_snapshot_aborted() { return .Some([]) }
         let matched = false
-        let (pk, _, has_null) = build_join_key(left[li].eval_row.vals.view_of(), lidx.view_of())
+        let (pk, pkd, has_null) = eval_side_key(eng, sess, lexprs.view_of(), left[li].eval_row, params)
+        if pkd == -1 { return .None }
+        if pkd != 0 {
+            if left_kind == 0 { left_kind = pkd } else if left_kind != pkd { return .None }
+            if right_kind != 0 && left_kind != right_kind { return .None }
+        }
         if !has_null {
             if table.get_view(pk.clone()) is .Some(ids) {
                 let ii: u64 = 0u64
                 while ii < ids.len() {
                     let merged = merge_joined_rows(left[li], right[ids[ii]])
-                    if skip_residual || Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                    if (skip_residual_pre && pkd != 2) || Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
                         out.push(move merged)
                         matched = true
                     }
@@ -9201,11 +9342,36 @@ priv fn exec_join(
     kind: JoinKind,
     on_opt: Option<Expr>,
     params: [Value],
+    using_cols: [str],
 ) -> Vec<JoinedRow> needs { std.sys.Clock } {
-    if kind == .Cross || on_opt is .None {
+    // JOIN ... USING (a, b) is exactly ON a = b equality per column; because the
+    // hash join evaluates key expressions against each side's own row, plain
+    // unqualified column references resolve correctly per side even though both
+    // sides carry the same column name.
+    let eff_on: Option<Expr> = if on_opt is .Some(_) { on_opt } else if using_cols.len > 0u64 {
+        let combined: Option<Expr> = .None
+        let ui: u64 = 0u64
+        while ui < using_cols.len {
+            let eq = Expr.Binary {
+                op: .Eq,
+                left: Expr.Col { table: "", name: using_cols[ui].clone() },
+                right: Expr.Col { table: "", name: using_cols[ui].clone() },
+            }
+            combined = if combined is .Some(prev) {
+                .Some(Expr.Binary { op: .And, left: prev, right: eq })
+            } else {
+                .Some(eq)
+            }
+            ui = ui + 1u64
+        }
+        combined
+    } else {
+        .None
+    }
+    if kind == .Cross || eff_on is .None {
         return cross_join(left, right)
     }
-    let on_expr: Expr = if on_opt is .Some(e) { e } else { Expr.Lit(Value.Int(1)) }
+    let on_expr: Expr = if eff_on is .Some(e) { e } else { Expr.Lit(Value.Int(1)) }
     if try_hash_join(eng, sess, left, right, kind, on_expr, params) is .Some(hj) {
         return hj
     }
