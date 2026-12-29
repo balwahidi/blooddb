@@ -191,6 +191,7 @@ pub struct IndexDef {
     pub name: str,
     pub kind: IndexKind,
     pub cols: Vec<str>,
+    pub if_not_exists: bool,
 }
 
 pub struct ForeignKeyDef {
@@ -200,6 +201,7 @@ pub struct ForeignKeyDef {
     pub ref_cols: Vec<str>,
     pub on_delete: FkAction,
     pub on_update: FkAction,
+    pub if_not_exists: bool,
 }
 
 pub struct Assignment {
@@ -242,6 +244,7 @@ pub enum AlterOp {
     ModifyColumn { old_name: str, col: ColDef },
     AddIndex(IndexDef),
     DropIndex(str),
+    DropPrimaryKey,
     AddForeignKey(ForeignKeyDef),
     AddCheck(Expr),
     DropForeignKey(str),

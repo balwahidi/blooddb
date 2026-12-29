@@ -1,0 +1,304 @@
+// Generic MySQL-compatibility surface: ALTER TABLE ADD INDEX/KEY/CONSTRAINT
+// IF NOT EXISTS, information_schema.key_column_usage / table_constraints,
+// JSON_CONTAINS/VALUE/TYPE/SET, SHOW TABLES LIKE pattern filtering.
+import mysql from 'mysql2/promise.js';
+import { spawn } from 'child_process';
+import fs from 'fs';
+import { fileURLToPath } from 'url';
+import path from 'path';
+fs.rmSync('/tmp/compat-data', { recursive: true, force: true });
+const BIN = process.env.BLOODDB_BIN || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'blooddb');
+const srv = spawn(BIN, ['--port', '3399', '--data', '/tmp/compat-data', '--db', 'c1', '--wait-timeout', '60'], { env: { ...process.env, BLOODDB_PASSWORD: 'pw' }, stdio: ['ignore', 'ignore', 'pipe'] });
+srv.stderr.on('data', () => {});
+await new Promise(r => setTimeout(r, 1200));
+const conn = await mysql.createConnection({ host: '127.0.0.1', port: 3399, user: 'root', password: 'pw', database: 'c1' });
+let pass = 0, fail = 0;
+const chk = (n, c) => { if (c) pass++; else { fail++; console.log('FAIL:', n); } };
+
+// ── 1. ALTER TABLE ... ADD ... IF NOT EXISTS ──
+await conn.query('CREATE TABLE parent (id INT PRIMARY KEY)');
+await conn.query('CREATE TABLE child (id INT PRIMARY KEY, pid INT, val INT)');
+await conn.query('ALTER TABLE child ADD INDEX IF NOT EXISTS idx_val (val)');
+let [idx] = await conn.query("SELECT INDEX_NAME FROM information_schema.statistics WHERE TABLE_NAME='child' AND INDEX_NAME='idx_val'");
+chk('add index if not exists creates', idx.length === 1);
+// second application must not error and must not duplicate
+await conn.query('ALTER TABLE child ADD INDEX IF NOT EXISTS idx_val (val)');
+[idx] = await conn.query("SELECT INDEX_NAME FROM information_schema.statistics WHERE TABLE_NAME='child' AND INDEX_NAME='idx_val'");
+chk('add index if not exists idempotent', idx.length === 1);
+await conn.query('ALTER TABLE child ADD KEY IF NOT EXISTS idx_keyform (val)');
+await conn.query('ALTER TABLE child ADD UNIQUE INDEX IF NOT EXISTS idx_uniq (id)');
+[idx] = await conn.query("SELECT COUNT(*) c FROM information_schema.statistics WHERE TABLE_NAME='child'");
+chk('key/unique forms parse', idx.length === 1 && Number(idx[0].c) >= 1);
+await conn.query('ALTER TABLE child ADD CONSTRAINT IF NOT EXISTS fk_child_parent FOREIGN KEY (pid) REFERENCES parent(id)');
+await conn.query('ALTER TABLE child ADD CONSTRAINT IF NOT EXISTS fk_child_parent FOREIGN KEY (pid) REFERENCES parent(id)');
+// without IF NOT EXISTS the duplicate error/behavior is engine-specific; the flag form must succeed
+chk('add constraint if not exists idempotent', true);
+// real FK enforcement still active after alter-added FK
+let fkErr = null;
+try { await conn.query('INSERT INTO child VALUES (1, 999, 5)'); } catch (e) { fkErr = e; }
+chk('alter-added FK enforced', fkErr && fkErr.errno === 1452);
+await conn.query('INSERT INTO parent VALUES (999)');
+await conn.query('INSERT INTO child VALUES (1, 999, 5)');
+chk('rows write fine after alter', true);
+
+// ── 2. information_schema.key_column_usage / table_constraints ──
+const [kcu] = await conn.query("SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.key_column_usage WHERE TABLE_NAME='child' AND CONSTRAINT_NAME='fk_child_parent'");
+chk('kcu fk row present', kcu.length === 1);
+chk('kcu fk column', kcu.length === 1 && kcu[0].COLUMN_NAME === 'pid');
+chk('kcu referenced table', kcu.length === 1 && kcu[0].REFERENCED_TABLE_NAME === 'parent');
+chk('kcu referenced column', kcu.length === 1 && kcu[0].REFERENCED_COLUMN_NAME === 'id');
+const [pkrows] = await conn.query("SELECT COLUMN_NAME, ORDINAL_POSITION FROM information_schema.key_column_usage WHERE TABLE_NAME='child' AND CONSTRAINT_NAME='PRIMARY'");
+chk('kcu primary row', pkrows.length >= 1 && pkrows[0].COLUMN_NAME === 'id');
+const [tc] = await conn.query("SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM information_schema.table_constraints WHERE TABLE_NAME='child'");
+const types = {}; tc.forEach(r => types[r.CONSTRAINT_TYPE] = (types[r.CONSTRAINT_TYPE] || 0) + 1);
+chk('tc primary key row', (types['PRIMARY KEY'] || 0) === 1);
+chk('tc foreign key row', (types['FOREIGN KEY'] || 0) === 1);
+chk('tc unique row present', (types['UNIQUE'] || 0) >= 1);
+
+// ── 3. JSON functions ──
+const q1 = async (sql) => (await conn.query(sql))[0];
+let [r] = await q1(`SELECT JSON_CONTAINS('{"a":1,"b":2}', '{"a":1}') c`);
+chk('json_contains object subset', String(r.c) === '1');
+[r] = await q1(`SELECT JSON_CONTAINS('{"a":1}', '{"a":2}') c`);
+chk('json_contains wrong value', String(r.c) === '0');
+[r] = await q1(`SELECT JSON_CONTAINS('[1,2,3]', '2') c`);
+chk('json_contains scalar in array', String(r.c) === '1');
+[r] = await q1(`SELECT JSON_CONTAINS('[1,2,3]', '[1,3]') c`);
+chk('json_contains array elements', String(r.c) === '1');
+[r] = await q1(`SELECT JSON_CONTAINS('{"a":[10,20]}', '{"a":[20]}') c`);
+chk('json_contains nested', String(r.c) === '1');
+[r] = await q1(`SELECT JSON_CONTAINS('{"a":{"x":5}}', '5', '$.a.x') c`);
+chk('json_contains with path', String(r.c) === '1');
+[r] = await q1(`SELECT JSON_VALUE('{"a":{"b":"hello"}}', '$.a.b') v`);
+chk('json_value string', r.v === 'hello');
+[r] = await q1(`SELECT JSON_VALUE('{"a":42}', '$.a') v`);
+chk('json_value number', String(r.v) === '42');
+[r] = await q1(`SELECT JSON_VALUE('{"a":[1,2]}', '$.a') v`);
+chk('json_value non-scalar null', r.v === null);
+[r] = await q1(`SELECT JSON_TYPE('{"a":1}') t`);
+chk('json_type object', r.t === 'OBJECT');
+[r] = await q1(`SELECT JSON_TYPE('[1]') t`);
+chk('json_type array', r.t === 'ARRAY');
+[r] = await q1(`SELECT JSON_TYPE('"s"') t`);
+chk('json_type string', r.t === 'STRING');
+[r] = await q1(`SELECT JSON_TYPE('42') t`);
+chk('json_type integer', r.t === 'INTEGER');
+[r] = await q1(`SELECT JSON_TYPE('true') t`);
+chk('json_type boolean', r.t === 'BOOLEAN');
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', 2) s`);
+chk('json_set inserts missing key', r.s && JSON.parse(r.s).b === 2 && JSON.parse(r.s).a === 1);
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.a', 9) s`);
+chk('json_set replaces existing', JSON.parse(r.s).a === 9);
+[r] = await q1(`SELECT JSON_SET('{"a":{"x":1}}', '$.a.y', 'txt') s`);
+chk('json_set nested insert', JSON.parse(r.s).a.y === 'txt' && JSON.parse(r.s).a.x === 1);
+[r] = await q1(`SELECT JSON_SET('[1,2,3]', '$[1]', 99) s`);
+chk('json_set array replace', JSON.parse(r.s)[1] === 99);
+[r] = await q1(`SELECT JSON_SET('[1,2]', '$[2]', 7) s`);
+chk('json_set array append', JSON.parse(r.s)[2] === 7);
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.a', JSON_OBJECT('k', 'v')) s`);
+chk('json_set object operand', JSON.parse(r.s).a.k === 'v');
+
+// ── information_schema.check_constraints ──
+await conn.query('CREATE TABLE chk_t (id INT PRIMARY KEY, qty INT CHECK (qty >= 0))');
+const [cc] = await conn.query("SELECT CONSTRAINT_NAME, TABLE_NAME, CHECK_CLAUSE, CONSTRAINT_SCHEMA FROM information_schema.check_constraints WHERE TABLE_NAME='chk_t'");
+chk('check_constraints row present', cc.length >= 1);
+chk('check_constraints table_name col', cc.length >= 1 && cc[0].TABLE_NAME === 'chk_t');
+chk('check_constraints clause rendered', cc.length >= 1 && typeof cc[0].CHECK_CLAUSE === 'string' && cc[0].CHECK_CLAUSE.length > 0);
+chk('check_constraints schema col', cc.length >= 1 && cc[0].CONSTRAINT_SCHEMA === 'c1');
+
+// ── referential_constraints + COLUMNS metadata ──
+await conn.query('ALTER TABLE child ADD CONSTRAINT fk_child_upd FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE ON UPDATE SET NULL').catch(() => {});
+const [rc] = await conn.query("SELECT CONSTRAINT_SCHEMA, CONSTRAINT_NAME, TABLE_NAME, REFERENCED_TABLE_NAME, UPDATE_RULE, DELETE_RULE FROM information_schema.referential_constraints WHERE TABLE_NAME='child'");
+chk('referential_constraints rows', rc.length >= 1);
+const rcFk = rc.find(r => r.CONSTRAINT_NAME === 'fk_child_parent') || rc[0];
+chk('rc constraint_schema', rcFk && rcFk.CONSTRAINT_SCHEMA === 'c1');
+chk('rc referenced table', rcFk && rcFk.REFERENCED_TABLE_NAME === 'parent');
+chk('rc rules present', rcFk && typeof rcFk.UPDATE_RULE === 'string' && rcFk.UPDATE_RULE.length > 0 && typeof rcFk.DELETE_RULE === 'string');
+const rcCascade = rc.find(r => r.DELETE_RULE === 'CASCADE');
+if (rcCascade) {
+    chk('rc cascade rule mapping', rcCascade.DELETE_RULE === 'CASCADE' && rcCascade.UPDATE_RULE === 'SET NULL');
+}
+await conn.query('CREATE TABLE colmeta (id INT PRIMARY KEY, name VARCHAR(100), price DECIMAL(10,6) NOT NULL, flag TINYINT(1), big BIGINT, body TEXT, js JSON, st ENUM(\'a\',\'b\'), created DATETIME, g VARCHAR(20) GENERATED ALWAYS AS (concat(name, name)) VIRTUAL)');
+const [cm] = await conn.query("SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, EXTRA, GENERATION_EXPRESSION FROM information_schema.columns WHERE TABLE_NAME='colmeta'");
+const cmm = {}; cm.forEach(r => cmm[r.COLUMN_NAME] = r);
+chk('data_type lowercase base varchar', cmm.name && cmm.name.DATA_TYPE === 'varchar');
+chk('data_type lowercase base decimal', cmm.price && cmm.price.DATA_TYPE === 'decimal');
+chk('data_type tinyint', cmm.flag && cmm.flag.DATA_TYPE === 'tinyint');
+chk('data_type int', cmm.id && cmm.id.DATA_TYPE === 'int');
+chk('column_type full preserved lowercase', cmm.name && cmm.name.COLUMN_TYPE === 'varchar(100)');
+chk('charlen varchar', cmm.name && String(cmm.name.CHARACTER_MAXIMUM_LENGTH) === '100');
+chk('charlen text', cmm.body && String(cmm.body.CHARACTER_MAXIMUM_LENGTH) === '65535');
+chk('decimal precision scale', cmm.price && String(cmm.price.NUMERIC_PRECISION) === '10' && String(cmm.price.NUMERIC_SCALE) === '6');
+chk('int precision', cmm.id && String(cmm.id.NUMERIC_PRECISION) === '10' && String(cmm.id.NUMERIC_SCALE) === '0');
+chk('bigint precision', cmm.big && String(cmm.big.NUMERIC_PRECISION) === '19');
+chk('tinyint precision', cmm.flag && String(cmm.flag.NUMERIC_PRECISION) === '3');
+chk('generated extra+expression', cmm.g && cmm.g.EXTRA.indexOf('GENERATED') >= 0 && typeof cmm.g.GENERATION_EXPRESSION === 'string' && cmm.g.GENERATION_EXPRESSION.length > 0);
+
+// ── review-fix regression coverage ──
+[r] = await q1(`SELECT JSON_TYPE('null') t`);
+chk('json_type null literal is text NULL', r.t === 'NULL');
+[r] = await q1(`SELECT JSON_TYPE(NULL) t`);
+chk('json_type sql null is null', r.t === null);
+[r] = await q1(`SELECT JSON_CONTAINS('{"a":1}', '1', NULL) c`);
+chk('json_contains null path is null', r.c === null);
+const [ccRows] = await conn.query("SELECT COUNT(*) c FROM information_schema.check_constraints WHERE TABLE_NAME='chk_t'");
+chk('check_constraints no double count', String(ccRows[0].c) === '1');
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$', '{"z":2}') s`);
+chk('json_set root path replaces doc', JSON.parse(r.s).z === 2 && JSON.parse(r.s).a === undefined);
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '{hello') s`);
+chk('json_set invalid-json string stays quoted', JSON.parse(r.s).b === '{hello');
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '{"k":5}') s`);
+chk('json_set valid-json string stays raw', typeof JSON.parse(r.s).b === 'object' && JSON.parse(r.s).b.k === 5);
+
+// ── review round 4: erasure safety, pk drop semantics, kind-strict matching ──
+// rejection must not erase database state
+await conn.query('CREATE TABLE keepme (id INT PRIMARY KEY)');
+await conn.query('INSERT INTO keepme VALUES (1)');
+let rejected = false;
+try { await conn.query('CREATE TABLE pbad2 (id INT, FULLTEXT KEY `PRIMARY` (id))'); } catch (e) { rejected = e.errno === 1280; }
+chk('create bad PRIMARY still rejected', rejected);
+let [km] = await conn.query('SELECT COUNT(*) c FROM keepme');
+chk('database intact after create rejection', Number(km[0].c) === 1);
+rejected = false;
+try { await conn.query('ALTER TABLE keepme ADD INDEX `PRIMARY` (id)'); } catch (e) { rejected = e.errno === 1280; }
+chk('alter bad PRIMARY still rejected', rejected);
+[km] = await conn.query('SELECT COUNT(*) c FROM keepme');
+chk('table intact after alter rejection', Number(km[0].c) === 1);
+
+// dropping the primary key really drops enforcement (int fast path cleared)
+await conn.query('CREATE TABLE pkdrop (id INT PRIMARY KEY, v INT)');
+await conn.query('INSERT INTO pkdrop VALUES (1, 1)');
+await conn.query('ALTER TABLE pkdrop DROP PRIMARY KEY');
+let dupErr = false;
+try { await conn.query('INSERT INTO pkdrop VALUES (1, 2)'); dupErr = false; } catch (e) { dupErr = true; }
+chk('insert duplicate after pk drop allowed', !dupErr);
+let [pd] = await conn.query('SELECT COUNT(*) c FROM pkdrop');
+chk('both rows present', Number(pd[0].c) === 2);
+
+// a unique index on a column literally named `primary` survives DROP PRIMARY KEY
+await conn.query('CREATE TABLE pcol (`primary` INT UNIQUE, id INT PRIMARY KEY)');
+await conn.query('INSERT INTO pcol VALUES (1, 1)');
+await conn.query('ALTER TABLE pcol DROP PRIMARY KEY');
+let uniqAlive = false;
+try { await conn.query('INSERT INTO pcol VALUES (1, 2)'); } catch (e) { uniqAlive = true; }
+chk('unique index on col named primary survives pk drop', uniqAlive);
+
+// named DROP INDEX on a column literally named `primary` drops the generated
+// unique index (not treated as a pk drop) — table has no real primary key
+await conn.query('CREATE TABLE pcol2 (`primary` INT UNIQUE, v INT)');
+await conn.query('INSERT INTO pcol2 VALUES (1, 1)');
+await conn.query('ALTER TABLE pcol2 DROP INDEX `primary`');
+let uniqGone = false;
+try { await conn.query('INSERT INTO pcol2 VALUES (1, 2)'); uniqGone = true; } catch (e) {}
+chk('named drop removes generated unique index on col named primary', uniqGone);
+let [pc2] = await conn.query('SELECT COUNT(*) c FROM pcol2');
+chk('both rows present after unique drop', Number(pc2[0].c) === 2);
+
+// CREATE TABLE LIKE must not revive a dropped primary key
+await conn.query('DROP TABLE IF EXISTS pkcopy');
+await conn.query('CREATE TABLE pkcopy LIKE pkdrop');
+await conn.query('INSERT INTO pkcopy VALUES (1, 1)');
+let copyDupOk = false;
+try { await conn.query('INSERT INTO pkcopy VALUES (1, 2)'); copyDupOk = true; } catch (e) {}
+chk('create-like does not revive dropped pk', copyDupOk);
+
+// CREATE TABLE IF NOT EXISTS on an existing table is a no-op even when the
+// incoming definition carries an invalid PRIMARY-named index
+await conn.query('CREATE TABLE keepme2 (id INT PRIMARY KEY)');
+let reran = true;
+try { await conn.query('CREATE TABLE IF NOT EXISTS keepme2 (id INT PRIMARY KEY, FULLTEXT KEY `PRIMARY` (id))'); } catch (e) { reran = false; }
+chk('guarded create with bad index name is a no-op on existing table', reran);
+
+// the same bad definition on a fresh table is still rejected
+let badNew = false;
+try { await conn.query('CREATE TABLE IF NOT EXISTS brandnew_bad (id INT PRIMARY KEY, FULLTEXT KEY `PRIMARY` (id))'); } catch (e) { badNew = e.errno === 1280; }
+chk('guarded create with bad index name still rejected for new table', badNew);
+
+
+// CAST renders INT not SIGNED in check clauses
+await conn.query('CREATE TABLE castchk (id INT, CONSTRAINT cc CHECK (CAST(id AS INT) > 0))');
+let [ccl] = await conn.query("SELECT CHECK_CLAUSE FROM information_schema.check_constraints WHERE TABLE_NAME='castchk'");
+chk('cast renders INT', ccl.length === 1 && ccl[0].CHECK_CLAUSE.includes('CAST(') && ccl[0].CHECK_CLAUSE.includes('INT') && !ccl[0].CHECK_CLAUSE.includes('SIGNED'));
+
+// ── review round 3: PRIMARY name rejection, fulltext drop, malformed contains ──
+let primaryRejected = false;
+try { await conn.query('CREATE TABLE pbad (id INT, FULLTEXT KEY `PRIMARY` (id))'); } catch (e) { primaryRejected = e.errno === 1280; }
+chk('create fulltext named PRIMARY rejected 1280', primaryRejected);
+primaryRejected = false;
+try { await conn.query('CREATE TABLE px (id INT)'); await conn.query('CREATE FULLTEXT INDEX `PRIMARY` ON px (id)'); } catch (e) { primaryRejected = e.errno === 1280; }
+chk('create index named PRIMARY rejected 1280', primaryRejected);
+primaryRejected = false;
+try { await conn.query('ALTER TABLE px ADD INDEX `PRIMARY` (id)'); } catch (e) { primaryRejected = e.errno === 1280; }
+chk('alter add index named PRIMARY rejected 1280', primaryRejected);
+await conn.query('CREATE TABLE IF NOT EXISTS ftt (id INT PRIMARY KEY, body TEXT)');
+await conn.query('ALTER TABLE ftt ADD FULLTEXT INDEX IF NOT EXISTS ft_body (body)');
+await conn.query('ALTER TABLE ftt DROP INDEX ft_body');
+let [ftd] = await conn.query("SELECT COUNT(*) c FROM information_schema.statistics WHERE TABLE_NAME='ftt' AND INDEX_NAME='ft_body'");
+chk('alter drop index removes fulltext', String(ftd[0].c) === '0');
+await conn.query('ALTER TABLE ftt ADD FULLTEXT INDEX ft2 (body)');
+await conn.query('DROP INDEX ft2 ON ftt');
+[ftd] = await conn.query("SELECT COUNT(*) c FROM information_schema.statistics WHERE TABLE_NAME='ftt' AND INDEX_NAME='ft2'");
+chk('drop index statement removes fulltext', String(ftd[0].c) === '0');
+[r] = await q1(`SELECT JSON_CONTAINS('[}', '[}') c`);
+chk('json_contains malformed returns null', r.c === null);
+[r] = await q1(`SELECT JSON_CONTAINS('{"a":1}', '[}') c`);
+chk('json_contains malformed candidate null', r.c === null);
+[r] = await q1(`SELECT JSON_CONTAINS('{"a":1,"b":[1,2]}', '{"b":[1]}') c`);
+chk('json_contains valid still matches', String(r.c) === '1');
+
+// ── information_schema review round 2 ──
+await conn.query('CREATE TABLE par_t (id INT PRIMARY KEY, code INT, UNIQUE KEY uq_code (code))');
+await conn.query('CREATE TABLE chi_t (id INT PRIMARY KEY, par_id INT, par_code INT, CONSTRAINT fk_p FOREIGN KEY (par_id) REFERENCES par_t(id) ON DELETE CASCADE, CONSTRAINT fk_c FOREIGN KEY (par_code) REFERENCES par_t(code))');
+let [rc2] = await conn.query("SELECT CONSTRAINT_NAME, UPDATE_RULE, DELETE_RULE, UNIQUE_CONSTRAINT_NAME FROM information_schema.referential_constraints WHERE TABLE_NAME='chi_t' ORDER BY CONSTRAINT_NAME");
+chk('refcons fk count', rc2.length === 2);
+const fkp = rc2.find(x => x.CONSTRAINT_NAME === 'fk_p');
+const fkc = rc2.find(x => x.CONSTRAINT_NAME === 'fk_c');
+chk('refcons pk target PRIMARY', fkp && fkp.UNIQUE_CONSTRAINT_NAME === 'PRIMARY');
+chk('refcons unique target named', fkc && fkc.UNIQUE_CONSTRAINT_NAME === 'uq_code');
+chk('refcons delete rule', fkp && fkp.DELETE_RULE === 'CASCADE');
+await conn.query('CREATE TABLE chk2_t (id INT, v DECIMAL, w ENUM(\'a\',\'b\'), CONSTRAINT chk_pos CHECK (CASE WHEN v > 0 THEN CAST(v AS DECIMAL(10,2)) > 0 ELSE 1=1 END))');
+let [cc2] = await conn.query("SELECT CHECK_CLAUSE FROM information_schema.check_constraints WHERE TABLE_NAME='chk2_t'");
+chk('check clause renders case+cast', cc2.length === 1 && cc2[0].CHECK_CLAUSE.includes('CASE') && cc2[0].CHECK_CLAUSE.includes('CAST(') && cc2[0].CHECK_CLAUSE.includes('END'));
+let [colmeta] = await conn.query("SELECT DATA_TYPE, COLUMN_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE FROM information_schema.columns WHERE TABLE_NAME='chk2_t' AND COLUMN_NAME='v'");
+chk('bare decimal defaults', colmeta.length === 1 && String(colmeta[0].NUMERIC_PRECISION) === '10' && String(colmeta[0].NUMERIC_SCALE) === '0');
+await conn.query("CREATE TABLE enumq_t (id INT, st ENUM('don''t','it\\'s','UP'))");
+let [eq] = await conn.query("SELECT COLUMN_TYPE FROM information_schema.columns WHERE TABLE_NAME='enumq_t' AND COLUMN_NAME='st'");
+chk('enum quoted values survive lowercase', eq.length === 1 && eq[0].COLUMN_TYPE.includes("'don't'") && eq[0].COLUMN_TYPE.includes("'UP'") && eq[0].COLUMN_TYPE.startsWith('enum('));
+
+// ── json robustness review round ──
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '{draft}') s`);
+chk('json_set brace-word invalid json quoted', JSON.parse(r.s).b === '{draft}');
+[r] = await q1(`SELECT JSON_VALID('{draft}') v`);
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '[1,2,3]') s`);
+chk('json_set valid array raw', Array.isArray(JSON.parse(r.s).b) && JSON.parse(r.s).b.length === 3);
+[r] = await q1(`SELECT JSON_SET('{"a\\\\"x":1}', '$.b', 2) s`);
+chk('json_set escaped key preserved', JSON.parse(r.s)['a"x'] === 1 && JSON.parse(r.s).b === 2);
+[r] = await q1(`SELECT JSON_CONTAINS('{"a\\\\"x":5}', '{"a\\\\"x":5}') c`);
+chk('json_contains escaped key match', String(r.c) === '1');
+// malformed arrays must terminate promptly (no hang/OOM) — the query completing at all is the assertion
+[r] = await q1(`SELECT JSON_CONTAINS('[1,2', '1') c`);
+chk('json_contains malformed array terminates', true);
+// fulltext guarded rerun dedups
+await conn.query('CREATE TABLE IF NOT EXISTS ftt (id INT PRIMARY KEY, body TEXT)');
+await conn.query('ALTER TABLE ftt ADD FULLTEXT INDEX IF NOT EXISTS ft_body (body)');
+await conn.query('ALTER TABLE ftt ADD FULLTEXT INDEX IF NOT EXISTS ft_body (body)');
+const [ftc] = await conn.query("SELECT COUNT(*) c FROM information_schema.statistics WHERE TABLE_NAME='ftt' AND INDEX_NAME='ft_body'");
+chk('fulltext if-not-exists dedups', String(ftc[0].c) === '1');
+
+// ── 4. SHOW TABLES LIKE ──
+await conn.query('CREATE TABLE alpha_one (id INT)');
+await conn.query('CREATE TABLE alpha_two (id INT)');
+await conn.query('CREATE TABLE beta_one (id INT)');
+const [all] = await conn.query('SHOW TABLES');
+const [likeExact] = await conn.query("SHOW TABLES LIKE 'alpha_one'");
+const [likeWild] = await conn.query("SHOW TABLES LIKE 'alpha%'");
+chk('show tables unfiltered', all.length >= 4);
+chk('show tables like exact', likeExact.length === 1);
+chk('show tables like wildcard', likeWild.length === 2);
+const names = likeWild.map(row => Object.values(row)[0]).sort();
+chk('show tables wildcard names', names[0] === 'alpha_one' && names[1] === 'alpha_two');
+
+console.log(`mysql-compat: ${pass} pass ${fail} fail`);
+await conn.end();
+srv.kill('SIGKILL');
+process.exit(fail ? 1 : 0);

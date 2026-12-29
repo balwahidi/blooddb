@@ -244,12 +244,12 @@ pub fn Table.new(name: str, cols: Vec<ColDef>, indexes: Vec<IndexDef>, fks: Vec<
             pk_cols.push(cols[i].name.clone())
         }
         if cols[i].unique_key {
-            all_indexes.push(IndexDef { name: cols[i].name.clone(), kind: .Unique, cols: [cols[i].name.clone()] })
+            all_indexes.push(IndexDef { name: cols[i].name.clone(), kind: .Unique, cols: [cols[i].name.clone()], if_not_exists: false })
         }
         i = i + 1u64
     }
     if pk_cols.len() > 0u64 {
-        all_indexes.push(IndexDef { name: "PRIMARY", kind: .Primary, cols: pk_cols })
+        all_indexes.push(IndexDef { name: "PRIMARY", kind: .Primary, cols: pk_cols, if_not_exists: false })
     }
     let j: u64 = 0u64
     while j < indexes.len() {
@@ -1148,6 +1148,7 @@ pub struct Engine {
     pub locks: LockManager,
     pub table_locks: Map<str, TableLockEntry>,
     pub recovery_legacy_renames: bool,
+    pub recovery_legacy_drops: bool,
     pub next_tx_id: u64,
     pub data_dir: str,
     pub wal_path: str,
@@ -1338,6 +1339,7 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         page_store: PageStore.new(RetentionPolicy.default()),
         table_locks: Map.new(),
         recovery_legacy_renames: false,
+        recovery_legacy_drops: false,
         tx_views: Vec.new_linear(),
         aborted_tx_views: Set.new(),
         snap_deadline_ns: 0u64,
@@ -1412,7 +1414,7 @@ test "storage row update delete and slot reuse preserve indexes" {
         ColDef { name: "grp", ty: .Int, raw_type: "INT", nullable: false, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
         ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(64)", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
     ]
-    let idxs: Vec<IndexDef> = [IndexDef { name: "grp_idx", kind: .Normal, cols: ["grp"] }]
+    let idxs: Vec<IndexDef> = [IndexDef { name: "grp_idx", kind: .Normal, cols: ["grp"], if_not_exists: false }]
     let ps = PageStore.new(RetentionPolicy.default())
     let tbl = Table.new("items", cols, idxs, [])
     tbl.page_table_id = ps.alloc_table(choose_page_rows(tbl.cols.view_of()))
@@ -1444,7 +1446,7 @@ test "storage table indexes fulltext and deadlock detection" {
         ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
         ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(255)", nullable: false, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
     ]
-    let idxs: Vec<IndexDef> = [IndexDef { name: "ft_name", kind: .Fulltext, cols: ["name"] }]
+    let idxs: Vec<IndexDef> = [IndexDef { name: "ft_name", kind: .Fulltext, cols: ["name"], if_not_exists: false }]
     let ps = PageStore.new(RetentionPolicy.default())
     let tbl = Table.new("products", cols, idxs, [])
     tbl.page_table_id = ps.alloc_table(choose_page_rows(tbl.cols.view_of()))

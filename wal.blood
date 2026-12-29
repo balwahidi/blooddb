@@ -13,17 +13,28 @@ namespace blooddb;
 
 priv const WAL_MAGIC: u32 = 0x5742_4442u32; // "BDBW" LE
 priv const WAL_FILE_MAGIC: u32 = 0x4842_4442u32; // "BDBH" LE
-priv const WAL_FILE_VERSION: u16 = 1u16;
+priv const WAL_FILE_VERSION: u16 = 2u16;
+// v1 WALs predate active DROP INDEX semantics: every drop logged in one was a
+// no-op on the writing server, so recovery treats them as legacy until the
+// epoch boundary (ancient headerless WALs migrate in as v1 for the same reason)
+priv const WAL_FILE_VERSION_V1: u16 = 1u16;
 priv const WAL_KIND_DDL: u8 = 1u8;
 priv const WAL_KIND_COMMIT: u8 = 2u8;
 priv const WAL_KIND_CHECKPOINT: u8 = 3u8;
 priv const WAL_KIND_EPOCH: u8 = 4u8;
+// v5 epochs additionally bound DROP INDEX semantics: a plain v4 rename epoch
+// must never activate drops, because post-rename-epoch servers still logged
+// DROP INDEX as a no-op
+priv const WAL_KIND_EPOCH_V5: u8 = 5u8;
 
 priv const SNAP_MAGIC: u32 = 0x5342_4442u32; // "BDBS" LE
 priv const SNAP_VERSION_V1: u16 = 1u16;
 priv const SNAP_VERSION_V2: u16 = 2u16;
 priv const SNAP_VERSION_V3: u16 = 3u16;
-priv const SNAP_VERSION: u16 = 4u16;
+priv const SNAP_VERSION: u16 = 5u16;
+// renames became effective in v4 snapshots/WALs, index drops in v5 — the
+// legacy-replay cutoffs therefore differ and must be pinned separately
+priv const SNAP_VERSION_RENAME_SEMANTICS: u16 = 4u16;
 priv const SNAP_NO_AUTO_COL: u32 = 0xffff_ffffu32;
 
 @overflow(wrap)
@@ -362,6 +373,7 @@ pub enum WalRecord {
     Ddl { db: str, sql: str },
     Commit(Vec<TxOp>),
     Epoch,
+    EpochV5,
 }
 
 priv struct WalCheckpointMark {
@@ -374,6 +386,7 @@ priv struct RawWalRead {
     marks: Vec<WalCheckpointMark>,
     repair_failed: bool,
     was_empty: bool,
+    legacy_v1: bool,
 }
 
 priv fn decode_commit_body(body: [u8]) -> Option<Vec<TxOp>> {
@@ -446,7 +459,12 @@ priv fn migrate_legacy_wal(wal_path: str) -> bool needs { std.sys.Fs } {
         .Err(_) => return false,
     }
     let upgraded = std.bytes.Bytes.with_capacity(legacy_bytes.len() + 8u64)
-    let hdr = wal_file_header()
+    // ancient headerless WALs predate active drop semantics: migrate them in
+    // as v1 so recovery treats their frames as legacy
+    let hdr = std.bytes.Bytes.with_capacity(8u64)
+    hdr.push_u32_le(WAL_FILE_MAGIC)
+    hdr.push_u16_le(WAL_FILE_VERSION_V1)
+    hdr.push_u16_le(0u16)
     upgraded.push_bytes(hdr.view_of())
     upgraded.push_bytes(legacy_bytes.view_of())
     let ok = try {
@@ -466,20 +484,22 @@ priv fn migrate_legacy_wal(wal_path: str) -> bool needs { std.sys.Fs } {
 priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
     let out: Vec<WalRecord> = []
     let marks: Vec<WalCheckpointMark> = []
-    if wal_path.is_empty() { return RawWalRead { records: out, marks, repair_failed: false, was_empty: true } }
+    if wal_path.is_empty() { return RawWalRead { records: out, marks, repair_failed: false, was_empty: true, legacy_v1: false } }
     if !migrate_legacy_wal(wal_path) {
-        return RawWalRead { records: out, marks, repair_failed: true, was_empty: false }
+        return RawWalRead { records: out, marks, repair_failed: true, was_empty: false, legacy_v1: false }
     }
     let exists = std.sys.Fs.exists(wal_path) catch { _ => false }
-    if !exists { return RawWalRead { records: out, marks, repair_failed: false, was_empty: true } }
-    let raw = std.sys.Fs.read(wal_path) catch { _ => { return RawWalRead { records: out, marks, repair_failed: true, was_empty: false } } }
+    if !exists { return RawWalRead { records: out, marks, repair_failed: false, was_empty: true, legacy_v1: false } }
+    let raw = std.sys.Fs.read(wal_path) catch { _ => { return RawWalRead { records: out, marks, repair_failed: true, was_empty: false, legacy_v1: false } } }
     let buf = raw.view_of()
     let pos: u64 = 0u64
+    let legacy_v1 = false
     if buf.len >= 8u64 && read_u32_le(buf, 0u64) == WAL_FILE_MAGIC {
         let version = read_u16_le(buf, 4u64)
-        if version != WAL_FILE_VERSION {
-            return RawWalRead { records: out, marks, repair_failed: true, was_empty: false }
+        if version != WAL_FILE_VERSION && version != WAL_FILE_VERSION_V1 {
+            return RawWalRead { records: out, marks, repair_failed: true, was_empty: false, legacy_v1: false }
         }
+        legacy_v1 = version == WAL_FILE_VERSION_V1
         pos = 8u64
     }
     let valid_end: u64 = pos
@@ -515,6 +535,8 @@ priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
             }
         } else if kind == WAL_KIND_EPOCH {
             out.push(.Epoch)
+        } else if kind == WAL_KIND_EPOCH_V5 {
+            out.push(.EpochV5)
         }
     }
     // If a torn/corrupt tail was encountered, truncate and durably fsync the WAL
@@ -536,7 +558,7 @@ priv fn wal_read_raw(wal_path: str) -> RawWalRead needs { std.sys.Fs } {
         if !ok { repair_failed = true }
     }
     let empty_after_repair = !repair_failed && out.len() == 0u64 && marks.len() == 0u64
-    RawWalRead { records: out, marks, repair_failed, was_empty: empty_after_repair }
+    RawWalRead { records: out, marks, repair_failed, was_empty: empty_after_repair, legacy_v1 }
 }
 
 priv struct SnapRow {
@@ -805,7 +827,7 @@ priv fn decode_snapshot_bytes(raw: Vec<u8>) -> Option<SnapshotData> {
     if buf.len < 32u64 { return .None }
     if read_u32_le(buf, 0u64) != SNAP_MAGIC { return .None }
     let version = read_u16_le(buf, 4u64)
-    if version != SNAP_VERSION_V1 && version != SNAP_VERSION_V2 && version != SNAP_VERSION_V3 && version != SNAP_VERSION { return .None }
+    if version < SNAP_VERSION_V1 || version > SNAP_VERSION { return .None }
     let end = buf.len - 8u64
     let expected = read_u64_le(buf, end)
     if snapshot_checksum(version, buf[0..end]) != expected { return .None }
@@ -1304,7 +1326,7 @@ priv fn validate_snapshot_file_stream_fd(fd: std.os.Fd, file_len: u64) -> Option
     let magic = snap_read_u32_stream(fd, mut probe, false) ?? { return .None }
     if magic != SNAP_MAGIC { return .None }
     let version = snap_read_u16_stream(fd, mut probe, false) ?? { return .None }
-    if version != SNAP_VERSION_V1 && version != SNAP_VERSION_V2 && version != SNAP_VERSION_V3 && version != SNAP_VERSION { return .None }
+    if version < SNAP_VERSION_V1 || version > SNAP_VERSION { return .None }
 
     // Pass 1 is a pure streaming checksum pass: the trailer CRC/FNV already
     // covers every byte of the image, so structural re-walking here is fully
@@ -1385,7 +1407,8 @@ priv fn apply_snapshot_file_stream_fd_injected(mut eng: Engine, fd: std.os.Fd, f
     let parse_ok = true
     let _magic = snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 }
     let _ver = snap_read_u16_stream(fd, mut r, false) ?? { parse_ok = false; 0u16 }
-    eng.recovery_legacy_renames = _ver < SNAP_VERSION
+    eng.recovery_legacy_renames = _ver < SNAP_VERSION_RENAME_SEMANTICS
+    eng.recovery_legacy_drops = _ver < SNAP_VERSION
     let _flags = snap_read_u16_stream(fd, mut r, false) ?? { parse_ok = false; 0u16 }
     let _cpid = snap_read_u64_stream(fd, mut r, false) ?? { parse_ok = false; 0u64 }
     let ddl_count = snap_read_u32_stream(fd, mut r, false) ?? { parse_ok = false; 0u32 }
@@ -1605,7 +1628,7 @@ priv fn validate_snapshot_bytes(buf: [u8]) -> Option<u64> {
     if buf.len < 32u64 { return .None }
     if read_u32_le(buf, 0u64) != SNAP_MAGIC { return .None }
     let version = read_u16_le(buf, 4u64)
-    if version != SNAP_VERSION_V1 && version != SNAP_VERSION_V2 && version != SNAP_VERSION_V3 && version != SNAP_VERSION { return .None }
+    if version < SNAP_VERSION_V1 || version > SNAP_VERSION { return .None }
     let end = buf.len - 8u64
     let expected = read_u64_le(buf, end)
     if snapshot_checksum(version, buf[0..end]) != expected { return .None }
@@ -1668,7 +1691,9 @@ priv fn validate_snapshot_bytes(buf: [u8]) -> Option<u64> {
 // Reconstructs an ALTER TABLE sql text with every top-level RENAME clause
 // removed, using exact token source spans. Returns .None when the shape is not
 // a plain ALTER TABLE clause list (callers then drop retention entirely).
-priv fn strip_rename_clauses_sql(sql: str) -> Option<str> {
+// strips legacy no-op ALTER clauses from retained SQL: rename clauses when
+// strip_renames, DROP INDEX/KEY/PRIMARY KEY clauses when strip_drops
+priv fn strip_rename_clauses_sql(sql: str, strip_renames: bool, strip_drops: bool) -> Option<str> {
     let toks = tokenize(sql)
     if toks.len() < 4u64 { return .None }
     if !(toks[0].kind == .Ident && cmp_str_ci(toks[0].text, "alter") == Ordering.Equal) { return .None }
@@ -1696,26 +1721,34 @@ priv fn strip_rename_clauses_sql(sql: str) -> Option<str> {
     let seg_rename: Vec<bool> = []
     let depth: u64 = 0u64
     let cur_start = toks[clause_start].pos
-    let cur_first = true
-    let cur_rename = false
+    let tok_in_seg: u64 = 0u64
+    let seg_tok1 = ""
+    let seg_tok2 = ""
     let ti: u64 = clause_start
     while ti < toks.len() {
         let tk = toks[ti]
         if tk.kind == .Eof { break }
         if tk.kind == .LParen { depth = depth + 1u64 }
         if tk.kind == .RParen && depth > 0u64 { depth = depth - 1u64 }
-        if cur_first {
-            cur_rename = tk.kind == .Ident && cmp_str_ci(tk.text, "rename") == Ordering.Equal
-            cur_first = false
+        // remember the first two keyword tokens of the segment for classification
+        if tok_in_seg == 0u64 {
+            if tk.kind == .Ident { seg_tok1 = ascii_to_lower(tk.text) }
+        } else if tok_in_seg == 1u64 {
+            if tk.kind == .Ident { seg_tok2 = ascii_to_lower(tk.text) }
         }
+        tok_in_seg = tok_in_seg + 1u64
         if tk.kind == .Comma && depth == 0u64 {
+            // DROP COLUMN and friends must survive: only DROP INDEX / DROP KEY /
+            // DROP PRIMARY KEY clauses are legacy no-ops
+            let strip_seg = (strip_renames && seg_tok1 == "rename") || (strip_drops && seg_tok1 == "drop" && (seg_tok2 == "index" || seg_tok2 == "key" || seg_tok2 == "primary"))
             seg_starts.push(cur_start)
             seg_ends.push(tk.pos)
-            seg_rename.push(cur_rename)
+            seg_rename.push(strip_seg)
             if ti + 1u64 < toks.len() && toks[ti + 1u64].kind != .Eof {
                 cur_start = toks[ti + 1u64].pos
-                cur_first = true
-                cur_rename = false
+                tok_in_seg = 0u64
+                seg_tok1 = ""
+                seg_tok2 = ""
             } else {
                 cur_start = sql_end
             }
@@ -1723,9 +1756,10 @@ priv fn strip_rename_clauses_sql(sql: str) -> Option<str> {
         ti = ti + 1u64
     }
     if cur_start < sql_end {
+        let strip_seg = (strip_renames && seg_tok1 == "rename") || (strip_drops && seg_tok1 == "drop" && (seg_tok2 == "index" || seg_tok2 == "key" || seg_tok2 == "primary"))
         seg_starts.push(cur_start)
         seg_ends.push(sql_end)
-        seg_rename.push(cur_rename)
+        seg_rename.push(strip_seg)
     }
     // reassemble prefix + kept segments
     let kept_any = false
@@ -1765,40 +1799,51 @@ priv fn replay_snapshot_ddl(mut eng: Engine, mut sess: Session, db: str, sql: st
     // no-op: rows are keyed under pre-rename names, so applying the rename now
     // would orphan them. Strip rename ops from legacy replay; v4+ snapshots are
     // written with renames effective and replay them normally.
-    if eng.recovery_legacy_renames {
+    // standalone DROP INDEX was a complete no-op on legacy servers: replaying
+    // it with active semantics would drop a constraint the old server kept
+    if eng.recovery_legacy_drops {
+        if stmt is .DropIndex { .. } { return .None }
+    }
+    if eng.recovery_legacy_renames || eng.recovery_legacy_drops {
         if stmt is .AlterTable { db: adb, name: anm, ops } {
-            let has_rename = false
+            let strip_rename_ops = eng.recovery_legacy_renames
+            let strip_drop_ops = eng.recovery_legacy_drops
+            let has_strip = false
             let oi: u64 = 0u64
             while oi < ops.len() {
-                if ops[oi] is .RenameTable(_) { has_rename = true }
+                if strip_rename_ops && ops[oi] is .RenameTable(_) { has_strip = true }
+                if strip_drop_ops && (ops[oi] is .DropIndex(_) || ops[oi] is .DropPrimaryKey) { has_strip = true }
                 oi = oi + 1u64
             }
-            if has_rename {
-                // legacy servers never moved tables on rename: strip the rename
-                // ops but still apply any other ALTER operations in the statement.
+            if has_strip {
+                // legacy servers never moved tables on rename nor dropped indexes:
+                // strip those ops but still apply any other ALTER operations in
+                // the statement.
                 let kept: Vec<AlterOp> = Vec.with_capacity(ops.len())
                 let ki: u64 = 0u64
                 while ki < ops.len() {
-                    if !(ops[ki] is .RenameTable(_)) { kept.push(ops[ki].clone()) }
+                    let is_strip_op = (strip_rename_ops && ops[ki] is .RenameTable(_)) || (strip_drop_ops && (ops[ki] is .DropIndex(_) || ops[ki] is .DropPrimaryKey))
+                    if !is_strip_op { kept.push(ops[ki].clone()) }
                     ki = ki + 1u64
                 }
                 let stripped = Stmt.AlterTable { db: adb.clone(), name: anm.clone(), ops: move kept }
                 let _ = execute_stmt(mut eng, mut sess, stripped, sql, [], false)
-                // retain a rewritten SQL with only the rename clauses removed so
+                // retain a rewritten SQL with only the no-op clauses removed so
                 // the next checkpoint preserves added columns/indexes, while the
-                // no-op rename itself can never revive
-                if strip_rename_clauses_sql(sql) is .Some(rs) {
+                // no-op rename/drop itself can never revive
+                if strip_rename_clauses_sql(sql, strip_rename_ops, strip_drop_ops) is .Some(rs) {
                     let reparse = parse_sql(rs) catch { _ => Stmt.Noop }
-                    let still_rename = true
+                    let still_strip = true
                     if reparse is .AlterTable { ops: rops, .. } {
-                        still_rename = false
+                        still_strip = false
                         let ri3: u64 = 0u64
                         while ri3 < rops.len() {
-                            if rops[ri3] is .RenameTable(_) { still_rename = true }
+                            if strip_rename_ops && rops[ri3] is .RenameTable(_) { still_strip = true }
+                            if strip_drop_ops && (rops[ri3] is .DropIndex(_) || rops[ri3] is .DropPrimaryKey) { still_strip = true }
                             ri3 = ri3 + 1u64
                         }
                     }
-                    if !still_rename { return .Some(rs) }
+                    if !still_strip { return .Some(rs) }
                 }
                 return .None
             }
@@ -1812,7 +1857,10 @@ priv fn wal_append_epoch(mut eng: Engine) -> u64 needs { std.sys.Fs } {
     if eng.wal_path.is_empty() { return 0u64 }
     ensure_wal_counters(mut eng)
     let payload = std.bytes.Bytes.with_capacity(1u64)
-    let written = append_wal_frame(mut eng, WAL_KIND_EPOCH, payload.view_of())
+    // a v5 epoch is written when drop semantics are part of the boundary;
+    // renames-only upgrades keep the plain v4 epoch kind
+    let kind = if eng.recovery_legacy_drops { WAL_KIND_EPOCH_V5 } else { WAL_KIND_EPOCH }
+    let written = append_wal_frame(mut eng, kind, payload.view_of())
     count_frame(mut eng, written)
     written
 }
@@ -1837,7 +1885,8 @@ priv fn decode_snapshot_row_valid(buf: [u8], end: u64, mut pos: u64) -> RowSlot 
 // cloning rows through synthetic TxOps. Returns DDL+table units applied.
 priv fn apply_snapshot_stream_valid(mut eng: Engine, buf: [u8]) -> u64 needs { std.sys.Fs, std.sys.Clock } {
     let end = buf.len - 8u64
-    eng.recovery_legacy_renames = read_u16_le(buf, 4u64) < SNAP_VERSION
+    eng.recovery_legacy_renames = read_u16_le(buf, 4u64) < SNAP_VERSION_RENAME_SEMANTICS
+    eng.recovery_legacy_drops = read_u16_le(buf, 4u64) < SNAP_VERSION
     let pos: u64 = 16u64
     let applied: u64 = 0u64
     let sess = Session.new(0u64, "")
@@ -1930,9 +1979,13 @@ priv fn apply_recovery_record(mut eng: Engine, mut sess: Session, r: WalRecord) 
         }
         .Commit(ops) => apply_ops_direct(mut eng, ops.view_of()),
         .Epoch => {
-            // records after the epoch marker were written by a server with
-            // active rename semantics: replay subsequent renames for real
+            // a v4 epoch bounds rename semantics only: drops stayed no-ops on
+            // rename-aware servers, so legacy drop suppression must survive it
             eng.recovery_legacy_renames = false
+        }
+        .EpochV5 => {
+            eng.recovery_legacy_renames = false
+            eng.recovery_legacy_drops = false
         }
     }
 }
@@ -2156,6 +2209,14 @@ priv fn recover_snapshot_and_wal_injected(mut eng: Engine, fault_after_pages: u6
     if raw.repair_failed {
         eng.wal_repair_failed = true
     }
+    // a v1 WAL was written entirely by pre-drop-semantics servers: until the
+    // epoch boundary, its DROP INDEX frames must replay as the no-ops they were.
+    // exception: when the loaded checkpoint is already v5, only post-checkpoint
+    // frames are ever replayed and those were written with active semantics, so
+    // an unrotated v1 header must not suppress them
+    if raw.legacy_v1 && (!has_snapshot || eng.recovery_legacy_drops) {
+        eng.recovery_legacy_drops = true
+    }
     let start: u64 = 0u64
     if has_snapshot {
         let found = false
@@ -2208,14 +2269,15 @@ priv fn recover_snapshot_and_wal_injected(mut eng: Engine, fault_after_pages: u6
     // recoveries treat only frames BEFORE the marker as legacy. All writes this
     // server makes come after recovery completes, so the marker physically
     // precedes them in the file and torn-tail truncation can never separate them.
-    if eng.recovery_legacy_renames {
+    if eng.recovery_legacy_renames || eng.recovery_legacy_drops {
         if !eng.wal_path.is_empty() {
             let epoch_written = wal_append_epoch(mut eng)
             // without a durable epoch boundary the next recovery cannot tell
-            // legacy no-op renames from active ones: refuse to serve writes
+            // legacy no-op renames/drops from active ones: refuse to serve writes
             if epoch_written == 0u64 { eng.wal_repair_failed = true }
         }
         eng.recovery_legacy_renames = false
+        eng.recovery_legacy_drops = false
     }
     let highest_seen: u64 = 0u64
     if has_snapshot { highest_seen = snap_cpid }
@@ -2257,6 +2319,7 @@ priv fn clone_wal_record(r: WalRecord) -> WalRecord {
     match r {
         .Ddl { db, sql } => .Ddl { db: db.clone(), sql: sql.clone() },
         .Epoch => .Epoch,
+        .EpochV5 => .EpochV5,
         .Commit(ops) => {
             let cloned: Vec<TxOp> = Vec.with_capacity(ops.len())
             let i: u64 = 0u64
@@ -2340,6 +2403,7 @@ priv fn ensure_checkpoint_meta(mut eng: Engine) needs { std.sys.Fs } {
             .Ddl { db, sql } => eng.schema_ddls.push(SchemaDdl { db: db.clone(), sql: sql.clone() }),
             .Commit(_) => (),
             .Epoch => (),
+            .EpochV5 => (),
         }
         ri = ri + 1u64
     }
