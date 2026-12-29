@@ -207,6 +207,19 @@ check("const-key LEFT JOIN padding on no kv match", rpad3.length === 1 && rpad3[
   const [n3] = await c.execute(`SELECT v FROM nan_bi WHERE id = ?`, [1]);
   check("normal probe unaffected by NaN guard", n3.length === 1, String(n3.length));
   await c.query(`DROP TABLE nan_bi`);
+  // NaN decline keeps overflow surfacing on writes
+  await c.query(`CREATE TABLE IF NOT EXISTS nan_bu (id BIGINT PRIMARY KEY, v DOUBLE)`);
+  await c.query(`DELETE FROM nan_bu`);
+  await c.query(`INSERT INTO nan_bu VALUES (1, 1.5), (2, 2.5)`);
+  let uerrno = 0;
+  try {
+    await c.execute(`UPDATE nan_bu SET v = 0 WHERE v = 99999999999999999999999999.5 * 99999999999999999999999999.5 AND id = ?`, [NaN]);
+  } catch (e) { uerrno = e.errno || 0; }
+  check("NaN write probe still surfaces overflow 1690", uerrno === 1690, "errno=" + uerrno);
+  const [u2] = await c.execute(`UPDATE nan_bu SET v = 9 WHERE id = ?`, [NaN]);
+  check("NaN write probe affects zero rows", u2.affectedRows === 0, String(u2.affectedRows));
+  await c.query(`DROP TABLE nan_bu`);
+
 }
 
 // RIGHT JOIN must NOT push down (correctness guard): right join shape still correct

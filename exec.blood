@@ -3213,11 +3213,12 @@ priv fn try_indexed_scan(
                                 }
                             }
                         }
-                        // NaN never compares equal to anything (including itself):
-                        // return an empty hit instead of falling back to a scan
-                        // whose loose NaN equality would match the whole table
+                        // NaN probes decline to the scan path: Value.cmp orders NaN
+                        // strictly above all real numbers, so the scan matches zero
+                        // rows while still surfacing any pending 1690 from earlier
+                        // overflowing WHERE conjuncts on UPDATE/DELETE
                         if val is .Float(nanf) && nanf != nanf {
-                            return .Some((t.cols.clone(), []))
+                            return .None
                         }
                         if !(is_text_col && is_num_val) && !float_int_unsafe {
                             let lookup_val = coerce_value(val, t.cols[ci].ty)

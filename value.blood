@@ -158,6 +158,18 @@ pub fn cmp_str_bin(a: str, b: str) -> Ordering {
 }
 
 // MySQL-style comparison (case-insensitive for Text by default, exact for Int/Dec).
+// Total ordering for f64 pairs inside Value.cmp: NaN orders strictly above all
+// finite and infinite real numbers (and equal only to NaN), so NaN never
+// compares equal to any integer, decimal, or finite float.
+priv fn cmp_f64_total(fa: f64, fb: f64) -> Ordering {
+    let nan_a = fa != fa
+    let nan_b = fb != fb
+    if nan_a && nan_b { return Ordering.Equal }
+    if nan_a { return Ordering.Greater }
+    if nan_b { return Ordering.Less }
+    if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
+}
+
 pub fn Value.cmp(a: Value, b: Value) -> Ordering {
     match a {
         .Null => match b {
@@ -168,10 +180,7 @@ pub fn Value.cmp(a: Value, b: Value) -> Ordering {
             .Null => Ordering.Greater,
             .Int(nb) => if na < nb { Ordering.Less } else if na > nb { Ordering.Greater } else { Ordering.Equal },
             .Dec(db) => Decimal.cmp(Decimal.from_i64(na, 0u8), db),
-            .Float(fb) => {
-                let fa = na.to_f64()
-                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
-            }
+            .Float(fb) => cmp_f64_total(na.to_f64(), fb),
             .Text(sb) => {
                 if Decimal.parse(sb) is .Some(db) {
                     return Decimal.cmp(Decimal.from_i64(na, 0u8), db)
@@ -184,10 +193,7 @@ pub fn Value.cmp(a: Value, b: Value) -> Ordering {
             .Null => Ordering.Greater,
             .Dec(db) => Decimal.cmp(da, db),
             .Int(nb) => Decimal.cmp(da, Decimal.from_i64(nb, 0u8)),
-            .Float(fb) => {
-                let fa = Decimal.to_f64(da)
-                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
-            }
+            .Float(fb) => cmp_f64_total(Decimal.to_f64(da), fb),
             .Text(sb) => {
                 if Decimal.parse(sb) is .Some(db) {
                     return Decimal.cmp(da, db)
@@ -198,19 +204,10 @@ pub fn Value.cmp(a: Value, b: Value) -> Ordering {
         },
         .Float(fa) => match b {
             .Null => Ordering.Greater,
-            .Float(fb) => if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal },
-            .Int(nb) => {
-                let fb = nb.to_f64()
-                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
-            }
-            .Dec(db) => {
-                let fb = Decimal.to_f64(db)
-                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
-            }
-            .Text(sb) => {
-                let fb = std.num.parse_f64(sb.trim()) catch { _ => 0.0 }
-                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
-            }
+            .Float(fb) => cmp_f64_total(fa, fb),
+            .Int(nb) => cmp_f64_total(fa, nb.to_f64()),
+            .Dec(db) => cmp_f64_total(fa, Decimal.to_f64(db)),
+            .Text(sb) => cmp_f64_total(fa, std.num.parse_f64(sb.trim()) catch { _ => 0.0 }),
             .Blob(_) => Ordering.Less,
         },
         .Text(sa) => match b {
@@ -228,10 +225,7 @@ pub fn Value.cmp(a: Value, b: Value) -> Ordering {
                 }
                 cmp_str_ci(sa, Decimal.to_str(db))
             }
-            .Float(fb) => {
-                let fa = std.num.parse_f64(sa.trim()) catch { _ => 0.0 }
-                if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
-            }
+            .Float(fb) => cmp_f64_total(std.num.parse_f64(sa.trim()) catch { _ => 0.0 }, fb),
             .Blob(_) => Ordering.Less,
         },
         .Blob(ba) => match b {
