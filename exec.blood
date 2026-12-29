@@ -3269,7 +3269,7 @@ priv fn try_indexed_scan(
                 }
             }
         }
-        if extract_range_pred(w, tbl_k, tbl_k, eng, sess, params) is .Some((col_name, lo_val, hi_val)) {
+        if extract_range_pred(w, tbl_k, alias, eng, sess, params) is .Some((col_name, lo_val, hi_val)) {
             // DOUBLE bounds must be finite, integral, and inside 2^53 — i64
             // truncation of fractional or lossy-range floats can exclude keys
             // the row comparison would have matched (e.g. negative fractional
@@ -3413,9 +3413,17 @@ priv fn extract_eq_pred(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Sess
 priv fn col_matches_target_table(col_tbl: str, tbl_k: str, alias: str) -> bool {
     if col_tbl.is_empty() { return true }
     let low = ascii_to_lower(col_tbl)
+    let al = ascii_to_lower(alias)
+    // when the table carries a distinct alias, its base name no longer refers
+    // to it (SQL scoping) — it resolves to an outer same-named table instead,
+    // so an index probe keyed on that qualifier would filter inner rows by
+    // outer values. Only the alias (or an unqualified reference) may probe.
+    if !al.is_empty() && al != tbl_k {
+        return low == al
+    }
     // the alias arrives as written (mixed case) from some call sites —
     // normalize both sides so AS O / AS o qualify identically
-    low == tbl_k || (!alias.is_empty() && low == ascii_to_lower(alias))
+    low == tbl_k || (!alias.is_empty() && low == al)
 }
 
 priv fn extract_range_pred(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value]) -> Option<(str, Value, Value)> needs { std.sys.Clock } {
@@ -5063,7 +5071,7 @@ priv fn try_fast_topk_select(
                 // A narrow indexed range is cheaper than materializing and
                 // sorting the whole table for a small LIMIT — mirror the range
                 // usability of try_indexed_scan (integer column, width <= 4096).
-                if extract_range_pred(wtop, tbl_k, tbl_k, eng, sess, params) is .Some((col_tr, lo_tr, hi_tr)) {
+                if extract_range_pred(wtop, tbl_k, alias, eng, sess, params) is .Some((col_tr, lo_tr, hi_tr)) {
                     if Value.as_i64(lo_tr) is .Some(lo_i) && Value.as_i64(hi_tr) is .Some(hi_i) {
                         if hi_i >= lo_i && (hi_i.to_u64() - lo_i.to_u64()) <= 4096u64 {
                             if t.col_index(ascii_to_lower(col_tr)) is .Some(ci_tr) {
@@ -11362,7 +11370,7 @@ priv fn is_fast_indexed_single_table_select(
                     // usability instead of declining outright
                 }
             }
-            if extract_range_pred(w, tbl_k, tbl_k, eng, sess, params) is .Some((col_rg, lo_v, hi_v)) {
+            if extract_range_pred(w, tbl_k, scan_alias, eng, sess, params) is .Some((col_rg, lo_v, hi_v)) {
                 let rg_exact = float_exact_for_int_probe(lo_v) && float_exact_for_int_probe(hi_v)
                 if rg_exact && Value.as_i64(lo_v) is .Some(lo_i) && Value.as_i64(hi_v) is .Some(hi_i) {
                     if hi_i >= lo_i && (hi_i.to_u64() - lo_i.to_u64()) <= 4096u64 {

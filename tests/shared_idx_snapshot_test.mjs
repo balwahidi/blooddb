@@ -235,6 +235,54 @@ try {
         await conn.end();
     }
 
+    // ── part 7: outer-qualified range predicates never probe the inner index ──
+    {
+        const conn = await mysql.createConnection(cfg());
+        await conn.query('DROP TABLE IF EXISTS outer_t');
+        await conn.query('CREATE TABLE outer_t (id INT PRIMARY KEY, grp INT)');
+        await conn.query('INSERT INTO outer_t VALUES (1, 3), (2, 99)');
+        await conn.query('DROP TABLE IF EXISTS inner_t');
+        await conn.query('CREATE TABLE inner_t (id INT PRIMARY KEY, grp INT, KEY k_grp (grp))');
+        // 10 inner rows, only 3 with grp in [2,4]
+        const irows = [];
+        for (let i = 1; i <= 10; i++) irows.push([i, i <= 3 ? i + 1 : 50 + i]);
+        await conn.query('INSERT INTO inner_t VALUES ?', [irows]);
+        // the range predicate is on the OUTER column o.grp: for o.grp=3 it is true
+        // for EVERY inner row (count 10); for o.grp=99 false (count 0). A probe of
+        // the inner index would wrongly count 3.
+        const [or] = await conn.query(
+            'SELECT o.id, (SELECT COUNT(*) FROM inner_t x WHERE o.grp BETWEEN 2 AND 4) AS c FROM outer_t o ORDER BY o.id'
+        );
+        if (or.length !== 2 || Number(or[0].c) !== 10 || Number(or[1].c) !== 0) {
+            fail('outer-qualified range probed inner index', or);
+        }
+        // exact review scenario: outer table SAME NAME as inner, inner aliased —
+        // the base-name qualifier binds to the OUTER row and must never probe.
+        await conn.query('CREATE TABLE same_nm (id INT PRIMARY KEY, grp INT, KEY k_grp (grp))');
+        await conn.query('INSERT INTO same_nm VALUES (1, 3), (2, 9)');
+        const [sr] = await conn.query(
+            'SELECT same_nm.id, (SELECT COUNT(*) FROM same_nm AS x WHERE same_nm.grp BETWEEN 2 AND 4) AS c FROM same_nm ORDER BY same_nm.id'
+        );
+        // outer row 1 (grp=3): predicate true for BOTH inner rows -> 2; row 2 (grp=9): false -> 0
+        if (sr.length !== 2 || Number(sr[0].c) !== 2 || Number(sr[1].c) !== 0) {
+            fail('same-name correlated range probed inner index', sr);
+        }
+        // positive control: the INNER alias qualifier must probe correctly —
+        // x.grp BETWEEN 2 AND 4 matches exactly the one inner row with grp=3
+        // regardless of the outer row.
+        const [pr] = await conn.query(
+            'SELECT same_nm.id, (SELECT COUNT(*) FROM same_nm AS x WHERE x.grp BETWEEN 2 AND 4) AS c FROM same_nm ORDER BY same_nm.id'
+        );
+        if (pr.length !== 2 || Number(pr[0].c) !== 1 || Number(pr[1].c) !== 1) {
+            fail('inner-alias-qualified range probe wrong', pr);
+        }
+        await conn.query('DROP TABLE same_nm');
+        ok('correlated outer-qualified range predicates never probe the inner index');
+        await conn.query('DROP TABLE outer_t');
+        await conn.query('DROP TABLE inner_t');
+        await conn.end();
+    }
+
     console.log(`shared-index-snapshot wire test: ${passed} groups passed`);
 } catch (e) {
     console.error('FATAL', e);
