@@ -3432,6 +3432,36 @@ priv fn try_indexed_scan(
     .None
 }
 
+// Like extract_eq_pred, but only accepts equality predicates whose column
+// side is qualified to (or unqualified and resolvable on) the target driving
+// table — never an equality belonging to a later joined table.
+priv fn extract_driving_eq_pred(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value]) -> Option<(str, Value)> needs { std.sys.Clock } {
+    match e {
+        .Binary { op, left, right } => {
+            if op == .Eq {
+                if left is .Col { table: lt, name: ln } {
+                    if col_matches_target_table(lt, tbl_k, alias) && is_const_expr(right) {
+                        let v = eval_expr(eng, sess, right, EvalRow.empty(), params)
+                        return .Some((ln.clone(), v))
+                    }
+                }
+                if right is .Col { table: rt, name: rn } {
+                    if col_matches_target_table(rt, tbl_k, alias) && is_const_expr(left) {
+                        let v = eval_expr(eng, sess, left, EvalRow.empty(), params)
+                        return .Some((rn.clone(), v))
+                    }
+                }
+            }
+            if op == .And {
+                if extract_driving_eq_pred(left, tbl_k, alias, eng, sess, params) is .Some(p) { return .Some(p) }
+                return extract_driving_eq_pred(right, tbl_k, alias, eng, sess, params)
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
 priv fn extract_eq_pred(e: Expr, eng: Engine, sess: Session, params: [Value]) -> Option<(str, Value)> needs { std.sys.Clock } {
     match e {
         .Binary { op, left, right } => {
@@ -7949,6 +7979,265 @@ priv fn fold_set_operands(
     acc
 }
 
+// Key spec for an indexed right-side join probe.
+priv struct JoinProbeKey {
+    rcol: str,
+    const_key: Option<Value>,
+    left_key: Option<Expr>,
+}
+
+// Extract a probe key spec from the ON conjuncts: `right.col = const` or
+// `right.col = left.qualified_col`. Qualified columns only for the cross-side
+// form — unqualified ownership is ambiguous across merged rows.
+
+// True when the expression references the target table (qualified or unqualified
+// column), or contains anything unsafe to evaluate per probe row (subqueries,
+// side-effecting or non-deterministic calls). Used to decide whether the non-key
+// side of a join equality can be evaluated per left row as an index probe key.
+priv fn probe_key_expr_unsafe(e: Expr, tbl_k: str, alias: str) -> bool {
+    match e {
+        .Subquery(_) | .Exists { .. } | .MatchAgainst { .. } | .AssignVar { .. } | .InSubquery { .. } => true,
+        .Col { table, .. } => {
+            // unqualified columns are unsafe: they may belong to the right table,
+            // where the left-row-only probe context cannot resolve them
+            if table.is_empty() { return true }
+            col_matches_target_table(table, tbl_k, alias)
+        }
+        .Lit(_) | .Placeholder(_) | .UserVar(_) | .SysVar(_) | .DefaultVal | .ValuesCol(_) | .Star { .. } => false,
+        .Unary { expr, .. } | .IsNull { expr, .. } | .Cast { expr, .. } | .Interval { expr, .. } => probe_key_expr_unsafe(expr, tbl_k, alias),
+        .Binary { left, right, .. } => probe_key_expr_unsafe(left, tbl_k, alias) || probe_key_expr_unsafe(right, tbl_k, alias),
+        .Between { expr, lo, hi, .. } => probe_key_expr_unsafe(expr, tbl_k, alias) || probe_key_expr_unsafe(lo, tbl_k, alias) || probe_key_expr_unsafe(hi, tbl_k, alias),
+        .InList { expr, list, .. } => {
+            if probe_key_expr_unsafe(expr, tbl_k, alias) { return true }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if probe_key_expr_unsafe(list[i], tbl_k, alias) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Like { expr, pattern, .. } => probe_key_expr_unsafe(expr, tbl_k, alias) || probe_key_expr_unsafe(pattern, tbl_k, alias),
+        .Func { name, args, .. } => {
+            let fnl = ascii_to_lower(name)
+            if fnl == "rand" || fnl == "uuid" || fnl == "uuid_short" || fnl == "get_lock" || fnl == "release_lock" || fnl == "is_free_lock" || fnl == "is_used_lock" || fnl == "now" || fnl == "curdate" || fnl == "curtime" || fnl == "sysdate" || fnl == "unix_timestamp" { return true }
+            let i: u64 = 0u64
+            while i < args.len() {
+                if probe_key_expr_unsafe(args[i], tbl_k, alias) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(oe) && probe_key_expr_unsafe(oe, tbl_k, alias) { return true }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if probe_key_expr_unsafe(branches[i].cond, tbl_k, alias) { return true }
+                if probe_key_expr_unsafe(branches[i].then_expr, tbl_k, alias) { return true }
+                i = i + 1u64
+            }
+            if else_expr is .Some(ee) && probe_key_expr_unsafe(ee, tbl_k, alias) { return true }
+            false
+        }
+    }
+}
+
+priv fn extract_join_probe_key(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value]) -> Option<JoinProbeKey> needs { std.sys.Clock } {
+    match e {
+        .Binary { op, left, right } => {
+            if op == .Eq {
+                if left is .Col { table: lt, name: ln } {
+                    if col_matches_target_table(lt, tbl_k, alias) {
+                        if is_const_expr(right) {
+                            let v = eval_expr(eng, sess, right, EvalRow.empty(), params)
+                            return .Some(JoinProbeKey { rcol: ln.clone(), const_key: .Some(v), left_key: .None })
+                        }
+                        if right is .Col { table: rt2, .. } {
+                            if !rt2.is_empty() && !col_matches_target_table(rt2, tbl_k, alias) {
+                                return .Some(JoinProbeKey { rcol: ln.clone(), const_key: .None, left_key: .Some(right.clone()) })
+                            }
+                        } else if !is_const_expr(right) && !probe_key_expr_unsafe(right, tbl_k, alias) {
+                            return .Some(JoinProbeKey { rcol: ln.clone(), const_key: .None, left_key: .Some(right.clone()) })
+                        }
+                    }
+                }
+                if right is .Col { table: rt, name: rn } {
+                    if col_matches_target_table(rt, tbl_k, alias) {
+                        if is_const_expr(left) {
+                            let v = eval_expr(eng, sess, left, EvalRow.empty(), params)
+                            return .Some(JoinProbeKey { rcol: rn.clone(), const_key: .Some(v), left_key: .None })
+                        }
+                        if left is .Col { table: lt2, .. } {
+                            if !lt2.is_empty() && !col_matches_target_table(lt2, tbl_k, alias) {
+                                return .Some(JoinProbeKey { rcol: rn.clone(), const_key: .None, left_key: .Some(left.clone()) })
+                            }
+                        } else if !is_const_expr(left) && !probe_key_expr_unsafe(left, tbl_k, alias) {
+                            return .Some(JoinProbeKey { rcol: rn.clone(), const_key: .None, left_key: .Some(left.clone()) })
+                        }
+                    }
+                }
+            }
+            if op == .And {
+                if extract_join_probe_key(left, tbl_k, alias, eng, sess, params) is .Some(k) { return .Some(k) }
+                return extract_join_probe_key(right, tbl_k, alias, eng, sess, params)
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+// Probe the right base table's index once for one key value and return the
+// candidate rows as joined rows (empty when nothing matches or the index
+// cannot serve the probe).
+priv fn probe_right_index(
+    eng: Engine,
+    sess: Session,
+    db_k: str,
+    tbl_k: str,
+    eff_alias: str,
+    rcol: str,
+    keyv: Value,
+    outer_row: EvalRow,
+    params: [Value],
+) -> Option<ShapedRows> needs { std.sys.Clock } {
+    let pushed = Expr.Binary { op: .Eq, left: Expr.Col { table: "", name: rcol.clone() }, right: Expr.Lit(keyv.clone()) }
+    if try_indexed_scan(eng, sess, db_k, tbl_k, .Some(pushed), params) is .Some((tcols, lrows)) {
+        return .Some(build_joined_from_live(db_k, tbl_k, eff_alias, tcols, lrows, outer_row))
+    }
+    .None
+}
+
+// Indexed nested-loop join: when the right side of an INNER/LEFT join is a
+// base table with an indexed equi-key and the left input is small, probe the
+// right table's index per distinct key instead of full-scanning it. The full
+// ON expression is still evaluated per candidate pair, so residual conjuncts,
+// NULL-key semantics and LEFT-JOIN padding stay exact.
+priv fn try_indexed_join_probe(
+    eng: Engine,
+    mut sess: Session,
+    left: [JoinedRow],
+    right_factor: TableFactor,
+    kind: JoinKind,
+    on_opt: Option<Expr>,
+    cte_map: Map<str, (Vec<ResultCol>, Vec<Vec<Value>>)>,
+    outer_row: EvalRow,
+    params: [Value],
+) -> Option<ShapedRows> needs { std.sys.Clock } {
+    if kind != .Inner && kind != .Left { return .None }
+    if on_opt is .None { return .None }
+    if left.len() == 0u64 || left.len() > 64u64 { return .None }
+    if !(right_factor is .Base { .. }) { return .None }
+    let out: Vec<JoinedRow> = []
+    if right_factor is .Base { db, name, alias } {
+        let db_k = resolve_db(db, sess)
+        let tbl_k = ascii_to_lower(name)
+        if db_k == "information_schema" || cte_map.contains(tbl_k) { return .None }
+        let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
+        if on_opt is .Some(on_expr) {
+            if extract_join_probe_key(on_expr, tbl_k, eff_alias, eng, sess, params) is .Some(spec) {
+                // the key column must exist on the right schema
+                let rci: u64 = 18446744073709551615u64
+                if eng.dbs.get_view(db_k) is .Some(d) {
+                    if d.tables.get_view(tbl_k) is .Some(t) {
+                        if t.col_index(spec.rcol.clone()) is .Some(cix) { rci = cix }
+                    }
+                }
+                if rci == 18446744073709551615u64 { return .None }
+                // constant keys probe once for the whole join
+                let const_probe_done = false
+                let const_rows: Vec<JoinedRow> = []
+                let rshape_names: Vec<str> = []
+                let rshape_quals: Vec<str> = []
+                if spec.const_key is .Some(ckv) {
+                    if Value.is_null(ckv) {
+                        const_probe_done = true
+                    } else {
+                        if probe_right_index(eng, sess, db_k.clone(), tbl_k.clone(), eff_alias.clone(), spec.rcol.clone(), ckv, outer_row, params) is .Some(sh) {
+                            rshape_names = sh.col_names.clone()
+                            rshape_quals = sh.col_quals.clone()
+                            const_rows = sh.rows.clone()
+                            const_probe_done = true
+                        } else {
+                            return .None
+                        }
+                    }
+                }
+                // schema shape for padding/headers when no rows probed yet
+                if rshape_names.len() == 0u64 {
+                    if eng.dbs.get_view(db_k) is .Some(d) {
+                        if d.tables.get_view(tbl_k) is .Some(t) {
+                            let ci2: u64 = 0u64
+                            while ci2 < t.cols.len() {
+                                let cn = ascii_to_lower(t.cols[ci2].name)
+                                rshape_names.push(cn.clone())
+                                rshape_quals.push("$eff_alias.$cn")
+                                ci2 = ci2 + 1u64
+                            }
+                        }
+                    }
+                }
+                if rshape_names.len() == 0u64 { return .None }
+                let li: u64 = 0u64
+                while li < left.len() {
+                    if (li & 255u64) == 0u64 && eng.is_snapshot_aborted() { return .Some(ShapedRows { rows: [], col_names: [], col_quals: [] }) }
+                    let cands: Vec<JoinedRow> = []
+                    let key_ok = true
+                    if spec.const_key is .Some(_) {
+                        cands = const_rows.clone()
+                    } else if spec.left_key is .Some(lk) {
+                        let kv = eval_expr(eng, sess, lk, left[li].eval_row, params)
+                        if Value.is_null(kv) {
+                            key_ok = false
+                        } else {
+                            if probe_right_index(eng, sess, db_k.clone(), tbl_k.clone(), eff_alias.clone(), spec.rcol.clone(), kv, outer_row, params) is .Some(sh2) {
+                                cands = sh2.rows.clone()
+                            } else {
+                                return .None
+                            }
+                        }
+                    } else {
+                        return .None
+                    }
+                    let matched = false
+                    if key_ok {
+                        let ci3: u64 = 0u64
+                        while ci3 < cands.len() {
+                            let merged = merge_joined_rows(left[li], cands[ci3])
+                            if where_truthy(mut sess, eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                                out.push(move merged)
+                                matched = true
+                            }
+                            ci3 = ci3 + 1u64
+                        }
+                    }
+                    if !matched && kind == .Left {
+                        let pn: Vec<str> = rshape_names.clone()
+                        let pq: Vec<str> = rshape_quals.clone()
+                        let pv: Vec<Value> = []
+                        let pi2: u64 = 0u64
+                        while pi2 < rshape_names.len() {
+                            pv.push(Value.Null)
+                            pi2 = pi2 + 1u64
+                        }
+                        let oi2: u64 = 0u64
+                        while oi2 < outer_row.vals.len() {
+                            pn.push(outer_row.col_names[oi2].clone())
+                            pq.push(outer_row.qual_names[oi2].clone())
+                            pv.push(Value.Null)
+                            oi2 = oi2 + 1u64
+                        }
+                        let pad = JoinedRow { eval_row: EvalRow { col_names: move pn, qual_names: move pq, vals: move pv }, targets: [] }
+                        out.push(merge_joined_rows(left[li], pad))
+                    }
+                    li = li + 1u64
+                }
+                return .Some(ShapedRows { rows: move out, col_names: rshape_names, col_quals: rshape_quals })
+            }
+        }
+    }
+    .None
+}
+
 priv fn run_select_joined_scoped(
     eng: Engine,
     mut sess: Session,
@@ -8024,17 +8313,64 @@ priv fn run_select_joined_scoped(
             }
         }
         if !used_fast {
-            working = eval_table_factor(eng, mut sess, from_tf, cte_map, outer_row, params)
+            // Driving-table WHERE pushdown: with joins present, a qualified (or
+            // driving-resolvable unqualified) `driving_col = const` predicate
+            // narrows the leftmost table through its index BEFORE the join
+            // fan-out. Exactness is preserved because the full WHERE is still
+            // re-evaluated on joined rows afterwards — the probe only needs the
+            // column to genuinely belong to the driving table, which is the
+            // preserved side as long as no RIGHT JOIN follows.
+            let has_right_join = false
+            let rji: u64 = 0u64
+            while rji < sel.joins.len() {
+                if sel.joins[rji].kind == .Right { has_right_join = true; break }
+                rji = rji + 1u64
+            }
+            let drove_fast = false
+            if sel.joins.len() > 0u64 && !has_right_join && outer_row.col_names.len() == 0u64 {
+                if from_tf is .Base { db, name, alias } {
+                    let db_k = resolve_db(db, sess)
+                    let tbl_k = ascii_to_lower(name)
+                    if db_k != "information_schema" && !cte_map.contains(tbl_k) {
+                        if sel.where_expr is .Some(w) {
+                            let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
+                            if extract_driving_eq_pred(w, tbl_k, eff_alias, eng, sess, params) is .Some((pcol, pval)) {
+                                let pushed = Expr.Binary { op: .Eq, left: Expr.Col { table: "", name: pcol.clone() }, right: Expr.Lit(pval.clone()) }
+                                if try_indexed_scan(eng, sess, db_k, tbl_k, .Some(pushed), params) is .Some((tcols, lrows)) {
+                                    working = build_joined_from_live(db_k, tbl_k, eff_alias, tcols, lrows, outer_row)
+                                    drove_fast = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !drove_fast {
+                working = eval_table_factor(eng, mut sess, from_tf, cte_map, outer_row, params)
+            }
             let ji: u64 = 0u64
             while ji < sel.joins.len() {
                 let jc = sel.joins[ji]
-                let right_rows = eval_table_factor(eng, mut sess, jc.right, cte_map, outer_row, params)
-                if pad_empty_outer_join(eng, working, right_rows, jc.kind, jc.on_expr) is .Some(padded) {
-                    working = padded
-                } else {
-                    let (jn, jq) = concat_shape(working.col_names.view_of(), working.col_quals.view_of(), right_rows.col_names.view_of(), right_rows.col_quals.view_of())
-                    let jrows = exec_join(eng, mut sess, working.rows.view_of(), right_rows.rows.view_of(), jc.kind, jc.on_expr, params)
-                    working = ShapedRows { rows: jrows, col_names: move jn, col_quals: move jq }
+                // Indexed right-side probe first: when it applies, the right
+                // table is never full-scanned at all — the index is probed per
+                // distinct join key instead.
+                let probe_done = false
+                if working.rows.len() > 0u64 {
+                    if try_indexed_join_probe(eng, mut sess, working.rows.view_of(), jc.right, jc.kind, jc.on_expr, cte_map, outer_row, params) is .Some(probed) {
+                        let (jn, jq) = concat_shape(working.col_names.view_of(), working.col_quals.view_of(), probed.col_names.view_of(), probed.col_quals.view_of())
+                        working = ShapedRows { rows: probed.rows, col_names: move jn, col_quals: move jq }
+                        probe_done = true
+                    }
+                }
+                if !probe_done {
+                    let right_rows = eval_table_factor(eng, mut sess, jc.right, cte_map, outer_row, params)
+                    if pad_empty_outer_join(eng, working, right_rows, jc.kind, jc.on_expr) is .Some(padded) {
+                        working = padded
+                    } else {
+                        let (jn, jq) = concat_shape(working.col_names.view_of(), working.col_quals.view_of(), right_rows.col_names.view_of(), right_rows.col_quals.view_of())
+                        let jrows = exec_join(eng, mut sess, working.rows.view_of(), right_rows.rows.view_of(), jc.kind, jc.on_expr, params)
+                        working = ShapedRows { rows: jrows, col_names: move jn, col_quals: move jq }
+                    }
                 }
                 ji = ji + 1u64
             }
@@ -11348,6 +11684,46 @@ pub fn try_pin_select_snapshot(
         return .Ok(.None)
     }
 
+    // Decide which tables need their index structures copied into the pin:
+    // copying is O(index entries) per table, so only tables that can serve an
+    // indexed probe (the driving table of a pushed WHERE predicate, or the
+    // right side of an indexed ON lookup) carry them — tables that will be
+    // full-scanned anyway get empty index shells.
+    let idx_wanted: Map<str, bool> = Map.new()
+    {
+        let has_rj = false
+        let rji2: u64 = 0u64
+        while rji2 < sel.joins.len() {
+            if sel.joins[rji2].kind == .Right { has_rj = true; break }
+            rji2 = rji2 + 1u64
+        }
+        if !has_rj && from_tf is .Base { db: fdb, name: fname, alias: falias } {
+            let fdb_k = resolve_db(fdb, sess)
+            let ftbl_k = ascii_to_lower(fname)
+            if sel.where_expr is .Some(w) {
+                let f_eff = if falias.is_empty() { ftbl_k.clone() } else { ascii_to_lower(falias) }
+                if extract_driving_eq_pred(w, ftbl_k, f_eff, eng, sess, params) is .Some(_) {
+                    idx_wanted.insert("${fdb_k}.${ftbl_k}", true)
+                }
+            }
+        }
+        let pj: u64 = 0u64
+        while pj < sel.joins.len() {
+            let jk = sel.joins[pj].kind
+            if (jk == .Inner || jk == .Left) && sel.joins[pj].right is .Base { db: jdb, name: jname, alias: jalias } {
+                if sel.joins[pj].on_expr is .Some(jon) {
+                    let jdb_k = resolve_db(jdb, sess)
+                    let jtbl_k = ascii_to_lower(jname)
+                    let j_eff = if jalias.is_empty() { jtbl_k.clone() } else { ascii_to_lower(jalias) }
+                    if extract_join_probe_key(jon, jtbl_k, j_eff, eng, sess, params) is .Some(_) {
+                        idx_wanted.insert("${jdb_k}.${jtbl_k}", true)
+                    }
+                }
+            }
+            pj = pj + 1u64
+        }
+    }
+
     // Verify all referenced tables exist as real tables (not views) before pinning
     let vi: u64 = 0u64
     while vi < tbls.len() {
@@ -11371,6 +11747,10 @@ pub fn try_pin_select_snapshot(
         let t_col_map: Map<str, u64> = Map.new()
         let t_live: u64 = 0u64
         let t_auto: i64 = 1
+        let t_pk_col: Option<u64> = .None
+        let t_pk_idx: Map<i64, u64> = Map.new()
+        let t_idxs: Vec<TableIndex> = []
+        let t_ft: Vec<FulltextIndex> = []
         if eng.dbs.get_view(db_k) is .Some(d) {
             if d.tables.get_view(tbl_k) is .Some(t) {
                 ptid = t.page_table_id
@@ -11379,6 +11759,12 @@ pub fn try_pin_select_snapshot(
                 t_col_map = t.col_map.clone()
                 t_live = t.live_count
                 t_auto = t.auto_inc
+                if idx_wanted.lookup("${db_k}.${tbl_k}") is .Some(_) {
+                    t_pk_col = t.pk_int_col.clone()
+                    t_pk_idx = t.pk_int_idx.clone()
+                    t_idxs = t.indexes.clone()
+                    t_ft = t.fulltext.clone()
+                }
             }
         }
         match eng.page_store.pin_table(ptid, now_ns, "select_ro") {
@@ -11399,10 +11785,10 @@ pub fn try_pin_select_snapshot(
                         free_slots: [],
                         live_count: t_live,
                         auto_inc: t_auto,
-                        pk_int_col: .None,
-                        pk_int_idx: Map.new(),
-                        indexes: [],
-                        fulltext: [],
+                        pk_int_col: t_pk_col.clone(),
+                        pk_int_idx: t_pk_idx.clone(),
+                        indexes: t_idxs.clone(),
+                        fulltext: t_ft.clone(),
                         foreign_keys: [],
                         checks: [],
                     }
@@ -11585,6 +11971,73 @@ test "empty wildcard select keeps exact column metadata" {
         // Scalar select still fine afterwards (same session, no desync)
         let r8 = execute_sql(mut eng, mut sess, "SELECT 42", [])
         assert r8 is .Rows { rows, .. } && rows.len() == 1u64 && rows[0][0] == .Int(42)
+    }
+}
+
+
+
+
+test "restart reload keeps index lookups" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_restart", true)
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE t", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE t", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE parent (id INT PRIMARY KEY AUTO_INCREMENT, b_id INT, KEY(b_id))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO parent VALUES (1,1),(2,2),(7,8)", []) is .Ok { .. }
+        eng.release()
+        // fresh engine on same dir simulates server restart
+        let eng2 = Engine.new("/memdb_restart", true)
+        defer eng2.release()
+        let _rec = recover_from_wal(mut eng2)
+        let sess2 = Session.new(2u64, "")
+        assert execute_sql(mut eng2, mut sess2, "USE t", []) is .Ok { .. }
+        if eng2.dbs.get_view("t") is .Some(dd) {
+            if dd.tables.get_view("parent") is .Some(tt) {
+                assert tt.pk_int_col is .Some(_)
+                assert tt.pk_int_idx.len() == 3u64
+                assert tt.indexes.len() > 0u64
+                assert tt.cols.len() == 2u64
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+
+test "driving pushdown and probe fire" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_push", true)
+        defer eng.release()
+        let sess = Session.new(1u64, "")
+        assert execute_sql(mut eng, mut sess, "CREATE DATABASE t", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "USE t", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE parent (id INT PRIMARY KEY, name VARCHAR(20))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "CREATE TABLE child (id INT PRIMARY KEY, parent_id INT, KEY(parent_id))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO parent VALUES (1,'a'),(2,'b')", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sess, "INSERT INTO child VALUES (1,1),(2,1),(3,2)", []) is .Ok { .. }
+        // direct: synthesized pushed expr hits the index
+        let pushed = Expr.Binary { op: .Eq, left: Expr.Col { table: "", name: "id" }, right: Expr.Lit(Value.Int(1)) }
+        assert try_indexed_scan(eng, sess, "t", "parent", .Some(pushed), []) is .Some(_)
+        // extraction on a parsed where clause
+        let stmt = parse_sql("SELECT a.*, c.id FROM parent a JOIN child c ON c.parent_id = a.id WHERE a.id = 1")?
+        if stmt is .Select(s) {
+            if s.where_expr is .Some(w) {
+                assert extract_driving_eq_pred(w, "parent", "a", eng, sess, []) is .Some(_)
+            } else {
+                assert false
+            }
+            if s.joins[0].on_expr is .Some(jon) {
+                assert extract_join_probe_key(jon, "child", "c", eng, sess, []) is .Some(_)
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
     }
 }
 
