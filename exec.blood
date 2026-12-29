@@ -3251,7 +3251,9 @@ priv fn extract_eq_pred(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Sess
 priv fn col_matches_target_table(col_tbl: str, tbl_k: str, alias: str) -> bool {
     if col_tbl.is_empty() { return true }
     let low = ascii_to_lower(col_tbl)
-    low == tbl_k || (!alias.is_empty() && low == alias)
+    // the alias arrives as written (mixed case) from some call sites —
+    // normalize both sides so AS O / AS o qualify identically
+    low == tbl_k || (!alias.is_empty() && low == ascii_to_lower(alias))
 }
 
 priv fn extract_range_pred(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value]) -> Option<(str, Value, Value)> needs { std.sys.Clock } {
