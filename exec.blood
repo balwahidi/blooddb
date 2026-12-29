@@ -3196,6 +3196,75 @@ priv fn snap_has_single_col_index(eng: Engine, t: Table, ci: u64) -> bool {
     false
 }
 
+priv fn snap_has_unique_single_col_index(eng: Engine, t: Table, ci: u64) -> bool {
+    // unique-variant of snap_has_single_col_index for the ordered-limit
+    // planner: resolve index kind through the frozen bundle on pinned shells.
+    let si: u64 = 0u64
+    while si < eng.snap_idx_shares.len_linear() {
+        if eng.snap_idx_shares.view_linear()[si].ptid == t.page_table_id {
+            let h = eng.snap_idx_shares.view_linear()[si].snap
+            return std.sync.Shared.with(h) { sn =>
+                let found = false
+                let ii: u64 = 0u64
+                while ii < sn.indexes.len() {
+                    if sn.indexes[ii].col_idxs.len() == 1u64 && sn.indexes[ii].col_idxs[0] == ci {
+                        if sn.indexes[ii].def.kind is .Unique { found = true }
+                        break
+                    }
+                    ii = ii + 1u64
+                }
+                found
+            }
+        }
+        si = si + 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < t.indexes.len() {
+        if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci {
+            if t.indexes[ii].def.kind is .Unique { return true }
+        }
+        ii = ii + 1u64
+    }
+    false
+}
+
+// Walk a WHERE tree for constant operands that evaluate to a decimal overflow
+// sentinel. An overflowing sibling predicate must never be masked by an index
+// probe on a different range: when one exists, indexed scans decline so the
+// full WHERE evaluation surfaces error 1690 per ordinary row filtering.
+priv fn const_overflow_scan(e: Expr, eng: Engine, sess: Session, params: [Value]) -> bool needs { std.sys.Clock } {
+    if is_const_expr(e.clone()) {
+        let v = eval_expr(eng, sess, e.clone(), EvalRow.empty(), params)
+        if v is .Dec(d) && Decimal.is_overflow(d) { return true }
+        return false
+    }
+    match e {
+        .Binary { left, right, .. } => {
+            const_overflow_scan(left.clone(), eng, sess, params) || const_overflow_scan(right.clone(), eng, sess, params)
+        }
+        .Between { expr, lo, hi, .. } => {
+            const_overflow_scan(expr.clone(), eng, sess, params)
+                || const_overflow_scan(lo.clone(), eng, sess, params)
+                || const_overflow_scan(hi.clone(), eng, sess, params)
+        }
+        .Unary { expr, .. } => const_overflow_scan(expr.clone(), eng, sess, params),
+        .IsNull { expr, .. } => const_overflow_scan(expr.clone(), eng, sess, params),
+        .Like { expr, pattern, .. } => {
+            const_overflow_scan(expr.clone(), eng, sess, params) || const_overflow_scan(pattern.clone(), eng, sess, params)
+        }
+        .InList { expr, list, .. } => {
+            if const_overflow_scan(expr.clone(), eng, sess, params) { return true }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if const_overflow_scan(list[i].clone(), eng, sess, params) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 priv fn try_indexed_scan(
     eng: Engine,
     sess: Session,
@@ -3269,6 +3338,7 @@ priv fn try_indexed_scan(
                 }
             }
         }
+        if const_overflow_scan(w.clone(), eng, sess, params) { return .None }
         if extract_range_pred(w, tbl_k, alias, eng, sess, params) is .Some((col_name, lo_val, hi_val)) {
             // DOUBLE bounds must be finite, integral, and inside 2^53 — i64
             // truncation of fractional or lossy-range floats can exclude keys
@@ -5104,16 +5174,7 @@ priv fn try_fast_topk_select(
                                     // match far more rows than a bounded top-k
                                     // read, so keep top-k for those.
                                     let pk_tr = t.pk_int_col is .Some(pk_c2) && pk_c2 == ci_tr
-                                    let idx_tr = false
-                                    if !pk_tr {
-                                        let yi: u64 = 0u64
-                                        while yi < t.indexes.len() {
-                                            if t.indexes[yi].col_idxs.len() == 1u64 && t.indexes[yi].col_idxs[0] == ci_tr {
-                                                if t.indexes[yi].def.kind is .Unique { idx_tr = true; break }
-                                            }
-                                            yi = yi + 1u64
-                                        }
-                                    }
+                                    let idx_tr = if pk_tr { false } else { snap_has_unique_single_col_index(eng, t, ci_tr) }
                                     if pk_tr || idx_tr { return .None }
                                 }
                             }
@@ -7105,13 +7166,10 @@ priv fn try_fast_group_select(
                         }
                         if is_int_col {
                             if t.pk_int_col is .Some(pk_ci) && pk_ci == ci_idx { return .None }
-                            let ix: u64 = 0u64
-                            while ix < t.indexes.len() {
-                                if t.indexes[ix].col_idxs.len() >= 1u64 && t.indexes[ix].col_idxs[0] == ci_idx {
-                                    return .None
-                                }
-                                ix = ix + 1u64
-                            }
+                            // defer only when the scan can actually probe: single-column
+                            // secondary indexes, resolved through the frozen bundle on
+                            // pinned shells (t.indexes is empty there)
+                            if snap_has_single_col_index(eng, t, ci_idx) { return .None }
                         }
                     }
                 }

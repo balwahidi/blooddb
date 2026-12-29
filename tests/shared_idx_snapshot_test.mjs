@@ -306,6 +306,51 @@ try {
         await conn.end();
     }
 
+    // ── part 9: an overflowing sibling range is never masked by a valid probe ──
+    {
+        const conn = await mysql.createConnection(cfg());
+        await conn.query('DROP TABLE IF EXISTS mask_t');
+        await conn.query('CREATE TABLE mask_t (id INT PRIMARY KEY, grp INT, KEY k_grp (grp))');
+        await conn.query('INSERT INTO mask_t VALUES (1, 3), (2, 9)');
+        for (const [label, sql] of [
+            ['sibling first', 'SELECT COUNT(*) AS c FROM mask_t WHERE (grp >= 0 AND grp <= 9223372036854775808) AND grp BETWEEN 2 AND 3'],
+            ['sibling last', 'SELECT COUNT(*) AS c FROM mask_t WHERE grp BETWEEN 2 AND 3 AND (grp >= 0 AND grp <= 9223372036854775808)'],
+        ]) {
+            let errno = 0;
+            try { await conn.query(sql); } catch (e) { errno = e.errno; }
+            if (errno !== 1690) fail('overflowing sibling must surface 1690 (' + label + ')', errno);
+        }
+        const [ctl] = await conn.query('SELECT COUNT(*) AS c FROM mask_t WHERE (grp >= 0 AND grp <= 100) AND grp BETWEEN 2 AND 3');
+        if (Number(ctl[0].c) !== 1) fail('non-overflow control wrong', ctl);
+        ok('overflowing sibling range predicates never mask error 1690 behind an index probe');
+        await conn.query('DROP TABLE mask_t');
+        await conn.end();
+    }
+
+    // ── part 10: pinned aggregate/top-k planners defer selective secondary ranges correctly ──
+    {
+        const conn = await mysql.createConnection(cfg());
+        await conn.query('DROP TABLE IF EXISTS plan_t');
+        await conn.query('CREATE TABLE plan_t (id INT PRIMARY KEY, uval INT, grp INT, UNIQUE KEY k_uval (uval), KEY k_grp (grp))');
+        const prows = [];
+        for (let i = 1; i <= 2000; i++) prows.push([i, i * 7, i % 10]);
+        await conn.query('INSERT INTO plan_t VALUES ?', [prows]);
+        // aggregate over a narrow secondary range nested in a pinning outer query:
+        // grp 2..4 -> 600 rows regardless of which plan executes it
+        const [ag] = await conn.query(
+            'SELECT (SELECT COUNT(*) FROM plan_t x WHERE x.grp BETWEEN 2 AND 4) AS c, COUNT(*) AS outer_c FROM plan_t GROUP BY grp ORDER BY grp LIMIT 1'
+        );
+        if (Number(ag[0].c) !== 600) fail('pinned aggregate range count wrong', ag);
+        // ordered-limit over a narrow UNIQUE secondary range: exact row set
+        const [ul] = await conn.query(
+            'SELECT id FROM plan_t WHERE uval BETWEEN 700 AND 770 ORDER BY uval LIMIT 3'
+        );
+        if (ul.length !== 3 || Number(ul[0].id) !== 100) fail('unique secondary range ordered-limit wrong', ul);
+        ok('pinned planners serve selective secondary ranges with correct results');
+        await conn.query('DROP TABLE plan_t');
+        await conn.end();
+    }
+
     console.log(`shared-index-snapshot wire test: ${passed} groups passed`);
 } catch (e) {
     console.error('FATAL', e);
