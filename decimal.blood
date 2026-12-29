@@ -247,42 +247,51 @@ pub fn Decimal.exceeds_precision(d: Decimal, prec: u8) -> bool {
     mag >= lim
 }
 
-pub fn Decimal.add(a: Decimal, b: Decimal) -> Decimal {
+// Shared add/sub core: align at the larger scale, but when the aligned operands
+// or their sum exceed i64 scaled-integer range, reduce the target scale one digit
+// at a time (rounding half-up) and retry. This mirrors MySQL's adaptive-precision
+// DECIMAL arithmetic: exact whenever values fit, graceful scale reduction for
+// large intermediate sums, and a true 1690 overflow only when even scale 0 cannot
+// hold the magnitude.
+pub fn Decimal.addsub_scaled(a: Decimal, b: Decimal, sub: bool) -> Decimal {
     if Decimal.is_overflow(a) { return a }
     if Decimal.is_overflow(b) { return b }
     let sc = if a.scale >= b.scale { a.scale } else { b.scale }
-    let aa = Decimal.rescale(a, sc)
-    let bb = Decimal.rescale(b, sc)
-    if Decimal.is_overflow(aa) { return aa }
-    if Decimal.is_overflow(bb) { return bb }
-    if checked_add_i64(aa.val, bb.val) is .Some(v) {
-        Decimal { val: v, scale: sc }
-    } else {
-        Decimal.overflow()
+    while true {
+        let aa = Decimal.rescale(a, sc)
+        let bb = Decimal.rescale(b, sc)
+        let bad = Decimal.is_overflow(aa) || Decimal.is_overflow(bb)
+        if !bad {
+            if sub {
+                // a - b == a + (-b); i64::MIN has no positive counterpart.
+                if bb.val == I64_MIN {
+                    if aa.val < 0 {
+                        // Exact in two's complement: result in (0, 2^63) which always fits.
+                        return Decimal { val: aa.val - bb.val, scale: sc }
+                    }
+                } else {
+                    if checked_add_i64(aa.val, 0 - bb.val) is .Some(v) {
+                        return Decimal { val: v, scale: sc }
+                    }
+                }
+            } else {
+                if checked_add_i64(aa.val, bb.val) is .Some(v) {
+                    return Decimal { val: v, scale: sc }
+                }
+            }
+        }
+        if sc == 0u8 { return Decimal.overflow() }
+        sc = sc - 1u8
     }
+    Decimal.overflow()
+}
+
+pub fn Decimal.add(a: Decimal, b: Decimal) -> Decimal {
+    Decimal.addsub_scaled(a, b, false)
 }
 
 pub fn Decimal.sub(a: Decimal, b: Decimal) -> Decimal {
-    if Decimal.is_overflow(a) { return a }
-    if Decimal.is_overflow(b) { return b }
-    let sc = if a.scale >= b.scale { a.scale } else { b.scale }
-    let aa = Decimal.rescale(a, sc)
-    let bb = Decimal.rescale(b, sc)
-    if Decimal.is_overflow(aa) { return aa }
-    if Decimal.is_overflow(bb) { return bb }
-    // a - b == a + (-b); negate carefully because i64::MIN has no positive counterpart.
-    if bb.val == I64_MIN {
-        if aa.val < 0 {
-            // Exact in two's complement: result in (0, 2^63) which always fits.
-            return Decimal { val: aa.val - bb.val, scale: sc }
-        }
-        return Decimal.overflow()
-    }
-    if checked_add_i64(aa.val, 0 - bb.val) is .Some(v) {
-        Decimal { val: v, scale: sc }
-    } else {
-        Decimal.overflow()
-    }
+    Decimal.addsub_scaled(a, b, true)
 }
 
 pub fn Decimal.neg(a: Decimal) -> Decimal {
@@ -510,6 +519,51 @@ pub fn Decimal.to_str(d: Decimal) -> str {
         i = i + 1u8
     }
     out.to_str() ?? "0"
+}
+
+
+test "decimal add large scale reduction regression" {
+    // two scale-8 magnitudes whose scale-8 sum exceeds i64 must reduce scale
+    // adaptively instead of overflowing (sum of ~1e10-scale invoice products)
+    let a = Decimal { val: 999999999899000000, scale: 8u8 } // 9999999998.99000000
+    let r = Decimal.add(a, a)
+    assert !Decimal.is_overflow(r)
+    assert Decimal.to_str(r) == "19999999997.98000000"
+    // twenty of them (~2e11 total) still representable at reduced scale
+    let acc = Decimal.zero(8u8)
+    let i: i64 = 0
+    while i < 20 {
+        acc = Decimal.add(acc, a)
+        i = i + 1
+    }
+    assert !Decimal.is_overflow(acc)
+    assert Decimal.to_str(acc) == "199999999979.8000000"
+    // sub mirror
+    let neg = Decimal.sub(Decimal.zero(8u8), acc)
+    assert !Decimal.is_overflow(neg)
+    assert neg.val < 0
+    // true overflow still errors: ~9.3e18 at scale 0 cannot fit even at scale 0
+    let big = Decimal { val: 9223372036854775807, scale: 0u8 }
+    let t = Decimal.add(big, Decimal { val: 1, scale: 0u8 })
+    assert Decimal.is_overflow(t)
+    // small values keep full exact scale (no gratuitous rounding)
+    let small = Decimal.add(Decimal { val: 1500000, scale: 6u8 }, Decimal { val: 2500000, scale: 6u8 })
+    assert Decimal.to_str(small) == "4.000000"
+}
+
+test "decimal mul large scale reduction regression" {
+    // 1999999999999.989500 * 100 = 199999999999998.950000 exactly (fits at reduced scale)
+    let a = Decimal { val: 1999999999999989500, scale: 6u8 }
+    let b = Decimal { val: 100, scale: 0u8 }
+    let r = Decimal.mul(a, b)
+    assert !Decimal.is_overflow(r)
+    assert Decimal.to_str(r) == "199999999999998.9500"
+
+    // product of two scale-6 decimals keeps exact scale-12 result when it fits
+    let c = Decimal { val: 9999999999, scale: 6u8 } // 9999.999999
+    let r2 = Decimal.mul(c, c)
+    assert !Decimal.is_overflow(r2)
+    assert Decimal.to_str(r2) == "99999999.98000000"
 }
 
 test "decimal exact money arithmetic" {

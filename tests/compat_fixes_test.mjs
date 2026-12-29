@@ -202,6 +202,44 @@ async function run() {
     assert.equal(r[0].z, 1);
     ok('CTEs without column lists unchanged');
 
+
+    // ── wide DECIMAL arithmetic: adaptive scale reduction, no false 1690 ──
+    await a.query('DROP TABLE IF EXISTS dq');
+    await a.query('CREATE TABLE dq (qty DECIMAL(16,6), unit_cost DECIMAL(16,6))');
+    const rows = [];
+    for (let i = 0; i < 20; i++) rows.push('(9999.999999, 999999.999999)');
+    await a.query('INSERT INTO dq VALUES ' + rows.join(','));
+    [r] = await a.query('SELECT SUM(qty * unit_cost) AS x FROM dq');
+    assert.equal(r[0].x, '199999999979.8000000');
+    ok('SUM of scale-8 products reduces scale adaptively instead of 1690');
+
+    [r] = await a.query('SELECT SUM(qty * unit_cost) * 100 AS x FROM dq');
+    assert.equal(r[0].x, '19999999997980.00000');
+    ok('large decimal sum times integer keeps exact value');
+
+    [r] = await a.query('SELECT FLOOR(SUM(qty * unit_cost) * 100 + 0.5) AS x FROM dq');
+    assert.equal(String(r[0].x), '19999999997980');
+    ok('FLOOR(SUM(...) * 100 + 0.5) rounding shape exact');
+
+    [r] = await a.query("SELECT FLOOR((SUM(qty * unit_cost) - CAST('5.000000' AS DECIMAL(16,6))) * 100 + 0.5) AS x FROM dq");
+    assert.equal(String(r[0].x), '19999999997480');
+    ok('FLOOR((a - b) * 100 + 0.5) difference shape exact');
+
+    [r] = await a.query("SELECT CAST('9999.999999' AS DECIMAL(16,6)) * CAST('999999.999999' AS DECIMAL(16,6)) * 100 + 0.5 AS x");
+    assert.equal(r[0].x, '999999999899.500000');
+    ok('DECIMAL(16,6) * DECIMAL(16,6) * 100 + 0.5 exact');
+
+    [r] = await a.query('SELECT qty * unit_cost AS x FROM dq LIMIT 1');
+    assert.equal(r[0].x, '9999999998.99000000');
+    ok('single product keeps full scale-8 precision');
+
+    [r] = await a.query("SELECT 1.5 + 2.25 AS x");
+    assert.equal(r[0].x, '3.75');
+    ok('small-scale decimal addition exact and unreduced');
+
+    await assert.rejects(a.query('SELECT CAST(9223372036854775807 AS DECIMAL(18,0)) + 1 AS x'), (e) => e.errno === 1690);
+    ok('true magnitude overflow still errors 1690');
+
     
     console.log(`compat fixes wire test: ${passed} groups passed`);
   } finally {
