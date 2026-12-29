@@ -150,6 +150,29 @@ function check(label, cond, extra) {
       JSON.stringify(pad)
     );
 
+    // 6g. RIGHT JOIN USING: unmatched right rows keep their key in the shared column
+    await c.query("CREATE TABLE rt1 (code VARCHAR(20), v1 INT)");
+    await c.query("CREATE TABLE rt2 (code VARCHAR(20), v2 INT)");
+    await c.query("INSERT INTO rt1 VALUES ('x',1)");
+    await c.query("INSERT INTO rt2 VALUES ('x',10),('w',20)");
+    const [r6g] = await c.query(`SELECT code, rt1.v1, rt2.v2 FROM rt1 RIGHT JOIN rt2 USING (code) ORDER BY rt2.v2`);
+    check(
+      "RIGHT JOIN USING coalesces key for unmatched rows",
+      r6g.length === 2 && r6g[0].code === "x" && r6g[1].code === "w" && r6g[1].v1 === null,
+      JSON.stringify(r6g.map((r) => [r.code, r.v1, r.v2]))
+    );
+
+    // 6h. LEFT JOIN USING with empty right side keeps all left rows padded with correct width
+    await c.query("CREATE TABLE em1 (code VARCHAR(20), v1 INT)");
+    await c.query("CREATE TABLE em2 (code VARCHAR(20), v2 INT)");
+    await c.query("INSERT INTO em1 VALUES ('x',1),('y',2)");
+    const [r6h] = await c.query(`SELECT em1.v1, em2.v2 FROM em1 LEFT JOIN em2 USING (code) ORDER BY em1.v1`);
+    check(
+      "LEFT JOIN USING empty right null-pads",
+      r6h.length === 2 && r6h[0].v2 === null && r6h[1].v2 === null,
+      JSON.stringify(r6h)
+    );
+
     // 7. residual non-equi ON conjunct still applied on hash path
     const [r7] = await c.query(
       `SELECT p.id, COALESCE(agg.s,0) AS s FROM p LEFT JOIN (SELECT pid, SUM(q*pr) AS s FROM ch GROUP BY pid) agg ON p.id = agg.pid AND agg.s > 10.5 ORDER BY p.id`
