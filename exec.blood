@@ -9703,6 +9703,22 @@ priv fn expr_to_sql(e: Expr) -> str {
         .Func { name, args, .. } => {
             if name == "__CONVERT_USING" && args.len() >= 2u64 {
                 if args[0] is .Lit(cs_lit) {
+                    // the outer conversion already establishes the charset context,
+                    // so a directly nested CHAR() renders bare rather than picking
+                    // up its own convert wrapper (MariaDB renders
+                    // CONVERT(CHAR(9) USING latin1) as convert(char(9) using latin1))
+                    if args[1] is .Func { name: inner_name, args: inner_args, .. } {
+                        if ascii_to_lower(inner_name) == "char" {
+                            let inner_parts = ""
+                            let ii: u64 = 0u64
+                            while ii < inner_args.len() {
+                                if ii > 0u64 { inner_parts = "${inner_parts}," }
+                                inner_parts = "${inner_parts}${expr_to_sql(inner_args[ii].clone())}"
+                                ii = ii + 1u64
+                            }
+                            return "convert(char(${inner_parts}) using ${Value.to_text(cs_lit)})"
+                        }
+                    }
                     return "convert(${expr_to_sql(args[1].clone())} using ${Value.to_text(cs_lit)})"
                 }
             }

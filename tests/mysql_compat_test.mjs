@@ -380,6 +380,13 @@ const [chcols] = await conn.query("SELECT COLUMN_NAME, GENERATION_EXPRESSION ge 
 const chx = {}; for (const r of chcols) chx[r.COLUMN_NAME] = r;
 chk('bare char(9) normalizes to convert form', chx.tab_gen.ge === 'convert(char(9) using utf8mb4)', chx.tab_gen);
 chk('multi-arg char normalizes to convert form', chx.multi_gen.ge === 'convert(char(65,66) using utf8mb4)', chx.multi_gen);
+await conn.query('DROP TABLE IF EXISTS charconv_t');
+await conn.query(`CREATE TABLE charconv_t (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  lat_gen VARCHAR(8) GENERATED ALWAYS AS (CONVERT(CHAR(9) USING latin1)) VIRTUAL
+)`);
+const [cvcols] = await conn.query("SELECT GENERATION_EXPRESSION ge FROM information_schema.columns WHERE TABLE_NAME='charconv_t' AND COLUMN_NAME='lat_gen'");
+chk('convert(char using latin1) renders without double-wrap', cvcols.length === 1 && cvcols[0].ge === 'convert(char(9) using latin1)', cvcols);
 await conn.query("INSERT INTO char_t (id) VALUES (1)");
 const [chr] = await conn.query('SELECT HEX(tab_gen) th, HEX(multi_gen) mh FROM char_t');
 chk('char() generated values still evaluate identically', chr.length === 1 && chr[0].th === '09' && chr[0].mh === '4142', chr);
