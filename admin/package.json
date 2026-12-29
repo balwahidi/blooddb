@@ -1,0 +1,14 @@
+{
+  "name": "blooddb-admin",
+  "version": "0.1.0",
+  "description": "phpMyAdmin-style web administration panel for BloodDB",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node ../tests/admin_panel_test.mjs"
+  },
+  "dependencies": {
+    "mysql2": "^3.14.0"
+  }
+}

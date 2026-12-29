@@ -1,0 +1,253 @@
+// SQL formatting, identifier quoting, statement splitting, and export helpers.
+
+const VALID_IDENT_RE = /^[A-Za-z0-9_$][A-Za-z0-9_$-]{0,63}$/;
+const SAFE_BACKUP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SAFE_COL_TYPE_RE = /^[A-Za-z]+(\s*\(\s*[0-9]+(\s*,\s*[0-9]+)?\s*\))?(\s+UNSIGNED)?$/i;
+
+export function assertValidIdent(name, label = 'identifier') {
+  if (typeof name !== 'string' || !VALID_IDENT_RE.test(name)) {
+    throw Object.assign(new Error(`Invalid ${label}: "${String(name)}"`), { statusCode: 400 });
+  }
+  return name;
+}
+
+export function quoteIdent(name) {
+  if (typeof name !== 'string' || name.length === 0 || name.includes('\0')) {
+    throw Object.assign(new Error('Invalid SQL identifier'), { statusCode: 400 });
+  }
+  return '`' + name.replace(/`/g, '``') + '`';
+}
+
+export function assertValidBackupName(name) {
+  if (typeof name !== 'string' || !SAFE_BACKUP_NAME_RE.test(name) || name.includes('..')) {
+    throw Object.assign(
+      new Error('Backup name must be 1-64 chars of [A-Za-z0-9._-], starting with alphanumeric, without ".."'),
+      { statusCode: 400 },
+    );
+  }
+  return name;
+}
+
+export function assertValidColType(rawType) {
+  if (typeof rawType !== 'string') {
+    throw Object.assign(new Error('Column type is required'), { statusCode: 400 });
+  }
+  const trimmed = rawType.trim();
+  if (!SAFE_COL_TYPE_RE.test(trimmed)) {
+    throw Object.assign(new Error(`Invalid column type: "${trimmed}"`), { statusCode: 400 });
+  }
+  return trimmed;
+}
+
+export function sqlLiteral(val) {
+  if (val === null || val === undefined) return 'NULL';
+  if (typeof val === 'boolean') return val ? '1' : '0';
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? String(val) : 'NULL';
+  }
+  if (Buffer.isBuffer(val)) {
+    return `X'${val.toString('hex')}'`;
+  }
+  const s = String(val);
+  const escaped = s
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\0/g, '\\0');
+  return `'${escaped}'`;
+}
+
+export function buildColDefSql(col) {
+  const name = assertValidIdent(col.name, 'column name');
+  const ty = assertValidColType(col.type);
+  const parts = [quoteIdent(name), ty];
+  parts.push(col.nullable ? 'NULL' : 'NOT NULL');
+  if (col.autoIncrement) parts.push('AUTO_INCREMENT');
+  if (col.primaryKey) parts.push('PRIMARY KEY');
+  else if (col.unique) parts.push('UNIQUE');
+  if (col.defaultValue !== undefined && col.defaultValue !== null && col.defaultValue !== '') {
+    const def = String(col.defaultValue).trim();
+    if (/^(CURRENT_TIMESTAMP|NOW\(\)|NULL)$/i.test(def)) {
+      parts.push(`DEFAULT ${def.toUpperCase()}`);
+    } else if (/^-?[0-9]+(\.[0-9]+)?$/.test(def)) {
+      parts.push(`DEFAULT ${def}`);
+    } else {
+      parts.push(`DEFAULT ${sqlLiteral(def)}`);
+    }
+  }
+  return parts.join(' ');
+}
+
+/**
+ * Split a SQL script into individual statements, respecting single/double quotes,
+ * backticks, `--` line comments, `#` line comments, and block comments.
+ */
+export function splitSqlStatements(script) {
+  const out = [];
+  let cur = '';
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < script.length; i++) {
+    const ch = script[i];
+    const next = i + 1 < script.length ? script[i + 1] : '';
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false;
+        cur += ch;
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inSingle) {
+      cur += ch;
+      if (ch === '\\' && next) {
+        cur += next;
+        i++;
+      } else if (ch === "'" && next === "'") {
+        cur += next;
+        i++;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      cur += ch;
+      if (ch === '\\' && next) {
+        cur += next;
+        i++;
+      } else if (ch === '"' && next === '"') {
+        cur += next;
+        i++;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inBacktick) {
+      cur += ch;
+      if (ch === '`' && next === '`') {
+        cur += next;
+        i++;
+      } else if (ch === '`') {
+        inBacktick = false;
+      }
+      continue;
+    }
+
+    if (ch === '-' && next === '-' && (i + 2 >= script.length || /\s/.test(script[i + 2]))) {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '#') {
+      inLineComment = true;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      cur += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      cur += ch;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = true;
+      cur += ch;
+      continue;
+    }
+    if (ch === ';') {
+      const trimmed = cur.trim();
+      if (trimmed.length > 0) out.push(trimmed);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  const tail = cur.trim();
+  if (tail.length > 0) out.push(tail);
+  return out;
+}
+
+export function buildCreateTableSql(tableName, cols, indexes) {
+  const defs = [];
+  const pkCols = [];
+  const pkIdx = indexes.find((idx) => idx.name === 'PRIMARY');
+  if (pkIdx) {
+    pkCols.push(...pkIdx.columns);
+  }
+  for (const c of cols) {
+    const parts = [quoteIdent(c.name), c.type || 'VARCHAR(255)'];
+    parts.push(c.nullable ? 'NULL' : 'NOT NULL');
+    if (c.extra && c.extra.toLowerCase().includes('auto_increment')) {
+      parts.push('AUTO_INCREMENT');
+    }
+    if (pkCols.length === 1 && pkCols[0] === c.name) {
+      parts.push('PRIMARY KEY');
+    }
+    defs.push('  ' + parts.join(' '));
+  }
+  if (pkCols.length > 1) {
+    defs.push(`  PRIMARY KEY (${pkCols.map(quoteIdent).join(', ')})`);
+  }
+  for (const idx of indexes) {
+    if (idx.name === 'PRIMARY') continue;
+    const kw = idx.unique ? 'UNIQUE KEY' : 'KEY';
+    defs.push(`  ${kw} ${quoteIdent(idx.name)} (${idx.columns.map(quoteIdent).join(', ')})`);
+  }
+  return `CREATE TABLE ${quoteIdent(tableName)} (\n${defs.join(',\n')}\n);`;
+}
+
+export function formatCsv(columns, rows) {
+  const escape = (v) => {
+    if (v === null || v === undefined) return '';
+    const s = String(v);
+    if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
+      return '"' + s.replace(/"/g, '""') + '"';
+    }
+    return s;
+  };
+  const lines = [columns.map(escape).join(',')];
+  for (const row of rows) {
+    lines.push(columns.map((c) => escape(row[c])).join(','));
+  }
+  return lines.join('\r\n') + '\r\n';
+}
+
+export function formatTableSqlExport(tableName, cols, indexes, rows) {
+  const lines = [
+    `-- BloodDB SQL Dump for table ${tableName}`,
+    `-- Generated ${new Date().toISOString()}`,
+    '',
+    buildCreateTableSql(tableName, cols, indexes),
+    '',
+  ];
+  const colNames = cols.map((c) => c.name);
+  const colList = colNames.map(quoteIdent).join(', ');
+  for (const row of rows) {
+    const vals = colNames.map((cn) => sqlLiteral(row[cn])).join(', ');
+    lines.push(`INSERT INTO ${quoteIdent(tableName)} (${colList}) VALUES (${vals});`);
+  }
+  lines.push('');
+  return lines.join('\n');
+}

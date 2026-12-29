@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BloodDB Admin</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Login View -->
+  <div id="login-view" class="login-screen">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark">B</div>
+        <div>
+          <h1>BloodDB Admin</h1>
+          <p class="muted">Native MySQL v10 Web Administration Panel</p>
+        </div>
+      </div>
+      <form id="login-form" class="form-stack">
+        <div class="form-row-2">
+          <label class="field">
+            <span>Host</span>
+            <input id="login-host" name="host" type="text" value="127.0.0.1" required />
+          </label>
+          <label class="field">
+            <span>Port</span>
+            <input id="login-port" name="port" type="number" min="1" max="65535" value="3307" required />
+          </label>
+        </div>
+        <label class="field">
+          <span>Username</span>
+          <input id="login-user" name="user" type="text" value="root" autocomplete="username" required />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="BloodDB password" required />
+        </label>
+        <div id="login-error" class="alert alert-error hidden"></div>
+        <button type="submit" class="btn btn-primary btn-lg" id="login-submit">Connect to BloodDB</button>
+      </form>
+      <p class="login-foot muted">Fail-closed authentication verified directly against BloodDB. Session stored in an HttpOnly cookie.</p>
+    </div>
+  </div>
+
+  <!-- Main Workspace -->
+  <div id="app-view" class="app-shell hidden">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <button id="btn-home" class="brand-btn" title="Server Home">
+          <span class="brand-mark sm">B</span>
+          <span class="brand-title">BloodDB</span>
+        </button>
+        <div class="sidebar-actions">
+          <button id="btn-refresh-tree" class="icon-btn" title="Refresh Databases">&#x21bb;</button>
+          <button id="btn-new-db-side" class="icon-btn" title="New Database">+</button>
+        </div>
+      </div>
+      <div class="sidebar-search">
+        <input id="tree-filter" type="search" placeholder="Filter databases & tables..." />
+      </div>
+      <nav id="db-tree" class="db-tree" aria-label="Database Explorer"></nav>
+      <div class="sidebar-foot">
+        <span id="conn-badge" class="conn-pill">Disconnected</span>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <div class="main-col">
+      <header class="topbar">
+        <div id="breadcrumbs" class="breadcrumbs"></div>
+        <div class="topbar-actions">
+          <button id="btn-theme" class="btn btn-ghost btn-sm" title="Toggle Theme">Light</button>
+          <button id="btn-logout" class="btn btn-ghost btn-sm">Logout</button>
+        </div>
+      </header>
+
+      <div id="tab-bar" class="tab-bar"></div>
+
+      <main id="workspace" class="workspace"></main>
+    </div>
+  </div>
+
+  <!-- Modal Host -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h3 id="modal-title"></h3>
+        <button id="modal-close" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-foot" class="modal-foot"></div>
+    </div>
+  </div>
+
+  <!-- Toast Host -->
+  <div id="toast-host" class="toast-host"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,355 @@
+// End-to-end verification suite for the BloodDB phpMyAdmin-style Web Admin Panel.
+// Spawns a real ./blooddb binary and the admin HTTP server, exercising auth,
+// CSRF, path-traversal protection, DB/table/column/index/row CRUD, SQL console,
+// SQL/CSV/JSON export & import, diagnostics, checkpoint, and online backup.
+import { spawn } from 'child_process';
+import fs from 'fs';
+import net from 'net';
+import os from 'os';
+import path from 'path';
+import { createAdminServer } from '../admin/server.mjs';
+
+const BIN = process.env.BLOODDB_BIN || path.resolve(process.cwd(), 'blooddb');
+const DB_PORT = 23100 + Math.floor(Math.random() * 400);
+const DB_USER = 'root';
+const DB_PASS = 'admin-panel-e2e-secret';
+
+const RUN_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'blooddb-admin-e2e-'));
+const DATA_DIR = path.join(RUN_DIR, 'data');
+const BACKUP_ROOT = path.join(RUN_DIR, 'backups');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+let pass = 0;
+let fail = 0;
+function check(name, ok, detail = '') {
+  if (ok) {
+    pass++;
+    console.log(`[PASS] ${name}`);
+  } else {
+    fail++;
+    console.error(`[FAIL] ${name}${detail ? ' — ' + detail : ''}`);
+  }
+}
+
+function portOpen(port) {
+  return new Promise((resolve) => {
+    const s = net.connect(port, '127.0.0.1');
+    s.on('connect', () => {
+      s.end();
+      resolve(true);
+    });
+    s.on('error', () => resolve(false));
+  });
+}
+
+async function startBloodDb() {
+  const proc = spawn(BIN, ['--port', String(DB_PORT), '--data', DATA_DIR, '--db', 'starter'], {
+    env: { ...process.env, BLOODDB_USER: DB_USER, BLOODDB_PASSWORD: DB_PASS },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  proc.stderr.on('data', (c) => (stderr += c.toString()));
+  for (let i = 0; i < 2000; i++) {
+    if (proc.exitCode !== null) throw new Error(`blooddb exited early (${proc.exitCode}): ${stderr}`);
+    if (await portOpen(DB_PORT)) return proc;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error(`blooddb did not open port ${DB_PORT}: ${stderr}`);
+}
+
+let dbProc = null;
+let adminServer = null;
+
+try {
+  dbProc = await startBloodDb();
+  check('BloodDB binary starts', true);
+
+  adminServer = createAdminServer({
+    defaultDbHost: '127.0.0.1',
+    defaultDbPort: DB_PORT,
+    defaultDbUser: DB_USER,
+    backupRoot: BACKUP_ROOT,
+  });
+  await new Promise((resolve) => adminServer.listen(0, '127.0.0.1', resolve));
+  const adminPort = adminServer.address().port;
+  const baseUrl = `http://127.0.0.1:${adminPort}`;
+  check('Admin server starts', adminPort > 0);
+
+  let cookie = '';
+  async function req(method, urlPath, body = null, { csrf = true, withCookie = true } = {}) {
+    const headers = {};
+    if (csrf && method !== 'GET' && method !== 'HEAD') headers['X-BloodDB-Admin'] = '1';
+    if (withCookie && cookie) headers['Cookie'] = cookie;
+    const opts = { method, headers };
+    if (body !== null) {
+      headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(`${baseUrl}${urlPath}`, opts);
+    const setCookie = resp.headers.get('set-cookie');
+    if (setCookie) {
+      const m = setCookie.match(/blooddb_admin_sid=([^;]*)/);
+      if (m) cookie = m[1] ? `blooddb_admin_sid=${m[1]}` : '';
+    }
+    const ct = resp.headers.get('content-type') || '';
+    const data = ct.includes('application/json') ? await resp.json() : await resp.text();
+    return { status: resp.status, headers: resp.headers, data };
+  }
+
+  // 1. Static assets & path traversal protection
+  const html = await req('GET', '/', null, { withCookie: false });
+  check('GET / serves index.html with CSP & nosniff',
+    html.status === 200 &&
+    html.data.includes('BloodDB Admin') &&
+    html.headers.get('x-content-type-options') === 'nosniff' &&
+    Boolean(html.headers.get('content-security-policy')),
+  );
+  const trav1 = await req('GET', '/../server.mjs', null, { withCookie: false });
+  const trav2 = await req('GET', '/%2e%2e/server.mjs', null, { withCookie: false });
+  check('Static path traversal blocked (403/404, no leak)',
+    (trav1.status === 403 || trav1.status === 404) &&
+    (trav2.status === 403 || trav2.status === 404) &&
+    !String(JSON.stringify(trav1.data)).includes('createAdminServer') &&
+    !String(JSON.stringify(trav2.data)).includes('createAdminServer'),
+    `statuses=${trav1.status},${trav2.status}`,
+  );
+
+  // 2. Fail-closed auth & CSRF enforcement
+  const unauth = await req('GET', '/api/databases', null, { withCookie: false });
+  check('Unauthenticated /api/databases returns 401', unauth.status === 401);
+
+  const noCsrf = await req('POST', '/api/login', { user: DB_USER, password: DB_PASS }, { csrf: false, withCookie: false });
+  check('Missing X-BloodDB-Admin header returns 403', noCsrf.status === 403);
+
+  const badLogin = await req('POST', '/api/login', { user: DB_USER, password: 'wrong-password' }, { withCookie: false });
+  check('Wrong DB password rejected with 401', badLogin.status === 401);
+
+  const goodLogin = await req('POST', '/api/login', {
+    host: '127.0.0.1',
+    port: DB_PORT,
+    user: DB_USER,
+    password: DB_PASS,
+  }, { withCookie: false });
+  const scHeader = goodLogin.headers.get('set-cookie') || '';
+  check('Valid login succeeds & sets HttpOnly SameSite=Strict cookie',
+    goodLogin.status === 200 &&
+    goodLogin.data.ok === true &&
+    scHeader.includes('HttpOnly') &&
+    scHeader.includes('SameSite=Strict') &&
+    Boolean(cookie),
+  );
+
+  // 3. Server status & variables
+  const st = await req('GET', '/api/status');
+  check('/api/status returns SHOW STATUS & GLOBAL/SESSION variables',
+    st.status === 200 &&
+    st.data.status.Uptime !== undefined &&
+    st.data.status.Memory_rss_bytes !== undefined &&
+    st.data.globalVariables.version !== undefined &&
+    st.data.sessionVariables.autocommit !== undefined,
+  );
+
+  // 4. Database CRUD
+  const cdb = await req('POST', '/api/databases', { name: 'admin_test_db' });
+  check('CREATE DATABASE via API', cdb.status === 201 && cdb.data.ok);
+
+  const dbs = await req('GET', '/api/databases');
+  check('SHOW DATABASES lists admin_test_db',
+    dbs.status === 200 && dbs.data.databases.some((d) => d.name === 'admin_test_db'),
+  );
+
+  // 5. Table DDL: CREATE TABLE, structure, ADD/MODIFY/DROP COLUMN, CREATE/DROP INDEX
+  const ctbl = await req('POST', '/api/databases/admin_test_db/tables', {
+    name: 'accounts',
+    columns: [
+      { name: 'id', type: 'INT', nullable: false, primaryKey: true, autoIncrement: true },
+      { name: 'code', type: 'VARCHAR(32)', nullable: false, unique: true },
+      { name: 'balance', type: 'DECIMAL(18,2)', nullable: false, defaultValue: '0.00' },
+      { name: 'note', type: 'TEXT', nullable: true },
+    ],
+  });
+  check('CREATE TABLE via visual builder API', ctbl.status === 201 && ctbl.data.ok, JSON.stringify(ctbl.data));
+
+  const addCol = await req('POST', '/api/databases/admin_test_db/tables/accounts/columns', {
+    name: 'status',
+    type: 'VARCHAR(20)',
+    nullable: false,
+    defaultValue: 'active',
+  });
+  check('ALTER TABLE ADD COLUMN', addCol.status === 201 && addCol.data.ok);
+
+  const modCol = await req('PUT', '/api/databases/admin_test_db/tables/accounts/columns/status', {
+    type: 'VARCHAR(40)',
+    nullable: true,
+  });
+  check('ALTER TABLE MODIFY COLUMN', modCol.status === 200 && modCol.data.ok);
+
+  const addIdx = await req('POST', '/api/databases/admin_test_db/tables/accounts/indexes', {
+    name: 'idx_status',
+    unique: false,
+    columns: ['status'],
+  });
+  check('CREATE INDEX via API', addIdx.status === 201 && addIdx.data.ok);
+
+  const struct = await req('GET', '/api/databases/admin_test_db/tables/accounts/structure');
+  check('Structure endpoint returns exact types, PK, and index',
+    struct.status === 200 &&
+    struct.data.columns.length === 5 &&
+    struct.data.primaryKey.includes('id') &&
+    struct.data.columns.find((c) => c.name === 'balance')?.type.toUpperCase().includes('DECIMAL') &&
+    struct.data.indexes.some((i) => i.name === 'idx_status'),
+    JSON.stringify(struct.data),
+  );
+
+  const dropIdx = await req('DELETE', '/api/databases/admin_test_db/tables/accounts/indexes/idx_status');
+  check('DROP INDEX via API', dropIdx.status === 200 && dropIdx.data.ok);
+
+  const dropCol = await req('DELETE', '/api/databases/admin_test_db/tables/accounts/columns/status');
+  check('ALTER TABLE DROP COLUMN', dropCol.status === 200 && dropCol.data.ok);
+
+  // 6. Row CRUD: Insert, Browse (filter + sort + pagination + exact DECIMAL), Update, Delete
+  const ins1 = await req('POST', '/api/databases/admin_test_db/tables/accounts/rows', {
+    values: { code: 'ACC-100', balance: '123456.78', note: 'Primary treasury' },
+  });
+  const ins2 = await req('POST', '/api/databases/admin_test_db/tables/accounts/rows', {
+    values: { code: 'ACC-200', balance: '9999999.95', note: null },
+  });
+  const ins3 = await req('POST', '/api/databases/admin_test_db/tables/accounts/rows', {
+    values: { code: 'ACC-300', balance: '50.25', note: 'Petty cash' },
+  });
+  check('INSERT rows with AUTO_INCREMENT, DECIMAL, and NULL',
+    ins1.status === 201 && ins2.status === 201 && ins3.status === 201,
+  );
+
+  const browse = await req('GET', '/api/databases/admin_test_db/tables/accounts/rows?sortBy=code&sortDir=desc&page=1&pageSize=2');
+  check('Browse rows with sorting & pagination preserves exact DECIMAL',
+    browse.status === 200 &&
+    browse.data.totalRows === 3 &&
+    browse.data.rows.length === 2 &&
+    browse.data.rows[0].code === 'ACC-300' &&
+    String(browse.data.rows[1].balance) === '9999999.95' &&
+    browse.data.rows[1].note === null,
+    JSON.stringify(browse.data.rows),
+  );
+
+  const nullFilter = await req('GET', '/api/databases/admin_test_db/tables/accounts/rows?searchCol=note&searchOp=IS+NULL');
+  check('Browse filter IS NULL works', nullFilter.status === 200 && nullFilter.data.totalRows === 1 && nullFilter.data.rows[0].code === 'ACC-200');
+
+  const likeFilter = await req('GET', '/api/databases/admin_test_db/tables/accounts/rows?searchCol=note&searchOp=LIKE&searchVal=treasury');
+  check('Browse filter LIKE works', likeFilter.status === 200 && likeFilter.data.totalRows === 1 && likeFilter.data.rows[0].code === 'ACC-100');
+
+  const row1Id = likeFilter.data.rows[0].id;
+  const upd = await req('PUT', '/api/databases/admin_test_db/tables/accounts/rows', {
+    key: { id: row1Id },
+    values: { balance: '250000.50', note: null },
+  });
+  check('UPDATE row by PK', upd.status === 200 && upd.data.affectedRows === 1);
+
+  const afterUpd = await req('GET', `/api/databases/admin_test_db/tables/accounts/rows?searchCol=id&searchOp=%3D&searchVal=${row1Id}`);
+  check('Updated DECIMAL and NULL persisted',
+    afterUpd.data.rows[0].balance === '250000.50' && afterUpd.data.rows[0].note === null,
+  );
+
+  // 7. SQL Console (multi-statement + transactional rollback on error)
+  const sqlOk = await req('POST', '/api/sql', {
+    database: 'admin_test_db',
+    sql: "INSERT INTO accounts (code, balance, note) VALUES ('ACC-400', 10.00, 'sql'); SELECT COUNT(*) AS c, SUM(balance) AS s FROM accounts;",
+  });
+  check('SQL console multi-statement returns per-statement results',
+    sqlOk.status === 200 &&
+    sqlOk.data.ok === true &&
+    sqlOk.data.results.length === 2 &&
+    Number(sqlOk.data.results[1].rows[0].c) === 4 &&
+    String(sqlOk.data.results[1].rows[0].s) === '10250060.70',
+    JSON.stringify(sqlOk.data),
+  );
+
+  const sqlRollback = await req('POST', '/api/sql', {
+    database: 'admin_test_db',
+    inTransaction: true,
+    sql: "INSERT INTO accounts (code, balance, note) VALUES ('ACC-500', 1.00, 'rolled'); INSERT INTO accounts (code, balance, note) VALUES ('ACC-100', 1.00, 'dup-err');",
+  });
+  const countAfterRb = await req('POST', '/api/sql', {
+    database: 'admin_test_db',
+    sql: 'SELECT COUNT(*) AS c FROM accounts',
+  });
+  check('SQL console inTransaction rolls back on error',
+    sqlRollback.status === 200 &&
+    sqlRollback.data.ok === false &&
+    sqlRollback.data.rolledBack === true &&
+    Number(countAfterRb.data.results[0].rows[0].c) === 4,
+  );
+
+  // 8. Export (SQL, CSV, JSON) + Full DB SQL Export + Import Round-Trip
+  const expSql = await req('GET', '/api/databases/admin_test_db/tables/accounts/export?format=sql');
+  const expCsv = await req('GET', '/api/databases/admin_test_db/tables/accounts/export?format=csv');
+  const expJson = await req('GET', '/api/databases/admin_test_db/tables/accounts/export?format=json');
+  check('Table export SQL / CSV / JSON',
+    expSql.status === 200 && expSql.data.includes('CREATE TABLE') && expSql.data.includes('ACC-100') &&
+    expCsv.status === 200 && expCsv.data.includes('id,code,balance,note') &&
+    expJson.status === 200 && Array.isArray(expJson.data) && expJson.data.length === 4,
+  );
+
+  await req('POST', '/api/databases', { name: 'admin_import_db' });
+  const imp = await req('POST', '/api/databases/admin_import_db/import', { sql: expSql.data });
+  const impCheck = await req('GET', '/api/databases/admin_import_db/tables/accounts/rows');
+  check('SQL export -> import round-trip reproduces exact rows',
+    imp.status === 200 && imp.data.ok && impCheck.data.totalRows === 4,
+  );
+
+  // 9. Operations: Checkpoint & Online Backup (+ path traversal rejection)
+  const ck = await req('POST', '/api/ops/checkpoint', {});
+  check('POST /api/ops/checkpoint succeeds', ck.status === 200 && ck.data.ok && Number(ck.data.status.Checkpoints_total) >= 1);
+
+  const badBk = await req('POST', '/api/ops/backup', { name: '../escape' });
+  check('Backup rejects path traversal name (400)', badBk.status === 400);
+
+  const bk = await req('POST', '/api/ops/backup', { name: 'e2e-snap-1' });
+  const bkList = await req('GET', '/api/ops/backups');
+  check('POST /api/ops/backup creates manifest & appears in list',
+    bk.status === 201 &&
+    bk.data.ok &&
+    bk.data.manifest &&
+    bk.data.manifest.checkpoint_id !== undefined &&
+    bkList.data.backups.some((b) => b.name === 'e2e-snap-1'),
+    JSON.stringify(bk.data),
+  );
+
+  // 10. Row delete, Rename, Truncate, Drop table, Drop DB, Logout
+  const delRow = await req('DELETE', '/api/databases/admin_test_db/tables/accounts/rows', { key: { id: row1Id } });
+  check('DELETE row by PK', delRow.status === 200 && delRow.data.affectedRows === 1);
+
+  const ren = await req('POST', '/api/databases/admin_test_db/tables/accounts/rename', { newName: 'accounts_v2' });
+  const activeTable = ren.status === 200 ? 'accounts_v2' : 'accounts';
+  check('Rename table returns 200 or honest 501 when engine lacks RENAME TO',
+    ren.status === 200 || ren.status === 501,
+    `status=${ren.status}`,
+  );
+
+  const trunc = await req('POST', `/api/databases/admin_test_db/tables/${activeTable}/truncate`, {});
+  const afterTrunc = await req('GET', `/api/databases/admin_test_db/tables/${activeTable}/rows`);
+  check('Truncate table empties rows', trunc.status === 200 && afterTrunc.data.totalRows === 0);
+
+  const dtbl = await req('DELETE', `/api/databases/admin_test_db/tables/${activeTable}`);
+  check('Drop table via API', dtbl.status === 200 && dtbl.data.ok);
+
+  const ddb1 = await req('DELETE', '/api/databases/admin_test_db');
+  const ddb2 = await req('DELETE', '/api/databases/admin_import_db');
+  check('Drop databases via API', ddb1.status === 200 && ddb2.status === 200);
+
+  const savedCookie = cookie;
+  const lo = await req('POST', '/api/logout', {});
+  cookie = savedCookie; // try reusing invalidated token
+  const afterLo = await req('GET', '/api/me');
+  check('Logout invalidates session token', lo.status === 200 && afterLo.status === 401);
+
+  console.log(`\nAdmin Panel E2E Summary: ${pass} passed, ${fail} failed`);
+  if (fail > 0) process.exitCode = 1;
+} finally {
+  if (adminServer) await adminServer.closeAll().catch(() => {});
+  if (dbProc && dbProc.exitCode === null) {
+    dbProc.kill('SIGTERM');
+    await new Promise((r) => dbProc.once('exit', r)).catch(() => {});
+  }
+  fs.rmSync(RUN_DIR, { recursive: true, force: true });
+}

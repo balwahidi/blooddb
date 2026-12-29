@@ -41,6 +41,28 @@ Options:
 
 Connect with any standard MySQL / `mysql2` client (`host: 127.0.0.1`, `port: 3307`, `user: root`, `password: <configured secret>`). Idle unauthenticated sockets are closed after a 5-second handshake timeout.
 
+## Web Admin Panel (phpMyAdmin-style)
+
+BloodDB includes a standalone web administration panel under `admin/` that connects directly over the native MySQL v10 wire protocol:
+
+```bash
+cd admin
+npm install
+BLOODDB_HOST=127.0.0.1 BLOODDB_PORT=3307 ADMIN_PORT=8088 npm start
+```
+
+Open `http://127.0.0.1:8088` and sign in with your BloodDB credentials. Features include:
+- **Database & Table Explorer**: create/drop databases, visual table creator, column & index management (`ADD`/`MODIFY`/`DROP COLUMN`, `CREATE`/`DROP INDEX`), rename/truncate/drop tables.
+- **Row Browser & CRUD**: paginated grid, column sorting, parameterized filtering (`=`, `!=`, `LIKE`, `>`, `<`, `IS NULL`), inline row editor with `NULL` toggles, exact `DECIMAL`/`BIGINT` preservation, single & bulk delete.
+- **SQL Console**: multi-statement execution with optional transaction wrapping (auto-rollback on error), query history, and per-statement timing.
+- **Export & Import**: table export to SQL, CSV, or JSON; full-database `.sql` export and `.sql` script import.
+- **Operations & Diagnostics**: live `SHOW STATUS` dashboard with auto-refresh, `GLOBAL`/`SESSION` `SHOW VARIABLES`, one-click `CHECKPOINT`, and online `BACKUP TO` with manifest inspection (restricted to `BLOODDB_BACKUP_ROOT`).
+
+Run the admin panel end-to-end test suite against `./blooddb`:
+```bash
+node tests/admin_panel_test.mjs
+```
+
 ## Reproducible Tests & Benchmarks
 
 1. **Blood unit & engine integration tests:**
