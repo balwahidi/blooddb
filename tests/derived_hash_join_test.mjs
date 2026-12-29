@@ -101,6 +101,55 @@ function check(label, cond, extra) {
       JSON.stringify(r6.map((r) => [r.id, Number(r.q)]))
     );
 
+    // 6b. USING on TEXT columns: non-matching rows must NOT join (residual path)
+    await c.query("CREATE TABLE ta (code VARCHAR(20), v1 INT)");
+    await c.query("CREATE TABLE tb (code VARCHAR(20), v2 INT)");
+    await c.query("INSERT INTO ta VALUES ('x',1),('y',2),('z',3)");
+    await c.query("INSERT INTO tb VALUES ('x',10),('q',20),('z',30)");
+    const [r6b] = await c.query(`SELECT ta.v1, tb.v2 FROM ta INNER JOIN tb USING (code) ORDER BY ta.v1`);
+    check(
+      "USING (text col) joins only equal keys",
+      r6b.length === 2 && Number(r6b[0].v1) === 1 && Number(r6b[0].v2) === 10 && Number(r6b[1].v1) === 3 && Number(r6b[1].v2) === 30,
+      JSON.stringify(r6b.map((r) => [r.v1, r.v2]))
+    );
+
+    // 6c. USING on FLOAT columns: hash join declines to nested loop, equality must hold
+    await c.query("CREATE TABLE fa (rate DOUBLE, v1 INT)");
+    await c.query("CREATE TABLE fb (rate DOUBLE, v2 INT)");
+    await c.query("INSERT INTO fa VALUES (1.5,1),(2.5,2),(3.5,3)");
+    await c.query("INSERT INTO fb VALUES (1.5,10),(9.5,20),(3.5,30)");
+    const [r6c] = await c.query(`SELECT fa.v1, fb.v2 FROM fa INNER JOIN fb USING (rate) ORDER BY fa.v1`);
+    check(
+      "USING (float col) joins only equal keys",
+      r6c.length === 2 && Number(r6c[0].v1) === 1 && Number(r6c[0].v2) === 10 && Number(r6c[1].v1) === 3 && Number(r6c[1].v2) === 30,
+      JSON.stringify(r6c.map((r) => [r.v1, r.v2]))
+    );
+
+    // 6d. USING with NULL keys never matches
+    await c.query("INSERT INTO ta VALUES ('n',9)");
+    await c.query("INSERT INTO tb VALUES ('n',99)");
+    await c.query("INSERT INTO ta VALUES (NULL,8)");
+    await c.query("INSERT INTO tb VALUES (NULL,88)");
+    const [r6d] = await c.query(`SELECT COUNT(*) AS c FROM ta INNER JOIN tb USING (code)`);
+    // matches: x, z, n — NULL rows must not match each other
+    check("USING NULL keys never match", Number(r6d[0].c) === 3, JSON.stringify(r6d));
+
+    // 6e. single-side filter in ON is not a degenerate hash key (no cartesian mis-match)
+    const [r6e] = await c.query(
+      `SELECT COUNT(*) AS c FROM ta INNER JOIN tb ON ta.code = tb.code AND ta.v1 = 1`
+    );
+    check("ON with single-side filter exact", Number(r6e[0].c) === 1, JSON.stringify(r6e));
+
+    // 6f. LEFT JOIN USING preserves padding
+    const [r6f] = await c.query(`SELECT ta.v1, tb.v2 FROM ta LEFT JOIN tb USING (code) ORDER BY ta.v1`);
+    // ta rows: v1 1(x,match),2(y,no match),3(z,match),8(null,no match),9(n,match)
+    const pad = r6f.map((r) => [Number(r.v1), r.v2 === null ? null : Number(r.v2)]);
+    check(
+      "LEFT JOIN USING null-pads unmatched",
+      JSON.stringify(pad) === JSON.stringify([[1, 10], [2, null], [3, 30], [8, null], [9, 99]]),
+      JSON.stringify(pad)
+    );
+
     // 7. residual non-equi ON conjunct still applied on hash path
     const [r7] = await c.query(
       `SELECT p.id, COALESCE(agg.s,0) AS s FROM p LEFT JOIN (SELECT pid, SUM(q*pr) AS s FROM ch GROUP BY pid) agg ON p.id = agg.pid AND agg.s > 10.5 ORDER BY p.id`
