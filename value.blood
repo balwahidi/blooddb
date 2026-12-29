@@ -158,6 +158,21 @@ pub fn cmp_str_bin(a: str, b: str) -> Ordering {
 }
 
 // MySQL-style comparison (case-insensitive for Text by default, exact for Int/Dec).
+// Compare text bytes against blob bytes directly — MySQL compares character
+// and binary strings by their raw bytes, so a converted blob can compare
+// equal to the byte-identical binary original.
+fn cmp_text_blob(sa: str, bb: Vec<u8>) -> Ordering {
+    let ba: [u8] = sa
+    let n = if ba.len < bb.len() { ba.len } else { bb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if ba[i] < bb[i] { return Ordering.Less }
+        if ba[i] > bb[i] { return Ordering.Greater }
+        i = i + 1u64
+    }
+    if ba.len < bb.len() { Ordering.Less } else if ba.len > bb.len() { Ordering.Greater } else { Ordering.Equal }
+}
+
 pub fn Value.cmp(a: Value, b: Value) -> Ordering {
     match a {
         .Null => match b {
@@ -232,7 +247,7 @@ pub fn Value.cmp(a: Value, b: Value) -> Ordering {
                 let fa = std.num.parse_f64(sa.trim()) catch { _ => 0.0 }
                 if fa < fb { Ordering.Less } else if fa > fb { Ordering.Greater } else { Ordering.Equal }
             }
-            .Blob(_) => Ordering.Less,
+            .Blob(bb) => cmp_text_blob(sa, bb.clone()),
         },
         .Blob(ba) => match b {
             .Null => Ordering.Greater,
@@ -246,6 +261,11 @@ pub fn Value.cmp(a: Value, b: Value) -> Ordering {
                 }
                 if ba.len() < bb.len() { Ordering.Less } else if ba.len() > bb.len() { Ordering.Greater } else { Ordering.Equal }
             }
+            .Text(sb) => match cmp_text_blob(sb, ba.clone()) {
+                Ordering.Less => Ordering.Greater,
+                Ordering.Greater => Ordering.Less,
+                Ordering.Equal => Ordering.Equal,
+            },
             _ => Ordering.Greater,
         },
     }
@@ -344,6 +364,21 @@ pub fn coerce_value(v: Value, ty: ColType) -> Value {
     // (including non-decimal ones like DOUBLE) so pending 1690 errors survive
     // nested casts instead of being laundered to 0
     if v is .Dec(d) && Decimal.is_overflow(d) { return v.clone() }
+    // Binary strings of ASCII digits coerce exactly like text into numeric
+    // columns — MySQL makes no distinction between BINARY '42' and '42'
+    // numerically — so blob input delegates to the identical text path.
+    if v is .Blob(cvb) {
+        let numeric_target = false
+        match ty {
+            .TinyInt | .SmallInt | .Int | .BigInt | .Float | .Double => { numeric_target = true }
+            .Decimal { prec: _, scale: _ } => { numeric_target = true }
+            _ => {}
+        }
+        if numeric_target {
+            let cvs = std.text.from_utf8(cvb.clone()) catch { _ => "" }
+            return coerce_value(.Text(cvs), ty)
+        }
+    }
     match ty {
         .TinyInt | .SmallInt | .Int | .BigInt => {
             if v is .Dec(d) && Decimal.is_overflow(d) { return v.clone() }

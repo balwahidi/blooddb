@@ -352,6 +352,113 @@ chk('fmt column key pri', fc.id.ck === 'PRI');
 chk('fmt column key uni', fc.vc.ck === 'UNI');
 chk('fmt column key mul', fc.bi.ck === 'MUL');
 chk('fmt column key empty', fc.qty.ck === '');
+// collation + convert-generation-expression regression coverage
+await conn.query('DROP TABLE IF EXISTS coll_t');
+await conn.query(`CREATE TABLE coll_t (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  bin_txt LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
+  plain_txt VARCHAR(20),
+  code CHAR(9),
+  conv_gen VARCHAR(20) GENERATED ALWAYS AS (CONVERT(code USING utf8mb4)) VIRTUAL,
+  cast_gen VARCHAR(20) GENERATED ALWAYS AS (CAST(code AS CHAR(9))) VIRTUAL
+)`);
+const [ccols] = await conn.query("SELECT COLUMN_NAME, COLLATION_NAME, COLUMN_TYPE, GENERATION_EXPRESSION ge FROM information_schema.columns WHERE TABLE_NAME='coll_t'");
+const ccx = {}; for (const r of ccols) ccx[r.COLUMN_NAME] = r;
+chk('column-level collate preserved', ccx.bin_txt.COLLATION_NAME === 'utf8mb4_bin', ccx.bin_txt);
+chk('default collation unchanged', ccx.plain_txt.COLLATION_NAME === 'utf8mb4_general_ci', ccx.plain_txt);
+chk('collation not leaked into column_type', ccx.bin_txt.COLUMN_TYPE === 'longtext', ccx.bin_txt);
+chk('convert using preserved in generation expr', typeof ccx.conv_gen.ge === 'string' && ccx.conv_gen.ge.indexOf('convert(') === 0 && ccx.conv_gen.ge.indexOf('using utf8mb4') > 0, ccx.conv_gen);
+chk('cast-to-char normalizes to convert form', typeof ccx.cast_gen.ge === 'string' && ccx.cast_gen.ge.indexOf('convert(') === 0 && ccx.cast_gen.ge.indexOf('using utf8mb4') > 0, ccx.cast_gen);
+// convert-using charset preservation + binary semantics
+await conn.query('DROP TABLE IF EXISTS conv_t');
+await conn.query(`CREATE TABLE conv_t (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  txt VARCHAR(20),
+  bin_col BLOB,
+  lat_gen VARCHAR(20) GENERATED ALWAYS AS (CONVERT(txt USING latin1)) VIRTUAL,
+  bin_gen BLOB GENERATED ALWAYS AS (CONVERT(txt USING binary)) VIRTUAL
+)`);
+const [vc] = await conn.query("SELECT COLUMN_NAME, GENERATION_EXPRESSION ge, COLLATION_NAME FROM information_schema.columns WHERE TABLE_NAME='conv_t'");
+const vcmap = {}; for (const r of vc) vcmap[r.COLUMN_NAME] = r;
+chk('latin1 charset preserved in generation expr', typeof vcmap.lat_gen.ge === 'string' && vcmap.lat_gen.ge.indexOf('using latin1') > 0, vcmap.lat_gen);
+chk('binary charset preserved in generation expr', typeof vcmap.bin_gen.ge === 'string' && vcmap.bin_gen.ge.indexOf('using binary') > 0, vcmap.bin_gen);
+await conn.query("INSERT INTO conv_t (txt, bin_col) VALUES ('abc', x'0102')");
+const [cv] = await conn.query('SELECT lat_gen, bin_gen, LENGTH(bin_gen) AS bl FROM conv_t');
+chk('convert using binary evaluates to bytes', cv.length === 1 && cv[0].lat_gen === 'abc' && Number(cv[0].bl) === 3, cv);
+const [dc] = await conn.query("SELECT CONVERT(txt USING latin1) AS l, CONVERT(txt USING binary) IS NOT NULL AS b FROM conv_t");
+chk('direct convert using evaluates', dc.length === 1 && dc[0].l === 'abc', dc);
+// nonbinary conversion of bytes yields text; overflow propagates
+// a blob converted USING a nonbinary charset becomes character data: it must
+// compare equal to the same text (blob values never compare equal to text)
+const [nb] = await conn.query("SELECT CONVERT(CONVERT('997' USING binary) USING utf8mb4) = '997' AS eq, CONVERT('997' USING binary) = '997' AS beq");
+chk('nonbinary convert of bytes yields comparable text', nb.length === 1 && Number(nb[0].eq) === 1, nb);
+let oerr = null;
+try {
+  await conn.query('SELECT CONVERT(9000000000000000.00 * 9000000000000000.00 USING binary) AS b');
+} catch (e) { oerr = e; }
+chk('convert using propagates arithmetic overflow 1690', oerr !== null && oerr.errno === 1690, oerr);
+// latin1 high bytes decode to UTF-8; text/blob compare by raw bytes
+// bytes C3 A9 latin1-decode to U+00C3 U+00A9 -> utf8 C3 83 C2 A9
+const [l1] = await conn.query("SELECT HEX(CONVERT(CONVERT(UNHEX('C3A9') USING binary) USING latin1)) AS h");
+chk('latin1 bytes decode per-byte into UTF-8', l1.length === 1 && l1[0].h === 'C383C2A9', l1);
+// the same bytes convert as utf8mb4 into the single character é
+const [l2] = await conn.query("SELECT HEX(CONVERT(CONVERT(UNHEX('C3A9') USING binary) USING utf8mb4)) AS h");
+chk('utf8mb4 conversion keeps encoded bytes', l2.length === 1 && l2[0].h === 'C3A9', l2);
+const [tb] = await conn.query("SELECT CONVERT('abc' USING binary) = 'abc' AS eq1, 'abc' = CONVERT('abc' USING binary) AS eq2");
+chk('text/blob byte comparison both directions', tb.length === 1 && Number(tb[0].eq1) === 1 && Number(tb[0].eq2) === 1, tb);
+// GREATEST/LEAST with a binary argument compare bytes — order-independent
+const [g1] = await conn.query("SELECT GREATEST('a', 'B', CONVERT('x' USING binary)) AS g1, GREATEST(CONVERT('x' USING binary), 'B', 'a') AS g2, LEAST('a', 'B', CONVERT('x' USING binary)) AS l1, LEAST(CONVERT('x' USING binary), 'B', 'a') AS l2");
+const gstr = (v) => Buffer.isBuffer(v) ? 'buf:' + v.toString('binary') : 'txt:' + v;
+chk('greatest/least byte comparison order-independent', g1.length === 1 && gstr(g1[0].g1) === gstr(g1[0].g2) && gstr(g1[0].l1) === gstr(g1[0].l2) && gstr(g1[0].g1).endsWith('x') && gstr(g1[0].l1).endsWith('B'), g1);
+// binary promotion returns bytes: downstream comparison stays case-sensitive
+const [g2b] = await conn.query("SELECT GREATEST('a', 'B', CONVERT('x' USING binary)) = 'X' AS ci_hit, GREATEST('a', 'B', CONVERT('x' USING binary)) = CONVERT('x' USING binary) AS bin_hit");
+chk('binary extrema winner stays case-sensitive bytes', g2b.length === 1 && Number(g2b[0].ci_hit) === 0 && Number(g2b[0].bin_hit) === 1, g2b);
+// binary digit strings coerce numerically into numeric columns (never zero)
+await conn.query('DROP TABLE IF EXISTS bnum_t');
+await conn.query('CREATE TABLE bnum_t (i INT, d DECIMAL(10,2), f DOUBLE)');
+await conn.query("INSERT INTO bnum_t VALUES (GREATEST('42', CONVERT('10' USING binary)), CONVERT('3.25' USING binary), CONVERT('2.5' USING binary))");
+const [bn] = await conn.query('SELECT i, d, f FROM bnum_t');
+chk('binary digits coerce numerically on insert', bn.length === 1 && Number(bn[0].i) === 42 && Number(bn[0].d) === 3.25 && Number(bn[0].f) === 2.5, bn);
+// oversized binary/text integers never allocate replacement auto-increment ids
+await conn.query('DROP TABLE IF EXISTS aic_t');
+await conn.query('CREATE TABLE aic_t (id BIGINT PRIMARY KEY AUTO_INCREMENT, v INT)');
+let aic_err = null;
+try { await conn.query("INSERT INTO aic_t (id, v) VALUES (CONVERT('99999999999999999999' USING binary), 1)"); } catch (e) { aic_err = e; }
+chk('oversized binary auto-inc insert errors 1264', aic_err !== null && aic_err.errno === 1264, aic_err);
+let ait_err = null;
+try { await conn.query("INSERT INTO aic_t (id, v) VALUES ('99999999999999999999', 1)"); } catch (e) { ait_err = e; }
+chk('oversized text auto-inc insert errors 1264', ait_err !== null && ait_err.errno === 1264, ait_err);
+const [aicn] = await conn.query('SELECT COUNT(*) AS c FROM aic_t');
+chk('no replacement ids allocated', aicn.length === 1 && Number(aicn[0].c) === 0, aicn);
+// binary numeric strings coerce identically to text into decimal columns
+await conn.query('DROP TABLE IF EXISTS hs_t');
+await conn.query('CREATE TABLE hs_t (d DECIMAL(15,2))');
+await conn.query("INSERT INTO hs_t VALUES (CONVERT('1234.5' USING binary)), ('1234.5')");
+const [hsr] = await conn.query('SELECT d FROM hs_t');
+chk('binary and text decimals coerce identically', hsr.length === 2 && hsr[0].d === '1234.50' && hsr[1].d === '1234.50', hsr);
+// large magnitudes round at the target scale instead of being rejected for raw precision
+await conn.query('DROP TABLE IF EXISTS hs_t');
+await conn.query('CREATE TABLE hs_t (d DECIMAL(15,2))');
+await conn.query("INSERT INTO hs_t VALUES (CONVERT('922337203.6854775808' USING binary)), ('922337203.6854775808')");
+const [hsr2] = await conn.query('SELECT d FROM hs_t');
+chk('large magnitude rounds at target scale', hsr2.length === 2 && hsr2[0].d === '922337203.69' && hsr2[1].d === '922337203.69', hsr2);
+// unquoted high-precision literals are not rejected before column rounding
+await conn.query('DROP TABLE IF EXISTS hs_t');
+await conn.query('CREATE TABLE hs_t (d DECIMAL(18,8))');
+await conn.query('INSERT INTO hs_t VALUES (922337203.6854775808)');
+const [hsr3] = await conn.query('SELECT d FROM hs_t');
+chk('high-precision literal rounds at column scale', hsr3.length === 1 && hsr3[0].d === '922337203.68547758', hsr3);
+
+
+
+
+
+
+
+const [crow] = await conn.query("INSERT INTO coll_t (bin_txt, plain_txt, code) VALUES ('a','b','xy9'), ('c','d','ab12')");
+const [gcheck] = await conn.query("SELECT conv_gen, cast_gen FROM coll_t ORDER BY id");
+chk('convert/cast generated columns evaluate', gcheck.length === 2 && gcheck[0].conv_gen === 'xy9' && gcheck[1].cast_gen === 'ab12', gcheck);
+
 const [fmttabs] = await conn.query("SELECT TABLE_COLLATION FROM information_schema.tables WHERE TABLE_NAME='fmt_t'");
 chk('fmt table collation', fmttabs.length === 1 && fmttabs[0].TABLE_COLLATION === 'utf8mb4_general_ci');
 // json implicit checks + constraint naming

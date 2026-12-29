@@ -1182,6 +1182,30 @@ priv fn hex_digit_val(c: u8) -> i64 {
     -1
 }
 
+// Byte-wise comparison of two string-like values (Text or Blob) used for
+// MySQL binary-string promotion in GREATEST/LEAST. Returns .None when either
+// value is not string-like so callers can fall back to type-ordered cmp.
+priv fn extrema_bytes_cmp(a: Value, b: Value) -> Option<Ordering> {
+    let ab: Vec<u8> = match a {
+        .Text(sa) => { let xb: [u8] = sa; let xv: Vec<u8> = []; let xi: u64 = 0u64; while xi < xb.len { xv.push(xb[xi]); xi = xi + 1u64 }; xv }
+        .Blob(ba) => ba.clone(),
+        _ => return .None,
+    }
+    let bb: Vec<u8> = match b {
+        .Text(sb) => { let yb: [u8] = sb; let yv: Vec<u8> = []; let yi: u64 = 0u64; while yi < yb.len { yv.push(yb[yi]); yi = yi + 1u64 }; yv }
+        .Blob(bbl) => bbl.clone(),
+        _ => return .None,
+    }
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if ab[i] < bb[i] { return .Some(Ordering.Less) }
+        if ab[i] > bb[i] { return .Some(Ordering.Greater) }
+        i = i + 1u64
+    }
+    if ab.len() < bb.len() { .Some(Ordering.Less) } else if ab.len() > bb.len() { .Some(Ordering.Greater) } else { .Some(Ordering.Equal) }
+}
+
 priv fn unhex_str(s: str) -> str {
     let b: [u8] = s
     let outb = std.bytes.Bytes.with_capacity(b.len / 2u64 + 1u64)
@@ -1346,17 +1370,41 @@ pub fn eval_scalar_func(
     if name == "GREATEST" || name == "LEAST" {
         if args.len == 0u64 { return .Null }
         let is_max = name == "GREATEST"
+        // MySQL binary-string promotion: when ANY argument is binary, every
+        // string comparison is byte-wise — mixing case-insensitive text
+        // comparison with byte comparison would make the result depend on
+        // argument order.
+        let any_bin = false
+        let ai: u64 = 0u64
+        while ai < args.len {
+            if args[ai] is .Blob(_) { any_bin = true; break }
+            ai = ai + 1u64
+        }
         let best = args[0].clone()
         let i: u64 = 0u64
         while i < args.len {
             if Value.is_null(args[i]) { return .Null }
             if i > 0u64 {
-                let c = Value.cmp(args[i], best)
+                let c0 = Value.cmp(args[i], best)
+                let c = c0
+                if any_bin {
+                    if extrema_bytes_cmp(args[i], best) is .Some(bc) { c = bc }
+                }
                 if (is_max && c == Ordering.Greater) || (!is_max && c == Ordering.Less) {
                     best = args[i].clone()
                 }
             }
             i = i + 1u64
+        }
+        // Binary-string promotion also fixes the return type: a text winner in
+        // a binary comparison is returned as bytes so downstream comparisons
+        // stay case-sensitive (exact MySQL binary return type).
+        if any_bin && best is .Text(bs) {
+            let wb: [u8] = bs
+            let wv: Vec<u8> = []
+            let wi: u64 = 0u64
+            while wi < wb.len { wv.push(wb[wi]); wi = wi + 1u64 }
+            return .Blob(move wv)
         }
         return best
     }
@@ -1455,6 +1503,55 @@ pub fn eval_scalar_func(
     if name == "__COLLATE" {
         // The value itself is unchanged by a collation; grouping keys apply ci folding (eval_group_key).
         if args.len >= 2u64 { return args[1].clone() }
+        return .Null
+    }
+    if name == "__CONVERT_USING" {
+        // CONVERT(expr USING charset): BloodDB stores text as utf8 internally,
+        // so charset conversions are textual no-ops — except USING binary,
+        // which yields the raw bytes as a binary string.
+        if args.len >= 2u64 {
+            if Value.is_null(args[1]) { return .Null }
+            // An arithmetic overflow marker must survive conversion untouched —
+            // folding it into bytes or text would hide the pending 1690.
+            if args[1] is .Dec(covd) && Decimal.is_overflow(covd) { return args[1].clone() }
+            if ascii_to_lower(Value.to_text(args[0])) == "binary" {
+                if args[1] is .Blob(_) { return args[1].clone() }
+                let tb: [u8] = Value.to_text(args[1])
+                let outb: Vec<u8> = []
+                let bi: u64 = 0u64
+                while bi < tb.len {
+                    outb.push(tb[bi])
+                    bi = bi + 1u64
+                }
+                return .Blob(move outb)
+            }
+            // Nonbinary charsets yield text: a blob converted USING utf8mb4 (or
+            // any other named charset) becomes character data, not binary bytes.
+            if args[1] is .Blob(cv) {
+                let cs_nm = ascii_to_lower(Value.to_text(args[0]))
+                if cs_nm == "latin1" {
+                    // Decode each byte as Latin-1 (U+0000..U+00FF) into UTF-8:
+                    // ASCII passes through, high bytes expand to two.
+                    let lb: Vec<u8> = cv.clone()
+                    let outb: Vec<u8> = []
+                    let li: u64 = 0u64
+                    while li < lb.len() {
+                        let byte = lb[li]
+                        if byte < 128u8 {
+                            outb.push(byte)
+                        } else {
+                            outb.push(192u8 + byte / 64u8)
+                            outb.push(128u8 + byte % 64u8)
+                        }
+                        li = li + 1u64
+                    }
+                    return .Text(std.text.from_utf8(outb) ?? "")
+                }
+                let bs: [u8] = cv.clone()
+                return .Text(bs.to_str() ?? "")
+            }
+            return args[1].clone()
+        }
         return .Null
     }
     if name == "CONCAT" {
