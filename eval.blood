@@ -1183,7 +1183,7 @@ pub fn eval_sys_var(name: str, sess: Session, default_isolation: str) -> Value {
     if stripped == "max_statement_time" { return .Int((sess.max_statement_time_ms / 1000u64).to_i64()) }
     if stripped == "version" { return .Text("10.6.23-MariaDB-BloodDB") }
     if stripped == "version_comment" { return .Text("BloodDB native Blood relational engine") }
-    if stripped == "max_allowed_packet" { return .Int(67108864) }
+    if stripped == "max_allowed_packet" { return .Int(sess.max_allowed_packet.to_i64()) }
     if stripped == "time_zone" || stripped == "system_time_zone" { return .Text("+00:00") }
     if stripped == "sql_mode" { return .Text("STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION") }
     if stripped == "binlog_format" { return .Text("ROW") }
