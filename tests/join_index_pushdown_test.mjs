@@ -150,6 +150,18 @@ check("const-key LEFT JOIN padding on no kv match", rpad3.length === 1 && rpad3[
   check("overflowing decimal probe key raises 1690", errno === 1690, "errno=" + errno);
 }
 
+
+// regression: overflow in a non-key conjunct must surface 1690 even when the probe hits zero rows
+{
+  let errno = 0;
+  try {
+    await c.query(`SELECT a.id FROM parent a LEFT JOIN child c ON c.parent_id = a.id WHERE a.b_id = 99999999999999999999999999.5 * 99999999999999999999999999.5 AND a.id = 99999999`);
+  } catch (e) {
+    errno = e.errno || 0;
+  }
+  check("zero-hit probe still surfaces overflow 1690", errno === 1690, "errno=" + errno);
+}
+
 // RIGHT JOIN must NOT push down (correctness guard): right join shape still correct
 await c.query(`INSERT INTO child (id, parent_id, item_id, qty) VALUES (99999, 8888, 1, 1)`);
 const [rr] = await c.query(`SELECT a.id aid, c.id cid FROM parent a RIGHT JOIN child c ON c.parent_id = a.id WHERE a.id = 9999 OR c.id = 99999 ORDER BY cid`);
