@@ -3435,31 +3435,76 @@ priv fn try_indexed_scan(
 // Like extract_eq_pred, but only accepts equality predicates whose column
 // side is qualified to (or unqualified and resolvable on) the target driving
 // table — never an equality belonging to a later joined table.
-priv fn extract_driving_eq_pred(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value]) -> Option<(str, Value)> needs { std.sys.Clock } {
-    match e {
-        .Binary { op, left, right } => {
-            if op == .Eq {
-                if left is .Col { table: lt, name: ln } {
-                    if col_matches_target_table(lt, tbl_k, alias) && is_const_expr(right) {
-                        let v = eval_expr(eng, sess, right, EvalRow.empty(), params)
-                        return .Some((ln.clone(), v))
-                    }
-                }
-                if right is .Col { table: rt, name: rn } {
-                    if col_matches_target_table(rt, tbl_k, alias) && is_const_expr(left) {
-                        let v = eval_expr(eng, sess, left, EvalRow.empty(), params)
-                        return .Some((rn.clone(), v))
-                    }
+
+// True when a probe value must not become an index key because it carries a
+// pending decimal overflow — probing with it would silently miss every row and
+// hide error 1690. Declining to the scan path lets the full predicate
+// evaluation surface the overflow instead.
+priv fn probe_val_overflows(v: Value) -> bool {
+    if v is .Dec(d) { return Decimal.is_overflow(d) }
+    false
+}
+
+// True when the table has an index that can serve an equality probe on `col`:
+// the integer primary-key fast path or a single-column secondary index.
+priv fn table_col_has_eq_index(eng: Engine, db_k: str, tbl_k: str, col: str) -> bool {
+    if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(tbl_k) is .Some(t) {
+            if t.col_index(col) is .Some(ci) {
+                if t.pk_int_col is .Some(pk_ci) && pk_ci == ci { return true }
+                let ii: u64 = 0u64
+                while ii < t.indexes.len() {
+                    if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci { return true }
+                    ii = ii + 1u64
                 }
             }
-            if op == .And {
-                if extract_driving_eq_pred(left, tbl_k, alias, eng, sess, params) is .Some(p) { return .Some(p) }
-                return extract_driving_eq_pred(right, tbl_k, alias, eng, sess, params)
-            }
-            .None
         }
-        _ => .None,
     }
+    false
+}
+
+priv fn collect_driving_eq_preds(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value], mut out: Vec<(str, Value)>) needs { std.sys.Clock } {
+    if e is .Binary { op, left, right } {
+        if op == .Eq {
+            if left is .Col { table: lt, name: ln } {
+                if col_matches_target_table(lt, tbl_k, alias) && is_const_expr(right) {
+                    let v = eval_expr(eng, sess, right, EvalRow.empty(), params)
+                    out.push((ln.clone(), v))
+                    return
+                }
+            }
+            if right is .Col { table: rt, name: rn } {
+                if col_matches_target_table(rt, tbl_k, alias) && is_const_expr(left) {
+                    let v = eval_expr(eng, sess, left, EvalRow.empty(), params)
+                    out.push((rn.clone(), v))
+                    return
+                }
+            }
+        }
+        if op == .And {
+            collect_driving_eq_preds(left, tbl_k, alias, eng, sess, params, mut out)
+            collect_driving_eq_preds(right, tbl_k, alias, eng, sess, params, mut out)
+        }
+    }
+}
+
+// Pick the first AND-conjunct equality on the driving table whose column can
+// actually serve an index probe; an unindexed leading conjunct must not mask a
+// later indexed one. Candidates whose value carries a decimal overflow are
+// never used as probe keys — the residual WHERE re-evaluation surfaces 1690.
+priv fn extract_driving_eq_pred_indexed(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value], db_k: str) -> Option<(str, Value)> needs { std.sys.Clock } {
+    let cands: Vec<(str, Value)> = []
+    collect_driving_eq_preds(e, tbl_k, alias, eng, sess, params, mut cands)
+    let i: u64 = 0u64
+    while i < cands.len() {
+        let cn = cands[i].0.clone()
+        let cv = cands[i].1.clone()
+        if table_col_has_eq_index(eng, db_k, tbl_k, cn.clone()) && !probe_val_overflows(cv.clone()) {
+            return .Some((cn, cv))
+        }
+        i = i + 1u64
+    }
+    .None
 }
 
 priv fn extract_eq_pred(e: Expr, eng: Engine, sess: Session, params: [Value]) -> Option<(str, Value)> needs { std.sys.Clock } {
@@ -8041,49 +8086,80 @@ priv fn probe_key_expr_unsafe(e: Expr, tbl_k: str, alias: str) -> bool {
     }
 }
 
-priv fn extract_join_probe_key(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value]) -> Option<JoinProbeKey> needs { std.sys.Clock } {
-    match e {
-        .Binary { op, left, right } => {
-            if op == .Eq {
-                if left is .Col { table: lt, name: ln } {
-                    if col_matches_target_table(lt, tbl_k, alias) {
-                        if is_const_expr(right) {
-                            let v = eval_expr(eng, sess, right, EvalRow.empty(), params)
-                            return .Some(JoinProbeKey { rcol: ln.clone(), const_key: .Some(v), left_key: .None })
-                        }
+priv fn collect_join_probe_keys(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value], mut out: Vec<JoinProbeKey>) needs { std.sys.Clock } {
+    if e is .Binary { op, left, right } {
+        if op == .Eq {
+            if left is .Col { table: lt, name: ln } {
+                if col_matches_target_table(lt, tbl_k, alias) {
+                    if is_const_expr(right) {
+                        let v = eval_expr(eng, sess, right, EvalRow.empty(), params)
+                        out.push(JoinProbeKey { rcol: ln.clone(), const_key: .Some(v), left_key: .None })
+                    } else {
+                        let pushed = false
                         if right is .Col { table: rt2, .. } {
                             if !rt2.is_empty() && !col_matches_target_table(rt2, tbl_k, alias) {
-                                return .Some(JoinProbeKey { rcol: ln.clone(), const_key: .None, left_key: .Some(right.clone()) })
+                                out.push(JoinProbeKey { rcol: ln.clone(), const_key: .None, left_key: .Some(right.clone()) })
+                                pushed = true
                             }
-                        } else if !is_const_expr(right) && !probe_key_expr_unsafe(right, tbl_k, alias) {
-                            return .Some(JoinProbeKey { rcol: ln.clone(), const_key: .None, left_key: .Some(right.clone()) })
+                        }
+                        if !pushed && !(right is .Col { .. }) && !probe_key_expr_unsafe(right, tbl_k, alias) {
+                            out.push(JoinProbeKey { rcol: ln.clone(), const_key: .None, left_key: .Some(right.clone()) })
                         }
                     }
+                    return
                 }
-                if right is .Col { table: rt, name: rn } {
-                    if col_matches_target_table(rt, tbl_k, alias) {
-                        if is_const_expr(left) {
-                            let v = eval_expr(eng, sess, left, EvalRow.empty(), params)
-                            return .Some(JoinProbeKey { rcol: rn.clone(), const_key: .Some(v), left_key: .None })
-                        }
+            }
+            if right is .Col { table: rt, name: rn } {
+                if col_matches_target_table(rt, tbl_k, alias) {
+                    if is_const_expr(left) {
+                        let v = eval_expr(eng, sess, left, EvalRow.empty(), params)
+                        out.push(JoinProbeKey { rcol: rn.clone(), const_key: .Some(v), left_key: .None })
+                    } else {
+                        let pushed = false
                         if left is .Col { table: lt2, .. } {
                             if !lt2.is_empty() && !col_matches_target_table(lt2, tbl_k, alias) {
-                                return .Some(JoinProbeKey { rcol: rn.clone(), const_key: .None, left_key: .Some(left.clone()) })
+                                out.push(JoinProbeKey { rcol: rn.clone(), const_key: .None, left_key: .Some(left.clone()) })
+                                pushed = true
                             }
-                        } else if !is_const_expr(left) && !probe_key_expr_unsafe(left, tbl_k, alias) {
-                            return .Some(JoinProbeKey { rcol: rn.clone(), const_key: .None, left_key: .Some(left.clone()) })
+                        }
+                        if !pushed && !(left is .Col { .. }) && !probe_key_expr_unsafe(left, tbl_k, alias) {
+                            out.push(JoinProbeKey { rcol: rn.clone(), const_key: .None, left_key: .Some(left.clone()) })
                         }
                     }
+                    return
                 }
             }
-            if op == .And {
-                if extract_join_probe_key(left, tbl_k, alias, eng, sess, params) is .Some(k) { return .Some(k) }
-                return extract_join_probe_key(right, tbl_k, alias, eng, sess, params)
-            }
-            .None
         }
-        _ => .None,
+        if op == .And {
+            collect_join_probe_keys(left, tbl_k, alias, eng, sess, params, mut out)
+            collect_join_probe_keys(right, tbl_k, alias, eng, sess, params, mut out)
+        }
     }
+}
+
+// Pick the first AND-conjunct join probe key whose right-side column can
+// actually serve an index probe; an unindexed leading conjunct must not mask
+// a later indexed one. Constant keys carrying a decimal overflow are never
+// used — the full-scan path must surface error 1690 instead of silently
+// probing to zero rows.
+priv fn extract_join_probe_key_indexed(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value], db_k: str) -> Option<JoinProbeKey> needs { std.sys.Clock } {
+    let cands: Vec<JoinProbeKey> = []
+    collect_join_probe_keys(e, tbl_k, alias, eng, sess, params, mut cands)
+    let i: u64 = 0u64
+    while i < cands.len() {
+        let rc = cands[i].rcol.clone()
+        if table_col_has_eq_index(eng, db_k, tbl_k, rc.clone()) {
+            let overflow = false
+            if cands[i].const_key is .Some(cv) {
+                if probe_val_overflows(cv.clone()) { overflow = true }
+            }
+            if !overflow {
+                return .Some(JoinProbeKey { rcol: rc, const_key: cands[i].const_key.clone(), left_key: cands[i].left_key.clone() })
+            }
+        }
+        i = i + 1u64
+    }
+    .None
 }
 
 // Probe the right base table's index once for one key value and return the
@@ -8134,7 +8210,7 @@ priv fn try_indexed_join_probe(
         if db_k == "information_schema" || cte_map.contains(tbl_k) { return .None }
         let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
         if on_opt is .Some(on_expr) {
-            if extract_join_probe_key(on_expr, tbl_k, eff_alias, eng, sess, params) is .Some(spec) {
+            if extract_join_probe_key_indexed(on_expr, tbl_k, eff_alias, eng, sess, params, db_k) is .Some(spec) {
                 // the key column must exist on the right schema
                 let rci: u64 = 18446744073709551615u64
                 if eng.dbs.get_view(db_k) is .Some(d) {
@@ -8186,6 +8262,11 @@ priv fn try_indexed_join_probe(
                         cands = const_rows.clone()
                     } else if spec.left_key is .Some(lk) {
                         let kv = eval_expr(eng, sess, lk, left[li].eval_row, params)
+                        if probe_val_overflows(kv.clone()) {
+                            // an overflowing probe key must surface error 1690 through
+                            // the exact full-scan path, not silently miss every row
+                            return .None
+                        }
                         if Value.is_null(kv) {
                             key_ok = false
                         } else {
@@ -8334,7 +8415,7 @@ priv fn run_select_joined_scoped(
                     if db_k != "information_schema" && !cte_map.contains(tbl_k) {
                         if sel.where_expr is .Some(w) {
                             let eff_alias = if alias.is_empty() { tbl_k.clone() } else { ascii_to_lower(alias) }
-                            if extract_driving_eq_pred(w, tbl_k, eff_alias, eng, sess, params) is .Some((pcol, pval)) {
+                            if extract_driving_eq_pred_indexed(w, tbl_k, eff_alias, eng, sess, params, db_k) is .Some((pcol, pval)) {
                                 let pushed = Expr.Binary { op: .Eq, left: Expr.Col { table: "", name: pcol.clone() }, right: Expr.Lit(pval.clone()) }
                                 if try_indexed_scan(eng, sess, db_k, tbl_k, .Some(pushed), params) is .Some((tcols, lrows)) {
                                     working = build_joined_from_live(db_k, tbl_k, eff_alias, tcols, lrows, outer_row)
@@ -11702,7 +11783,7 @@ pub fn try_pin_select_snapshot(
             let ftbl_k = ascii_to_lower(fname)
             if sel.where_expr is .Some(w) {
                 let f_eff = if falias.is_empty() { ftbl_k.clone() } else { ascii_to_lower(falias) }
-                if extract_driving_eq_pred(w, ftbl_k, f_eff, eng, sess, params) is .Some(_) {
+                if extract_driving_eq_pred_indexed(w, ftbl_k, f_eff, eng, sess, params, fdb_k) is .Some(_) {
                     idx_wanted.insert("${fdb_k}.${ftbl_k}", true)
                 }
             }
@@ -11715,7 +11796,7 @@ pub fn try_pin_select_snapshot(
                     let jdb_k = resolve_db(jdb, sess)
                     let jtbl_k = ascii_to_lower(jname)
                     let j_eff = if jalias.is_empty() { jtbl_k.clone() } else { ascii_to_lower(jalias) }
-                    if extract_join_probe_key(jon, jtbl_k, j_eff, eng, sess, params) is .Some(_) {
+                    if extract_join_probe_key_indexed(jon, jtbl_k, j_eff, eng, sess, params, jdb_k) is .Some(_) {
                         idx_wanted.insert("${jdb_k}.${jtbl_k}", true)
                     }
                 }
@@ -12026,12 +12107,12 @@ test "driving pushdown and probe fire" {
         let stmt = parse_sql("SELECT a.*, c.id FROM parent a JOIN child c ON c.parent_id = a.id WHERE a.id = 1")?
         if stmt is .Select(s) {
             if s.where_expr is .Some(w) {
-                assert extract_driving_eq_pred(w, "parent", "a", eng, sess, []) is .Some(_)
+                assert extract_driving_eq_pred_indexed(w, "parent", "a", eng, sess, [], "t") is .Some(_)
             } else {
                 assert false
             }
             if s.joins[0].on_expr is .Some(jon) {
-                assert extract_join_probe_key(jon, "child", "c", eng, sess, []) is .Some(_)
+                assert extract_join_probe_key_indexed(jon, "child", "c", eng, sess, [], "t") is .Some(_)
             } else {
                 assert false
             }

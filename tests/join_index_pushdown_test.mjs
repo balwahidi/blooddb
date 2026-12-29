@@ -118,6 +118,38 @@ check("LEFT JOIN padding: childless parent row kept with NULL cid", rpad2.length
 const [rpad3] = await c.query(`SELECT a.id, k1.v FROM parent a LEFT JOIN kv k1 ON k1.k = 'nonexistent-key' WHERE a.id = 5`);
 check("const-key LEFT JOIN padding on no kv match", rpad3.length === 1 && rpad3[0].v === null, JSON.stringify(rpad3));
 
+
+// regression: leading UNINDEXED conjunct must not mask a later indexed one (driving side)
+{
+  const t0 = performance.now();
+  const [rm] = await c.query(`SELECT a.id aid, c.id cid FROM parent a LEFT JOIN child c ON c.parent_id = a.id WHERE a.name = 'zzz-nomatch' AND a.id = 5`);
+  const ms = performance.now() - t0;
+  const [ctrl] = await c.query(`SELECT a.id aid, c.id cid FROM parent a LEFT JOIN child c ON c.parent_id = a.id WHERE a.id = 5 AND a.name = 'zzz-nomatch'`);
+  check("unindexed-leading driving conjunct: exact rows match reordered control", JSON.stringify(rm) === JSON.stringify(ctrl), JSON.stringify(rm).slice(0, 150));
+  check("unindexed-leading driving conjunct still uses index (fast)", ms < 5, ms.toFixed(2) + "ms");
+}
+
+// regression: leading UNINDEXED conjunct must not mask the indexed join probe key (ON side)
+{
+  const t0 = performance.now();
+  const [rm] = await c.query(`SELECT a.id aid, c.id cid FROM parent a LEFT JOIN child c ON c.qty = 3 AND c.parent_id = a.id WHERE a.id = 5`);
+  const ms = performance.now() - t0;
+  const [ctrl] = await c.query(`SELECT a.id aid, c.id cid FROM parent a LEFT JOIN child c ON c.parent_id = a.id AND c.qty = 3 WHERE a.id = 5`);
+  check("unindexed-leading ON conjunct: exact rows match reordered control", JSON.stringify(rm) === JSON.stringify(ctrl), JSON.stringify(rm).slice(0, 150));
+  check("unindexed-leading ON conjunct still probes index (fast)", ms < 5, ms.toFixed(2) + "ms");
+}
+
+// regression: an overflowing decimal probe key must surface error 1690, not silently return empty
+{
+  let errno = 0;
+  try {
+    await c.query(`SELECT a.id FROM parent a LEFT JOIN child c ON c.parent_id = a.id WHERE a.id = 99999999999999999999999999.5 * 99999999999999999999999999.5`);
+  } catch (e) {
+    errno = e.errno || 0;
+  }
+  check("overflowing decimal probe key raises 1690", errno === 1690, "errno=" + errno);
+}
+
 // RIGHT JOIN must NOT push down (correctness guard): right join shape still correct
 await c.query(`INSERT INTO child (id, parent_id, item_id, qty) VALUES (99999, 8888, 1, 1)`);
 const [rr] = await c.query(`SELECT a.id aid, c.id cid FROM parent a RIGHT JOIN child c ON c.parent_id = a.id WHERE a.id = 9999 OR c.id = 99999 ORDER BY cid`);
