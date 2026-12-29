@@ -364,9 +364,21 @@ priv fn encode_index_key_compact(vals: [Value]) -> Vec<u8> {
                 out.push_u64_be(n.to_u64() ^ 0x8000_0000_0000_0000u64)
             }
             .Dec(d) => {
-                let norm = Decimal.rescale(d, 6u8)
+                // exact canonical form: trailing fractional zeros stripped, so
+                // numerically equal decimals encode identically at any scale and
+                // distinct values never collide (index keys are hash-looked-up,
+                // never byte-ordered, so no cross-scale ordering is needed)
+                let dv = d.val
+                let ds = d.scale
+                if ds != 255u8 {
+                    while ds > 0u8 && dv % 10 == 0 {
+                        dv = dv / 10
+                        ds = ds - 1u8
+                    }
+                }
                 out.push_byte(2u8)
-                out.push_u64_be(norm.val.to_u64() ^ 0x8000_0000_0000_0000u64)
+                out.push_byte(ds)
+                out.push_u64_be(dv.to_u64() ^ 0x8000_0000_0000_0000u64)
             }
             .Float(f) => {
                 out.push_byte(3u8)
@@ -640,10 +652,36 @@ pub fn Table.lookup_by_col(t: Table, col_idx: u64, val: Value) -> Option<Vec<u64
             }
         }
     }
+    // adapt the probe into the indexed column's encoding domain exactly the
+    // way Value.cmp compares the pair; when the comparison semantics cannot
+    // be represented as one exact key (a float probing a decimal column —
+    // cmp goes through lossy f64), decline the index so the caller scans
+    // rows with full comparison semantics instead of missing matches
+    let probe = val.clone()
+    if col_idx < t.cols.len() {
+        let ct = t.cols[col_idx].ty
+        let is_dec_col = ct is .Decimal { .. }
+        let is_float_col = ct is .Float || ct is .Double
+        let is_int_col = ct is .TinyInt || ct is .SmallInt || ct is .Int || ct is .BigInt
+        if is_dec_col {
+            if val is .Float(_) { return .None }
+            if val is .Int(n) { probe = .Dec(Decimal.from_i64(n, 0u8)) }
+        }
+        if is_float_col {
+            if val is .Int(n) { probe = .Float(n.to_f64()) }
+            if val is .Dec(pd) { probe = .Float(Decimal.to_f64(pd)) }
+        }
+        if is_int_col {
+            // integer columns compare against decimal/float probes exactly only
+            // when the probe is integral; anything fractional can never match,
+            // and a non-integral probe must not be key-truncated into a hit
+            if val is .Dec(_) || val is .Float(_) { return .None }
+        }
+    }
     let ii: u64 = 0u64
     while ii < t.indexes.len() {
         if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == col_idx {
-            let key = encode_index_key([val.clone()])
+            let key = encode_index_key([probe.clone()])
             if t.indexes[ii].entries.get_view(key) is .Some(rids) {
                 return .Some(rids.to_owned())
             }
@@ -1055,6 +1093,17 @@ pub struct PreparedStmt {
     pub param_count: u64,
 }
 
+// materialized semi-join key set for one decorrelated correlated EXISTS
+// subquery (see exec.blood): the inner key tuples satisfying the inner-only
+// residual, plus the outer expressions and expected key variants needed to
+// probe it. An entry with empty outer_exprs is a negative marker meaning the
+// subquery was analyzed and found not decorrelatable for this statement.
+pub struct ExistsSemiEntry {
+    pub keyset: Map<Vec<u8>, bool>,
+    pub outer_exprs: Vec<Expr>,
+    pub key_kinds: Vec<str>,
+}
+
 pub struct Session {
     pub conn_id: u64,
     pub current_db: str,
@@ -1078,6 +1127,10 @@ pub struct Session {
     pub isolation_level: str,
     pub next_tx_isolation: str,
     pub where_overflow: bool,
+    // per-statement semi-join key sets for decorrelated correlated EXISTS
+    // subqueries: fingerprint -> set of encoded inner key tuples. Cleared at
+    // every statement boundary; reads within one statement are snapshot-stable.
+    pub exists_semi: Map<str, ExistsSemiEntry>,
 }
 
 pub fn Session.new(conn_id: u64, default_db: str) -> Session {
@@ -1104,6 +1157,7 @@ pub fn Session.new(conn_id: u64, default_db: str) -> Session {
         isolation_level: "REPEATABLE READ",
         next_tx_isolation: "",
         where_overflow: false,
+        exists_semi: Map.new(),
     }
 }
 
