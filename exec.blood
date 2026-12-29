@@ -9716,6 +9716,14 @@ priv fn expr_to_sql(e: Expr) -> str {
             let fname = ascii_to_lower(name)
             if fname == "upper" { fname = "ucase" }
             if fname == "lower" { fname = "lcase" }
+            // MariaDB 10.6 normalizes the CHAR() function inside stored
+            // generation expressions to convert(char(...) using utf8mb4): the
+            // function result is binary by nature and is re-rendered wrapped
+            // in the charset conversion. Evaluation is unaffected — this is
+            // only the information_schema rendering.
+            if fname == "char" {
+                return "convert(char(${parts}) using utf8mb4)"
+            }
             "${fname}(${parts})"
         }
         .Like { expr, pattern, negated, .. } => "${expr_to_sql(expr)} ${if negated { "not " } else { "" }}like ${expr_to_sql(pattern)}",

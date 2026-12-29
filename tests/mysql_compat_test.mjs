@@ -369,6 +369,20 @@ chk('default collation unchanged', ccx.plain_txt.COLLATION_NAME === 'utf8mb4_gen
 chk('collation not leaked into column_type', ccx.bin_txt.COLUMN_TYPE === 'longtext', ccx.bin_txt);
 chk('convert using preserved in generation expr', typeof ccx.conv_gen.ge === 'string' && ccx.conv_gen.ge.indexOf('convert(') === 0 && ccx.conv_gen.ge.indexOf('using utf8mb4') > 0, ccx.conv_gen);
 chk('cast-to-char normalizes to convert form', typeof ccx.cast_gen.ge === 'string' && ccx.cast_gen.ge.indexOf('convert(') === 0 && ccx.cast_gen.ge.indexOf('using utf8mb4') > 0, ccx.cast_gen);
+// bare CHAR() function in generated expressions normalizes to convert form (MariaDB 10.6)
+await conn.query('DROP TABLE IF EXISTS char_t');
+await conn.query(`CREATE TABLE char_t (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  tab_gen VARCHAR(4) GENERATED ALWAYS AS (CHAR(9)) VIRTUAL,
+  multi_gen VARCHAR(8) GENERATED ALWAYS AS (CHAR(65,66)) VIRTUAL
+)`);
+const [chcols] = await conn.query("SELECT COLUMN_NAME, GENERATION_EXPRESSION ge FROM information_schema.columns WHERE TABLE_NAME='char_t'");
+const chx = {}; for (const r of chcols) chx[r.COLUMN_NAME] = r;
+chk('bare char(9) normalizes to convert form', chx.tab_gen.ge === 'convert(char(9) using utf8mb4)', chx.tab_gen);
+chk('multi-arg char normalizes to convert form', chx.multi_gen.ge === 'convert(char(65,66) using utf8mb4)', chx.multi_gen);
+await conn.query("INSERT INTO char_t (id) VALUES (1)");
+const [chr] = await conn.query('SELECT HEX(tab_gen) th, HEX(multi_gen) mh FROM char_t');
+chk('char() generated values still evaluate identically', chr.length === 1 && chr[0].th === '09' && chr[0].mh === '4142', chr);
 // convert-using charset preservation + binary semantics
 await conn.query('DROP TABLE IF EXISTS conv_t');
 await conn.query(`CREATE TABLE conv_t (
