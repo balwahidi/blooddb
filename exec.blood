@@ -9344,17 +9344,21 @@ priv fn pad_empty_outer_join(
 
 // Lowercase a type declaration outside quoted literals, so `VARCHAR(100)`
 // renders MySQL-style `varchar(100)` while enum('A','B') value case survives.
+// lowercase the type keywords in a raw column type declaration while leaving
+// enum/set values untouched. raw_type is stored with quote escapes already
+// resolved (e.g. enum('don't','UP')), so quote tracking cannot distinguish
+// values from keywords — but parenthesis depth can: everything a value can
+// contain lives inside the parens, everything outside is a keyword or digit.
 priv fn lower_type_decl(raw: str) -> str {
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let b: [u8] = raw
     let i: u64 = 0u64
-    let in_q = false
+    let depth: u64 = 0u64
     while i < b.len {
         let c = b[i]
-        if c == 39u8 {
-            in_q = !in_q
-            out.push_byte(c)
-        } else if !in_q && c >= 65u8 && c <= 90u8 {
+        if c == 40u8 { depth = depth + 1u64; out.push_byte(c) }
+        else if c == 41u8 { if depth > 0u64 { depth = depth - 1u64 }; out.push_byte(c) }
+        else if depth == 0u64 && c >= 65u8 && c <= 90u8 {
             out.push_byte(c + 32u8)
         } else {
             out.push_byte(c)
@@ -9456,8 +9460,40 @@ priv fn expr_to_sql(e: Expr) -> str {
             "${name}(${parts})"
         }
         .Like { expr, pattern, negated, .. } => "(${expr_to_sql(expr)} ${if negated { "NOT " } else { "" }}LIKE ${expr_to_sql(pattern)})",
-        .Cast { expr, .. } => expr_to_sql(expr),
+        .Cast { expr, target } => "CAST(${expr_to_sql(expr)} AS ${coltype_sql(target)})",
+        .Case { operand, branches, else_expr } => {
+            let out = "CASE"
+            if operand is .Some(op) { out = "${out} ${expr_to_sql(op.clone())}" }
+            let bi: u64 = 0u64
+            while bi < branches.len() {
+                out = "${out} WHEN ${expr_to_sql(branches[bi].cond.clone())} THEN ${expr_to_sql(branches[bi].then_expr.clone())}"
+                bi = bi + 1u64
+            }
+            if else_expr is .Some(ee) { out = "${out} ELSE ${expr_to_sql(ee.clone())}" }
+            "${out} END"
+        }
         _ => "(1)",
+    }
+}
+
+// render a cast target the way CAST() accepts it; decimal keeps precision/scale
+priv fn coltype_sql(ct: ColType) -> str {
+    match ct {
+        .TinyInt => "TINYINT",
+        .SmallInt => "SMALLINT",
+        .Int => "SIGNED",
+        .BigInt => "SIGNED",
+        .Decimal { prec, scale } => "DECIMAL(${prec},${scale})",
+        .Float => "FLOAT",
+        .Double => "DOUBLE",
+        .Varchar => "CHAR",
+        .Text => "CHAR",
+        .Json => "JSON",
+        .Date => "DATE",
+        .DateTime => "DATETIME",
+        .Timestamp => "DATETIME",
+        .Blob => "BINARY",
+        .Enum => "CHAR",
     }
 }
 
@@ -9549,6 +9585,12 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
                             else if base_t == "mediumtext" { charlen = .Int(16777215) }
                             else if base_t == "longtext" { charlen = .Int(4294967295) }
                             if base_t == "decimal" || base_t == "numeric" {
+                                if params_t.is_empty() {
+                                    // bare DECIMAL means DECIMAL(10,0), same default
+                                    // the type parser applies
+                                    numprec = .Int(10)
+                                    numscale = .Int(0)
+                                }
                                 let comma_at = params_t.len()
                                 let pb: [u8] = params_t
                                 let pi2: u64 = 0u64
@@ -9682,6 +9724,9 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
             ResultCol { name: "REFERENCED_TABLE_NAME", table: eff_alias.clone(), col_type: .Varchar },
             ResultCol { name: "UPDATE_RULE", table: eff_alias.clone(), col_type: .Varchar },
             ResultCol { name: "DELETE_RULE", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "UNIQUE_CONSTRAINT_CATALOG", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "UNIQUE_CONSTRAINT_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "UNIQUE_CONSTRAINT_NAME", table: eff_alias.clone(), col_type: .Varchar },
         ]
         let rows: Vec<Vec<Value>> = []
         let db_names = eng.dbs.keys_view()
@@ -9699,6 +9744,32 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
                         while fi < t.foreign_keys.len() {
                             let fk = t.foreign_keys[fi]
                             let fkname = if fk.name.is_empty() { "${tname}_ibfk_${fi + 1u64}" } else { fk.name.clone() }
+                            // resolve the referenced unique/primary key on the parent
+                            // table: PRIMARY for the primary key, otherwise the first
+                            // unique index whose leading columns cover the ref cols
+                            let uname = ""
+                            if d.tables.get_view(fk.ref_table.clone()) is .Some(rt) {
+                                let ri: u64 = 0u64
+                                while ri < rt.indexes.len() {
+                                    let ridx = rt.indexes[ri]
+                                    if ridx.def.kind == .Primary || ridx.def.kind == .Unique {
+                                        // ref cols must match the index's leading columns
+                                        if fk.ref_cols.len() <= ridx.def.cols.len() {
+                                            let match_all = true
+                                            let mc: u64 = 0u64
+                                            while mc < fk.ref_cols.len() {
+                                                if ascii_to_lower(fk.ref_cols[mc].clone()) != ascii_to_lower(ridx.def.cols[mc].clone()) { match_all = false; break }
+                                                mc = mc + 1u64
+                                            }
+                                            if match_all {
+                                                uname = if ridx.def.kind == .Primary { "PRIMARY" } else { ridx.def.name.clone() }
+                                                break
+                                            }
+                                        }
+                                    }
+                                    ri = ri + 1u64
+                                }
+                            }
                             rows.push([
                                 .Text("def"),
                                 .Text(dname.clone()),
@@ -9707,6 +9778,9 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
                                 .Text(fk.ref_table.clone()),
                                 .Text(fk_action_rule(fk.on_update)),
                                 .Text(fk_action_rule(fk.on_delete)),
+                                .Text("def"),
+                                .Text(dname.clone()),
+                                .Text(uname),
                             ])
                             fi = fi + 1u64
                         }

@@ -150,6 +150,25 @@ chk('json_set invalid-json string stays quoted', JSON.parse(r.s).b === '{hello')
 [r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '{"k":5}') s`);
 chk('json_set valid-json string stays raw', typeof JSON.parse(r.s).b === 'object' && JSON.parse(r.s).b.k === 5);
 
+// ── information_schema review round 2 ──
+await conn.query('CREATE TABLE par_t (id INT PRIMARY KEY, code INT, UNIQUE KEY uq_code (code))');
+await conn.query('CREATE TABLE chi_t (id INT PRIMARY KEY, par_id INT, par_code INT, CONSTRAINT fk_p FOREIGN KEY (par_id) REFERENCES par_t(id) ON DELETE CASCADE, CONSTRAINT fk_c FOREIGN KEY (par_code) REFERENCES par_t(code))');
+let [rc2] = await conn.query("SELECT CONSTRAINT_NAME, UPDATE_RULE, DELETE_RULE, UNIQUE_CONSTRAINT_NAME FROM information_schema.referential_constraints WHERE TABLE_NAME='chi_t' ORDER BY CONSTRAINT_NAME");
+chk('refcons fk count', rc2.length === 2);
+const fkp = rc2.find(x => x.CONSTRAINT_NAME === 'fk_p');
+const fkc = rc2.find(x => x.CONSTRAINT_NAME === 'fk_c');
+chk('refcons pk target PRIMARY', fkp && fkp.UNIQUE_CONSTRAINT_NAME === 'PRIMARY');
+chk('refcons unique target named', fkc && fkc.UNIQUE_CONSTRAINT_NAME === 'uq_code');
+chk('refcons delete rule', fkp && fkp.DELETE_RULE === 'CASCADE');
+await conn.query('CREATE TABLE chk2_t (id INT, v DECIMAL, w ENUM(\'a\',\'b\'), CONSTRAINT chk_pos CHECK (CASE WHEN v > 0 THEN CAST(v AS DECIMAL(10,2)) > 0 ELSE 1=1 END))');
+let [cc2] = await conn.query("SELECT CHECK_CLAUSE FROM information_schema.check_constraints WHERE TABLE_NAME='chk2_t'");
+chk('check clause renders case+cast', cc2.length === 1 && cc2[0].CHECK_CLAUSE.includes('CASE') && cc2[0].CHECK_CLAUSE.includes('CAST(') && cc2[0].CHECK_CLAUSE.includes('END'));
+let [colmeta] = await conn.query("SELECT DATA_TYPE, COLUMN_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE FROM information_schema.columns WHERE TABLE_NAME='chk2_t' AND COLUMN_NAME='v'");
+chk('bare decimal defaults', colmeta.length === 1 && String(colmeta[0].NUMERIC_PRECISION) === '10' && String(colmeta[0].NUMERIC_SCALE) === '0');
+await conn.query("CREATE TABLE enumq_t (id INT, st ENUM('don''t','it\\'s','UP'))");
+let [eq] = await conn.query("SELECT COLUMN_TYPE FROM information_schema.columns WHERE TABLE_NAME='enumq_t' AND COLUMN_NAME='st'");
+chk('enum quoted values survive lowercase', eq.length === 1 && eq[0].COLUMN_TYPE.includes("'don't'") && eq[0].COLUMN_TYPE.includes("'UP'") && eq[0].COLUMN_TYPE.startsWith('enum('));
+
 // ── json robustness review round ──
 [r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '{draft}') s`);
 chk('json_set brace-word invalid json quoted', JSON.parse(r.s).b === '{draft}');
