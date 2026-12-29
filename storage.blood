@@ -1160,6 +1160,12 @@ pub struct Engine {
     pub aborted_tx_views: Set<u64>,
     pub snap_deadline_ns: u64,
     pub snap_cancel_flags: Vec<std.sync.Shared<std.sync.Mutex<bool>>>,
+    pub started_ns: u64,
+    pub total_connections: u64,
+    pub active_connections: u64,
+    pub total_queries: u64,
+    pub cfg_wait_timeout_ms: u64,
+    pub cfg_max_packet: u64,
 }
 
 pub fn Engine.release(move eng: Engine) {
@@ -1315,6 +1321,12 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         tx_views: Vec.new_linear(),
         aborted_tx_views: Set.new(),
         snap_deadline_ns: 0u64,
+        started_ns: 0u64,
+        total_connections: 0u64,
+        active_connections: 0u64,
+        total_queries: 0u64,
+        cfg_wait_timeout_ms: 28_800_000u64,
+        cfg_max_packet: 16_777_216u64,
         snap_cancel_flags: Vec.new_linear(),
     }
 }

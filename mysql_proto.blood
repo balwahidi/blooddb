@@ -278,6 +278,47 @@ pub fn verify_mysql_auth(cfg: AuthConfig, auth: ClientAuth, scramble: [u8]) -> b
     diff == 0u8
 }
 
+// Structured lifecycle logging: one key=value line per event on stderr so
+// production log pipelines can parse without scraping human prose.
+// Sanitize one log field: control chars, whitespace, non-printables and `=`
+// become escapes so a crafted username cannot inject log records or fields.
+pub fn log_escape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 61u8 || b == 32u8 {
+            out.push("_")
+        } else if b < 32u8 || b == 127u8 {
+            out.push("\\x")
+            let hex = "0123456789abcdef"
+            out.push(hex[(b >> 4u8).to_u64()..(b >> 4u8).to_u64() + 1u64])
+            out.push(hex[(b & 15u8).to_u64()..(b & 15u8).to_u64() + 1u64])
+        } else {
+            out.push(s[i..i + 1u64])
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn log_wire_event(event: str, conn_id: u64, detail: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let ts = std.sys.Clock.now() / 1_000_000u64
+    if detail.is_empty() {
+        std.sys.Stdio.eprintln("ts=$ts level=info event=$event conn_id=$conn_id")
+    } else {
+        std.sys.Stdio.eprintln("ts=$ts level=info event=$event conn_id=$conn_id $detail")
+    }
+}
+
 // ─── Packet I/O ───────────────────────────────────────────────────────────────
 
 pub struct ConnBuf {
@@ -953,7 +994,7 @@ pub fn handle_mysql_client(
     auth_cfg: AuthConfig,
     sess_wait_timeout_ms: u64,
     max_packet: u64,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     defer std.sys.Net.close_quiet(move fd)
     let cb = ConnBuf.new()
     cb.max_packet = max_packet
@@ -973,6 +1014,7 @@ pub fn handle_mysql_client(
     let (auth_seq, auth_payload) = if auth_pkt is .Some(p) { p } else { return }
     let auth = parse_handshake_response(auth_payload.view_of())
     if !verify_mysql_auth(auth_cfg, auth, scramble.view_of()) {
+        log_wire_event("auth_fail", conn_id, "user=${log_escape(auth.user)}")
         let pw_lbl = if auth.auth_response.len() == 0u64 { "NO" } else { "YES" }
         let err = build_err_packet(1045u16, "28000", "Access denied for user '${auth.user}'@'localhost' (using password: $pw_lbl)")
         queue_packet(mut cb, next_seq(auth_seq), err.view_of())
@@ -980,6 +1022,12 @@ pub fn handle_mysql_client(
         return
     }
     cb.deprecate_eof = (auth.caps & CAP_DEPRECATE_EOF) != 0u32
+
+    std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+        eng.total_connections = eng.total_connections + 1u64
+        eng.active_connections = eng.active_connections + 1u64
+    }
+    log_wire_event("connect", conn_id, "user=${log_escape(auth.user)}")
 
     let sess = Session.new(conn_id, ascii_to_lower(auth.db))
     sess.max_allowed_packet = max_packet
@@ -1040,6 +1088,7 @@ pub fn handle_mysql_client(
             let _ = queue_exec_result(mut cb, next_seq(seq), sess.current_db, res, sess.tx.active, false, false).0
             if !flush_tx(fd, mut cb) { break }
         } else if cmd == COM_QUERY {
+            std.sync.Shared.with_mutex(eng_shared) { mut eng => eng.total_queries = eng.total_queries + 1u64 }
             let sql_raw = std.text.from_utf8_slice(payload.view_of()[1u64..payload.len()]) ?? ""
             let stmts = split_sql_statements(sql_raw)
             if stmts.len() == 0u64 {
@@ -1107,6 +1156,7 @@ pub fn handle_mysql_client(
                     | (payload[3].to_u32() << 16u32)
                     | (payload[4].to_u32() << 24u32)
                 if sess.prepared.get_view(sid) is .Some(ps) {
+                    std.sync.Shared.with_mutex(eng_shared) { mut eng => eng.total_queries = eng.total_queries + 1u64 }
                     let pcount = ps.param_count
                     let ps_sql = ps.sql.clone()
                     let ps_stmt = ps.stmt.clone()
@@ -1139,6 +1189,11 @@ pub fn handle_mysql_client(
             if !flush_tx(fd, mut cb) { break }
         }
     }
+
+    std.sync.Shared.with_mutex(eng_shared) { mut eng =>
+        if eng.active_connections > 0u64 { eng.active_connections = eng.active_connections - 1u64 }
+    }
+    log_wire_event("disconnect", conn_id, "")
 
     // Release any open transaction locks & snapshot pins on disconnect
     if sess.tx.active {
