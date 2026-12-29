@@ -1132,6 +1132,7 @@ pub struct TxPinnedTableMeta {
     pub table: str,
     pub table_id: u64,
     pub cols: Vec<ColDef>,
+    pub idx_epoch: u64,
 }
 
 pub struct TxReadView {
@@ -1157,6 +1158,7 @@ pub struct Engine {
     pub locks: LockManager,
     pub table_locks: Map<str, TableLockEntry>,
     pub recovery_legacy_renames: bool,
+    pub idx_epochs: Map<u64, u64>,
     pub next_tx_id: u64,
     pub data_dir: str,
     pub wal_path: str,
@@ -1266,11 +1268,13 @@ pub fn Engine.ensure_tx_read_view(mut eng: Engine, tx_id: u64, now_ns: u64) -> R
             while ti < tkeys.len() {
                 let tk = tkeys[ti]
                 if d.tables.get_view(tk) is .Some(t) {
+                    let pinned_epoch = if eng.idx_epochs.lookup(t.page_table_id) is .Some(ep) { ep } else { 0u64 }
                     metas.push(TxPinnedTableMeta {
                         db: dk.clone(),
                         table: tk.clone(),
                         table_id: t.page_table_id,
                         cols: t.cols.clone(),
+                        idx_epoch: pinned_epoch,
                     })
                     tids.push(t.page_table_id)
                 }
@@ -1347,6 +1351,7 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         page_store: PageStore.new(RetentionPolicy.default()),
         table_locks: Map.new(),
         recovery_legacy_renames: false,
+        idx_epochs: Map.new(),
         tx_views: Vec.new_linear(),
         aborted_tx_views: Set.new(),
         snap_deadline_ns: 0u64,

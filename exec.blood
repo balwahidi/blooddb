@@ -20,6 +20,44 @@ pub fn recover_from_wal(mut eng: Engine) -> u64 needs { std.sys.Fs, std.sys.Cloc
     recover_snapshot_and_wal(mut eng)
 }
 
+// True when applying this update removes a live index entry (any indexed or
+// primary-key column value changes). Such commits invalidate the live index as
+// a complete candidate source for repeatable-read snapshots pinned before them,
+// so the table's index epoch must bump and force those reads onto the scan path.
+priv fn update_touches_indexed_cols(eng: Engine, t: Table, row_id: u64, new_vals: [Value]) -> bool {
+    if eng.page_store.read_slot(t.page_table_id, row_id) is .Some(old_rs) {
+        let ii: u64 = 0u64
+        while ii < t.indexes.len() {
+            let jj: u64 = 0u64
+            while jj < t.indexes[ii].col_idxs.len() {
+                let cc = t.indexes[ii].col_idxs[jj]
+                if cc < old_rs.vals.len() && cc < new_vals.len {
+                    if Value.cmp(old_rs.vals[cc], new_vals[cc]) != Ordering.Equal {
+                        return true
+                    }
+                }
+                jj = jj + 1u64
+            }
+            ii = ii + 1u64
+        }
+        if t.pk_int_col is .Some(pk_ci) {
+            if pk_ci < old_rs.vals.len() && pk_ci < new_vals.len {
+                if Value.cmp(old_rs.vals[pk_ci], new_vals[pk_ci]) != Ordering.Equal {
+                    return true
+                }
+            }
+        }
+        false
+    } else {
+        true
+    }
+}
+
+priv fn bump_idx_epoch(mut eng: Engine, table_id: u64) {
+    let cur_ep = if eng.idx_epochs.lookup(table_id) is .Some(ep) { ep } else { 0u64 }
+    eng.idx_epochs.insert(table_id, cur_ep + 1u64)
+}
+
 priv fn apply_committed_ops_direct(mut eng: Engine, ops: [TxOp]) {
     let i: u64 = 0u64
     while i < ops.len {
@@ -30,8 +68,16 @@ priv fn apply_committed_ops_direct(mut eng: Engine, ops: [TxOp]) {
             if d.tables.remove(tbl_k) is .Some(t) {
                 match op.kind {
                     .Insert => { let _ = t.insert_row_direct(mut eng.page_store, op.vals.clone()) }
-                    .Update => { let _ = t.update_row_direct(mut eng.page_store, op.row_id, op.vals.clone()) }
-                    .Delete => { t.delete_row_direct(mut eng.page_store, op.row_id) }
+                    .Update => {
+                        if update_touches_indexed_cols(eng, t, op.row_id, op.vals.view_of()) {
+                            bump_idx_epoch(mut eng, t.page_table_id)
+                        }
+                        let _ = t.update_row_direct(mut eng.page_store, op.row_id, op.vals.clone())
+                    }
+                    .Delete => {
+                        bump_idx_epoch(mut eng, t.page_table_id)
+                        t.delete_row_direct(mut eng.page_store, op.row_id)
+                    }
                     .AutoInc => {
                         let nxt = op.row_id.to_i64()
                         if nxt > t.auto_inc { t.auto_inc = nxt }
@@ -746,7 +792,9 @@ pub fn execute_stmt(
                             return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded during TRUNCATE TABLE" }
                         }
                     }
+                    let trunc_ptid = t.page_table_id
                     t.truncate(mut eng.page_store)
+                    bump_idx_epoch(mut eng, trunc_ptid)
                     d.tables.insert(tbl_k, move t)
                     found = true
                 }
@@ -765,7 +813,9 @@ pub fn execute_stmt(
             let found = false
             if eng.dbs.remove(target_db) is .Some(d) {
                 if d.tables.remove(tbl_k) is .Some(t) {
+                    let cidx_ptid = t.page_table_id
                     add_index_to_table(mut t, eng.page_store, def.clone())
+                    bump_idx_epoch(mut eng, cidx_ptid)
                     d.tables.insert(tbl_k, move t)
                     found = true
                 }
@@ -976,7 +1026,11 @@ pub fn execute_stmt(
                     if did_rename {
                         t.name = rename_raw.clone()
                     }
+                    let alter_ptid = t.page_table_id
                     d.tables.insert(rename_to.clone(), move t)
+                    // any ALTER invalidates live-index candidacy for snapshots pinned
+                    // before it (schema/index mutation), forcing the exact scan path
+                    bump_idx_epoch(mut eng, alter_ptid)
                     // keep foreign key references consistent: child tables pointing
                     // at the old parent name must follow the rename, otherwise their
                     // parent lookups silently skip and accept orphan rows
@@ -2076,8 +2130,16 @@ priv fn apply_canonical_ops(mut eng: Engine, canon: [TxOp]) {
             if d.tables.remove(tbl_key) is .Some(t) {
                 match op.kind {
                     .Insert => { let _ = t.insert_row_direct(mut eng.page_store, op.vals.clone()) }
-                    .Update => { let _ = t.update_row_direct(mut eng.page_store, op.row_id, op.vals.clone()) }
-                    .Delete => { t.delete_row_direct(mut eng.page_store, op.row_id) }
+                    .Update => {
+                        if update_touches_indexed_cols(eng, t, op.row_id, op.vals.view_of()) {
+                            bump_idx_epoch(mut eng, t.page_table_id)
+                        }
+                        let _ = t.update_row_direct(mut eng.page_store, op.row_id, op.vals.clone())
+                    }
+                    .Delete => {
+                        bump_idx_epoch(mut eng, t.page_table_id)
+                        t.delete_row_direct(mut eng.page_store, op.row_id)
+                    }
                     .AutoInc => {
                         let nxt = op.row_id.to_i64()
                         if nxt > t.auto_inc { t.auto_inc = nxt }
@@ -3080,6 +3142,33 @@ priv fn extract_match_query(w: Expr, eng: Engine, sess: Session, params: [Value]
     }
 }
 
+
+// Read one row image and its generation from a pinned multi-table snapshot,
+// using the same page geometry as the live page store.
+priv fn multi_pin_read_slot(snap: MultiPinnedSnapshot, table_id: u64, row_id: u64) -> Option<(RowSlot, u64)> {
+    let tv = snap.tables.view_linear()
+    let ti: u64 = 0u64
+    while ti < tv.len {
+        if tv[ti].table_id == table_id {
+            if row_id >= tv[ti].row_count { return .None }
+            let p_idx = row_id / tv[ti].page_rows
+            let off = row_id % tv[ti].page_rows
+            let pv = tv[ti].pages.view_linear()
+            if p_idx >= pv.len { return .None }
+            return std.sync.Shared.with(pv[p_idx]) { pg =>
+                if off < pg.lens.len() {
+                    let g = if off < pg.gens.len() { pg.gens[off] } else { 0u64 }
+                    Option.Some((pg.read_flat_slot(off), g))
+                } else {
+                    Option.None
+                }
+            }
+        }
+        ti = ti + 1u64
+    }
+    .None
+}
+
 // Fast indexed lookup when WHERE has simple `col = lit` or `MATCH(...) AGAINST(...)` on a single base table
 priv fn try_indexed_scan(
     eng: Engine,
@@ -3089,7 +3178,10 @@ priv fn try_indexed_scan(
     where_opt: Option<Expr>,
     params: [Value],
 ) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
-    if sess.tx.active && !sess.tx_current_read && sess.tx.isolation_level == "REPEATABLE READ" { return .None }
+    // REPEATABLE READ consistent reads probe the live index but read row
+    // images from the transaction's pinned snapshot, so they stay correct
+    // under concurrent commits without falling back to full-table scans.
+    let rr_pin = sess.tx.active && !sess.tx_current_read && sess.tx.isolation_level == "REPEATABLE READ"
     if where_opt is .Some(w) {
         if extract_eq_pred(w, eng, sess, params) is .Some((col_name, val)) {
             if eng.dbs.get_view(db_k) is .Some(d) {
@@ -3114,10 +3206,59 @@ priv fn try_indexed_scan(
                             if t.lookup_by_col(ci, lookup_val) is .Some(rids) {
                                 let out: Vec<LiveRow> = []
                                 let hit_keys: Map<str, bool> = Map.new()
+                                // locate the pinned snapshot for RR consistent reads;
+                                // when the table is not covered by the pinned view,
+                                // decline to the full scan which handles that edge
+                                let pin_ok = false
+                                let pin_missing = false
+                                if rr_pin {
+                                    let vv = eng.tx_views.view_linear()
+                                    let vi: u64 = 0u64
+                                    while vi < vv.len {
+                                        if vv[vi].tx_id == sess.tx.tx_id {
+                                            let mi: u64 = 0u64
+                                            while mi < vv[vi].metas.len() {
+                                                if vv[vi].metas[mi].db == db_k && vv[vi].metas[mi].table == tbl_k {
+                                                    // The live index is only a complete candidate
+                                                    // source for the pinned snapshot when no
+                                                    // index-entry removal (delete or indexed-column
+                                                    // update) committed after the pin, and the schema
+                                                    // is unchanged. Otherwise decline to the scan.
+                                                    let pin_ep = vv[vi].metas[mi].idx_epoch
+                                                    let live_ep = if eng.idx_epochs.lookup(t.page_table_id) is .Some(ep2) { ep2 } else { 0u64 }
+                                                    if pin_ep == live_ep && vv[vi].metas[mi].cols.len() == t.cols.len() && vv[vi].metas[mi].table_id == t.page_table_id {
+                                                        pin_ok = true
+                                                    }
+                                                    break
+                                                }
+                                                mi = mi + 1u64
+                                            }
+                                            break
+                                        }
+                                        vi = vi + 1u64
+                                    }
+                                    if !pin_ok { pin_missing = true }
+                                }
+                                if pin_missing { return .None }
                                 let i: u64 = 0u64
                                 while i < rids.len() {
                                     let rid = rids[i]
-                                    if eng.page_store.read_slot(t.page_table_id, rid) is .Some(rs) {
+                                    if rr_pin {
+                                        let vv2 = eng.tx_views.view_linear()
+                                        let vi2: u64 = 0u64
+                                        while vi2 < vv2.len {
+                                            if vv2[vi2].tx_id == sess.tx.tx_id {
+                                                if multi_pin_read_slot(vv2[vi2].snap, t.page_table_id, rid) is .Some((rs, rg)) {
+                                                    if rs.alive {
+                                                        hit_keys.insert("${rid}:${rg}", true)
+                                                        out.push(LiveRow { row_id: rid, row_gen: rg, vals: rs.vals.clone() })
+                                                    }
+                                                }
+                                                break
+                                            }
+                                            vi2 = vi2 + 1u64
+                                        }
+                                    } else if eng.page_store.read_slot(t.page_table_id, rid) is .Some(rs) {
                                         if rs.alive {
                                             let rg = eng.page_store.read_slot_gen(t.page_table_id, rid)
                                             hit_keys.insert("${rid}:${rg}", true)
@@ -3210,7 +3351,7 @@ priv fn try_indexed_scan(
         // range and full-text probes do not merge the transaction overlay, so
         // they are only safe before this transaction has written the table —
         // otherwise committed-only candidates would overwrite uncommitted work
-        if !tx_touches_table(sess.tx, db_k, tbl_k) && extract_range_pred(w, tbl_k, tbl_k, eng, sess, params) is .Some((col_name, lo_val, hi_val)) {
+        if !rr_pin && !tx_touches_table(sess.tx, db_k, tbl_k) && extract_range_pred(w, tbl_k, tbl_k, eng, sess, params) is .Some((col_name, lo_val, hi_val)) {
             if Value.as_i64(lo_val) is .Some(lo_i) && Value.as_i64(hi_val) is .Some(hi_i) {
                 let width_u: u64 = if hi_i >= lo_i { hi_i.to_u64() - lo_i.to_u64() } else { 9999u64 }
                 if hi_i >= lo_i && width_u <= 4096u64 {
@@ -3265,7 +3406,7 @@ priv fn try_indexed_scan(
                 }
             }
         }
-        if !tx_touches_table(sess.tx, db_k, tbl_k) && extract_match_query(w, eng, sess, params) is .Some(q_text) {
+        if !rr_pin && !tx_touches_table(sess.tx, db_k, tbl_k) && extract_match_query(w, eng, sess, params) is .Some(q_text) {
             if eng.dbs.get_view(db_k) is .Some(d) {
                 if d.tables.get_view(tbl_k) is .Some(t) {
                     if t.fulltext.len() > 0u64 {
