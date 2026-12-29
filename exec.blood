@@ -4438,6 +4438,53 @@ priv fn int_key_bytes(n: i64) -> Vec<u8> {
     r
 }
 
+// Insertion permutation matching the generic path's ordering exactly, for
+// mixed-class sort columns where Value.cmp is non-transitive.
+priv fn jg_insertion_perm(rows: [JoinedRow], ocols: [u64], odesc: [bool]) -> Vec<u64> {
+    let n = rows.len
+    let idx: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        idx.push(i)
+        i = i + 1u64
+    }
+    let s: u64 = 1u64
+    while s < n {
+        let j = s
+        while j > 0u64 {
+            if jg_rows_cmp(rows[idx[j - 1u64]], rows[idx[j]], ocols, odesc) == Ordering.Greater {
+                let tmp = idx[j - 1u64]
+                idx[j - 1u64] = idx[j]
+                idx[j] = move tmp
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        s = s + 1u64
+    }
+    idx
+}
+
+priv fn jg_keys_homogeneous(rows: [JoinedRow], ocols: [u64]) -> bool {
+    let masks: Vec<u64> = []
+    let z: u64 = 0u64
+    while z < ocols.len { masks.push(0u64); z = z + 1u64 }
+    let i: u64 = 0u64
+    while i < rows.len {
+        let ki: u64 = 0u64
+        while ki < ocols.len {
+            let m = sort_key_class_mask(rows[i].eval_row.vals[ocols[ki]])
+            if m == 4u64 { return false }
+            masks[ki] = masks[ki] | m
+            if masks[ki] == 3u64 { return false }
+            ki = ki + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 // Stable bottom-up merge sort over row indices for grouped-join output.
 priv fn jg_rows_cmp(ar: JoinedRow, br: JoinedRow, ocols: [u64], odesc: [bool]) -> Ordering {
     let ki: u64 = 0u64
@@ -4675,7 +4722,15 @@ priv fn try_fast_join_group_probe(
                 } else { return .None }
             } else { return .None }
         } else if oe.expr is .Col { table, name } {
-            if !table.is_empty() { return .None }
+            // a table qualifier is accepted only when it names the probe side:
+            // every orderable output column is probe-derived, so anything else
+            // is either meaningless here or ambiguous — decline those
+            if !table.is_empty() {
+                let qt = ascii_to_lower(table)
+                let ptbl_chk = if probe_side == 1u64 { ltbl.clone() } else { rtbl.clone() }
+                let pal_chk = if probe_side == 1u64 { lalias.clone() } else { ralias.clone() }
+                if qt != ptbl_chk && qt != pal_chk { return .None }
+            }
             let oname = ascii_to_lower(name)
             let ai2: u64 = 0u64
             while ai2 < sel.items.len() {
@@ -4793,48 +4848,50 @@ priv fn try_fast_join_group_probe(
                                     while z < naggs { st_row.push(fast_agg_state_new()); z = z + 1u64 }
                                     gstates.push(move st_row)
                                 }
-                                let mi: u64 = 0u64
-                                while mi < mult && !bail {
-                                    if mult > 1u64 && (mi & 255u64) == 255u64 && eng.is_snapshot_aborted() { bail = true }
-                                    let ai: u64 = 0u64
-                                    while ai < naggs {
-                                        let (akind, acol) = jaggs[ai]
-                                        let av: Value = if akind == .CountStar {
-                                            .Int(1)
-                                        } else if acol < pg.lens[si].to_u64() {
-                                            pg.flat[si * pg.ncols + acol].clone()
-                                        } else { .Null }
-                                        if akind == .CountStar {
-                                            gstates[gix][ai].count = gstates[gix][ai].count + 1u64
-                                        } else if akind == .CountCol {
-                                            if !Value.is_null(av) { gstates[gix][ai].count = gstates[gix][ai].count + 1u64 }
-                                        } else if akind == .Sum {
-                                            if !Value.is_null(av) {
-                                                let prev_opt = gstates[gix][ai].sum_val.clone()
-                                                gstates[gix][ai].sum_val = if prev_opt is .Some(prev) {
-                                                    .Some(eval_arith(.Add, prev, av))
-                                                } else { .Some(av) }
-                                            }
-                                        } else if akind == .Avg {
-                                            if !Value.is_null(av) {
-                                                if Value.as_decimal(av) is .Some(dv) {
-                                                    gstates[gix][ai].sum_dec = Decimal.add(gstates[gix][ai].sum_dec, dv)
-                                                    gstates[gix][ai].count = gstates[gix][ai].count + 1u64
-                                                }
-                                            }
-                                        } else {
-                                            if !Value.is_null(av) {
-                                                let is_max = akind == .Max
-                                                let prev_opt = gstates[gix][ai].best.clone()
-                                                gstates[gix][ai].best = if prev_opt is .Some(prev) {
-                                                    let cmp_v = Value.cmp(av.clone(), prev)
-                                                    if (is_max && cmp_v == Ordering.Greater) || (!is_max && cmp_v == Ordering.Less) { .Some(av) } else { .Some(prev) }
-                                                } else { .Some(av) }
+                                // multiplicity applied in O(1): counts scale by mult,
+                                // MIN/MAX are fanout-idempotent, SUM/AVG scale the addend
+                                if mult > 9_223_372_036_854_775_807u64 {
+                                    bail = true
+                                }
+                                let ai: u64 = 0u64
+                                while ai < naggs && !bail {
+                                    let (akind, acol) = jaggs[ai]
+                                    let av: Value = if akind == .CountStar {
+                                        .Int(1)
+                                    } else if acol < pg.lens[si].to_u64() {
+                                        pg.flat[si * pg.ncols + acol].clone()
+                                    } else { .Null }
+                                    if akind == .CountStar {
+                                        gstates[gix][ai].count = gstates[gix][ai].count + mult
+                                    } else if akind == .CountCol {
+                                        if !Value.is_null(av) { gstates[gix][ai].count = gstates[gix][ai].count + mult }
+                                    } else if akind == .Sum {
+                                        if !Value.is_null(av) {
+                                            let scaled = if mult == 1u64 { av.clone() } else { eval_arith(.Mul, av, .Int(mult.to_i64())) }
+                                            let prev_opt = gstates[gix][ai].sum_val.clone()
+                                            gstates[gix][ai].sum_val = if prev_opt is .Some(prev) {
+                                                .Some(eval_arith(.Add, prev, scaled))
+                                            } else { .Some(scaled) }
+                                        }
+                                    } else if akind == .Avg {
+                                        if !Value.is_null(av) {
+                                            if Value.as_decimal(av) is .Some(dv) {
+                                                let scaled = if mult == 1u64 { dv } else { Decimal.mul(dv, Decimal { val: mult.to_i64(), scale: 0u8 }) }
+                                                gstates[gix][ai].sum_dec = Decimal.add(gstates[gix][ai].sum_dec, scaled)
+                                                gstates[gix][ai].count = gstates[gix][ai].count + mult
                                             }
                                         }
-                                        ai = ai + 1u64
+                                    } else {
+                                        if !Value.is_null(av) {
+                                            let is_max = akind == .Max
+                                            let prev_opt = gstates[gix][ai].best.clone()
+                                            gstates[gix][ai].best = if prev_opt is .Some(prev) {
+                                                let cmp_v = Value.cmp(av.clone(), prev)
+                                                if (is_max && cmp_v == Ordering.Greater) || (!is_max && cmp_v == Ordering.Less) { .Some(av) } else { .Some(prev) }
+                                            } else { .Some(av) }
+                                        }
                                     }
-                                    mi = mi + 1u64
+                                    ai = ai + 1u64
                                 }
                             }
                         } else if !(pkv is .Null) {
@@ -4881,7 +4938,11 @@ priv fn try_fast_join_group_probe(
     }
     if ocols.len() > 0u64 && out.len() > 1u64 {
         if eng.is_snapshot_aborted() { return .Some((cols, [])) }
-        let perm = jg_sort_perm(out.view_of(), ocols.view_of(), odesc.view_of())
+        let perm = if jg_keys_homogeneous(out.view_of(), ocols.view_of()) {
+            jg_sort_perm(out.view_of(), ocols.view_of(), odesc.view_of())
+        } else {
+            jg_insertion_perm(out.view_of(), ocols.view_of(), odesc.view_of())
+        }
         let sorted: Vec<JoinedRow> = []
         let pi2: u64 = 0u64
         while pi2 < perm.len() {
@@ -4893,10 +4954,9 @@ priv fn try_fast_join_group_probe(
     if off_n > 0u64 || lim_n < 1_000_000_000u64 {
         let sliced: Vec<JoinedRow> = []
         let start_ix = off_n
-        let end_ix = {
-            let e = start_ix + lim_n
-            if e < out.len() { e } else { out.len() }
-        }
+        let rem = if start_ix < out.len() { out.len() - start_ix } else { 0u64 }
+        let take = if lim_n < rem { lim_n } else { rem }
+        let end_ix = start_ix + take
         let ri = start_ix
         while ri < end_ix && ri < out.len() {
             sliced.push(out[ri].clone())
