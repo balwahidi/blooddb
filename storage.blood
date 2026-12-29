@@ -651,6 +651,18 @@ pub struct LockManager {
     pub row_locks: Map<str, u64>,      // lock_key -> owner tx_id
     pub tx_held: Map<u64, Vec<str>>,   // tx_id -> held lock keys
     pub wait_for: Map<u64, u64>,       // waiter tx_id -> holder tx_id
+    key_waiters: Map<str, Vec<u64>>,   // lock_key -> persistent FIFO waiter tx_ids
+    tx_wait_key: Map<u64, str>,        // waiter tx_id -> queued lock_key
+    last_wait_key: Map<u64, str>,      // waiter tx_id -> most recently blocked lock_key
+    last_wait_holder: Map<u64, u64>,   // waiter tx_id -> most recent lock/queue blocker
+    wake_flag: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+// One-shot lock-release generation token. A waiter captures the current token
+// while Mutex<Engine> is held, then parks outside the mutex until any commit or
+// rollback releases row locks (or its own lock-wait deadline expires).
+pub struct LockWakeToken {
+    pub flag: std.sync.Shared<std.sync.WaitFlag>,
 }
 
 pub fn LockManager.new() -> LockManager {
@@ -658,7 +670,39 @@ pub fn LockManager.new() -> LockManager {
         row_locks: Map.new(),
         tx_held: Map.new(),
         wait_for: Map.new(),
+        key_waiters: Map.new(),
+        tx_wait_key: Map.new(),
+        last_wait_key: Map.new(),
+        last_wait_holder: Map.new(),
+        wake_flag: std.sync.Shared.new(std.sync.WaitFlag.new()),
     }
+}
+
+pub fn LockManager.release(move lm: LockManager) {
+    std.sync.Shared.release(move lm.wake_flag)
+}
+
+pub fn LockManager.wake_token(lm: LockManager) -> LockWakeToken {
+    LockWakeToken { flag: std.sync.Shared.share(lm.wake_flag) }
+}
+
+// Park outside Mutex<Engine> until this lock-release generation is notified or
+// the caller's deadline passes. The token is always consumed exactly once.
+pub fn wait_lock_release(move token: LockWakeToken, deadline_ns: u64) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let woke = if now < deadline_ns {
+        std.sync.Shared.with(token.flag) { wf =>
+            wf.wait_timeout(deadline_ns - now)
+        }
+    } else {
+        false
+    }
+    std.sync.Shared.release(move token.flag)
+    woke
+}
+
+pub fn consume_lock_wake_token(move token: LockWakeToken) {
+    std.sync.Shared.release(move token.flag)
 }
 
 pub fn make_row_lock_key(db: str, table: str, row_id: u64) -> str {
@@ -672,30 +716,177 @@ pub enum LockAcquireResult {
     Deadlock,
 }
 
+
+priv fn signal_lock_release(mut lm: LockManager) {
+    std.sync.Shared.with(lm.wake_flag) { wf => wf.notify_all() }
+    let fresh = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let old = std.mem.replace(mut lm.wake_flag, move fresh)
+    std.sync.Shared.release(move old)
+}
+
+// Wake one lock-release generation for non-row gates that reuse the bounded
+// 1205 retry loop (currently checkpoint-boundary draining). This is rare and
+// deliberately global because those waiters are not row-key waiters.
+pub fn LockManager.signal_wake(mut lm: LockManager) {
+    signal_lock_release(mut lm)
+}
+
+// Remove a transaction from whichever persistent FIFO queue it occupies.
+// Returns true when the removed transaction was the head whose removal can
+// expose a new head waiter.
+priv fn unregister_waiter_inner(mut lm: LockManager, tx_id: u64) -> bool {
+    let was_head = false
+    let existed = false
+    if lm.tx_wait_key.remove(tx_id) is .Some(key) {
+        existed = true
+        if lm.key_waiters.remove(key) is .Some(q) {
+            was_head = q.len() > 0u64 && q[0] == tx_id
+            let kept: Vec<u64> = []
+            let i: u64 = 0u64
+            while i < q.len() {
+                if q[i] != tx_id { kept.push(q[i]) }
+                i = i + 1u64
+            }
+            if kept.len() > 0u64 {
+                lm.key_waiters.insert(move key, move kept)
+            }
+        }
+    }
+    was_head && existed
+}
+
+pub fn LockManager.unregister_waiter(mut lm: LockManager, tx_id: u64) {
+    let _ = lm.wait_for.remove(tx_id)
+    let _ = lm.last_wait_key.remove(tx_id)
+    let _ = lm.last_wait_holder.remove(tx_id)
+    let _ = unregister_waiter_inner(mut lm, tx_id)
+}
+
+// Timeout/abort cleanup must wake the newly exposed FIFO head immediately;
+// otherwise remaining waiters could sleep until their own deadlines even though
+// the row is already free.
+pub fn LockManager.unregister_waiter_and_wake(mut lm: LockManager, tx_id: u64) {
+    let _ = lm.wait_for.remove(tx_id)
+    let _ = lm.last_wait_key.remove(tx_id)
+    let _ = lm.last_wait_holder.remove(tx_id)
+    if unregister_waiter_inner(mut lm, tx_id) {
+        signal_lock_release(mut lm)
+    }
+}
+
+// Register a waiter after its statement returns a lock-wait error. The queue
+// survives the retry sleep, so the next wake preserves FIFO ordering instead of
+// becoming a mutex race. Re-registering the same transaction is a no-op.
+pub fn LockManager.register_waiter(mut lm: LockManager, tx_id: u64, key: str) {
+    if lm.tx_wait_key.lookup(tx_id) is .Some(old_key) {
+        if old_key == key { return }
+        // A retry that now blocks on a different row must release its reservation
+        // on the previous row. If it was that queue's head, wake the waiter it was
+        // unnecessarily hiding even though no row lock changed ownership.
+        if unregister_waiter_inner(mut lm, tx_id) {
+            signal_lock_release(mut lm)
+        }
+    }
+    let q = lm.key_waiters.remove(key) ?? []
+    if !q.contains(tx_id) { q.push(tx_id) }
+    lm.key_waiters.insert(key.clone(), move q)
+    lm.tx_wait_key.insert(tx_id, key.clone())
+}
+
+pub fn LockManager.register_last_waiter(mut lm: LockManager, tx_id: u64) {
+    if lm.last_wait_key.lookup(tx_id) is .Some(key) {
+        lm.register_waiter(tx_id, key)
+        if lm.last_wait_holder.lookup(tx_id) is .Some(holder) {
+            lm.wait_for.insert(tx_id, holder)
+        }
+    }
+}
+
+// 0 = not queued, 1 = queue head may retry, 2 = queued behind another waiter.
+pub fn LockManager.wait_turn(lm: LockManager, tx_id: u64) -> u64 {
+    if lm.tx_wait_key.lookup(tx_id) is .Some(key) {
+        if lm.key_waiters.get_view(key) is .Some(q) {
+            if q.len() > 0u64 && q[0] == tx_id { return 1u64 }
+            return 2u64
+        }
+    }
+    0u64
+}
+
+
+// A wait-for edge waiter -> holder only represents a genuine dependency while
+// the holder still holds the exact lock the waiter is blocked on. Retry-driven
+// waits (checkpoint draining, FIFO queue positions) go stale the moment the
+// blocker releases or never held the row: following those edges fabricates
+// deadlock cycles that cannot exist (e.g. two autocommit writers trading the
+// same hot row across checkpoint-drain retries). True hold-and-wait deadlock
+// cycles consist purely of held-lock edges, so validating each hop against the
+// live lock table preserves every real detection while killing false ones.
+priv fn lock_edge_valid(lm: LockManager, waiter: u64, holder: u64) -> bool {
+    if lm.last_wait_key.lookup(waiter) is .Some(k) {
+        if lm.row_locks.lookup(k) is .Some(h) {
+            return h == holder
+        }
+    }
+    false
+}
+
+priv fn lock_would_deadlock(lm: LockManager, tx_id: u64, blocker: u64) -> bool {
+    let cur = blocker
+    let hops: u64 = 0u64
+    while hops < 64u64 {
+        if cur == tx_id { return true }
+        if lm.wait_for.lookup(cur) is .Some(nxt) {
+            if !lock_edge_valid(lm, cur, nxt) { break }
+            cur = nxt
+            hops = hops + 1u64
+        } else {
+            break
+        }
+    }
+    false
+}
+
+// Clear waiter metadata only when the transaction is acquiring the exact key
+// whose FIFO reservation it holds. Re-acquiring earlier rows in a multi-row
+// retry must not surrender its place on the still-blocked row.
+priv fn clear_waiter_reservation_for_key(mut lm: LockManager, tx_id: u64, key: str) {
+    if lm.tx_wait_key.lookup(tx_id) is .Some(wait_key) {
+        if wait_key == key {
+            lm.unregister_waiter(tx_id)
+        }
+    } else {
+        let _ = lm.wait_for.remove(tx_id)
+        let _ = lm.last_wait_key.remove(tx_id)
+        let _ = lm.last_wait_holder.remove(tx_id)
+    }
+}
+
 pub fn LockManager.try_acquire(mut lm: LockManager, tx_id: u64, key: str) -> LockAcquireResult {
     if lm.row_locks.lookup(key) is .Some(holder) {
         if holder == tx_id {
-            let _ = lm.wait_for.remove(tx_id)
+            clear_waiter_reservation_for_key(mut lm, tx_id, key)
             return .Acquired
         }
-        // Check wait-for graph for cycle: walk from holder -> ... -> tx_id
-        let cur = holder
-        let hops: u64 = 0u64
-        while hops < 64u64 {
-            if cur == tx_id {
-                return .Deadlock
-            }
-            if lm.wait_for.lookup(cur) is .Some(nxt) {
-                cur = nxt
-                hops = hops + 1u64
-            } else {
-                break
-            }
+        if lock_would_deadlock(lm, tx_id, holder) {
+            return .Deadlock
         }
         lm.wait_for.insert(tx_id, holder)
+        lm.last_wait_key.insert(tx_id, key.clone())
+        lm.last_wait_holder.insert(tx_id, holder)
         return .Blocked(holder)
     }
-    let _ = lm.wait_for.remove(tx_id)
+    if lm.key_waiters.get_view(key) is .Some(q) {
+        if q.len() > 0u64 && q[0] != tx_id {
+            if lock_would_deadlock(lm, tx_id, q[0]) {
+                return .Deadlock
+            }
+            lm.last_wait_key.insert(tx_id, key.clone())
+            lm.last_wait_holder.insert(tx_id, q[0])
+            return .Blocked(q[0])
+        }
+    }
+    clear_waiter_reservation_for_key(mut lm, tx_id, key)
     lm.row_locks.insert(key.clone(), tx_id)
     let held = lm.tx_held.remove(tx_id) ?? []
     held.push(key.clone())
@@ -727,16 +918,24 @@ pub fn LockManager.has_other_tx_lock_on_table(lm: LockManager, db: str, table: s
 
 pub fn LockManager.release_all(mut lm: LockManager, tx_id: u64) {
     let _ = lm.wait_for.remove(tx_id)
+    let released_any = false
     if lm.tx_held.remove(tx_id) is .Some(held) {
         let i: u64 = 0u64
         while i < held.len() {
             if lm.row_locks.lookup(held[i]) is .Some(owner) {
                 if owner == tx_id {
                     let _ = lm.row_locks.remove(held[i])
+                    released_any = true
                 }
             }
             i = i + 1u64
         }
+    }
+    if released_any {
+        // Close the current one-shot generation and atomically install a fresh
+        // one while still under Mutex<Engine>. Waiters that already captured the
+        // old generation wake immediately; later waiters capture the fresh one.
+        signal_lock_release(mut lm)
     }
 }
 
@@ -854,6 +1053,7 @@ pub struct Session {
     pub fk_checks: bool,
     pub lock_wait_timeout_ms: u64,
     pub max_statement_time_ms: u64,
+    pub max_allowed_packet: u64,
     pub last_insert_id: u64,
     pub affected_rows: u64,
     pub found_rows: u64,
@@ -879,6 +1079,7 @@ pub fn Session.new(conn_id: u64, default_db: str) -> Session {
         fk_checks: true,
         lock_wait_timeout_ms: 5000u64,
         max_statement_time_ms: 0u64,
+        max_allowed_packet: 16_777_216u64,
         last_insert_id: 0u64,
         affected_rows: 0u64,
         found_rows: 0u64,
@@ -959,6 +1160,12 @@ pub struct Engine {
     pub aborted_tx_views: Set<u64>,
     pub snap_deadline_ns: u64,
     pub snap_cancel_flags: Vec<std.sync.Shared<std.sync.Mutex<bool>>>,
+    pub started_ns: u64,
+    pub total_connections: u64,
+    pub active_connections: u64,
+    pub total_queries: u64,
+    pub cfg_wait_timeout_ms: u64,
+    pub cfg_max_packet: u64,
 }
 
 pub fn Engine.release(move eng: Engine) {
@@ -968,6 +1175,7 @@ pub fn Engine.release(move eng: Engine) {
     Vec.drain_with(move eng.snap_cancel_flags) { move fl =>
         std.sync.Shared.release_mutex(move fl)
     }
+    eng.locks.release()
     eng.page_store.release()
 }
 
@@ -1113,6 +1321,12 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         tx_views: Vec.new_linear(),
         aborted_tx_views: Set.new(),
         snap_deadline_ns: 0u64,
+        started_ns: 0u64,
+        total_connections: 0u64,
+        active_connections: 0u64,
+        total_queries: 0u64,
+        cfg_wait_timeout_ms: 28_800_000u64,
+        cfg_max_packet: 16_777_216u64,
         snap_cancel_flags: Vec.new_linear(),
     }
 }
@@ -1233,4 +1447,39 @@ test "storage table indexes fulltext and deadlock detection" {
     assert lm.try_acquire(2u64, "db.t:1") == .Deadlock
     lm.release_all(1u64)
     lm.release_all(2u64)
+    lm.release()
+}
+
+test "row lock FIFO reservations follow the currently blocked key" {
+    let lm = LockManager.new()
+    assert lm.try_acquire(1u64, "db.t:a") == .Acquired
+    assert lm.try_acquire(1u64, "db.t:b") == .Acquired
+    assert lm.try_acquire(2u64, "db.t:z") == .Acquired
+
+    assert lm.try_acquire(2u64, "db.t:a") == .Blocked(1u64)
+    lm.register_waiter(2u64, "db.t:a")
+    lm.register_waiter(3u64, "db.t:a")
+    assert lm.wait_turn(2u64) == 1u64
+    assert lm.wait_turn(3u64) == 2u64
+
+    // Re-acquiring rows already held by the same transaction, or acquiring other
+    // free rows while retrying a multi-row statement, must not surrender FIFO
+    // position on the row that is still blocked.
+    assert lm.try_acquire(2u64, "db.t:z") == .Acquired
+    assert lm.try_acquire(2u64, "db.t:y") == .Acquired
+    assert lm.wait_turn(2u64) == 1u64
+    assert lm.wait_turn(3u64) == 2u64
+
+    // Once the retry blocks on a different row, its reservation moves there and
+    // exposes the next waiter on the old row instead of continuing to hide it.
+    assert lm.try_acquire(2u64, "db.t:b") == .Blocked(1u64)
+    lm.register_waiter(2u64, "db.t:b")
+    assert lm.wait_turn(2u64) == 1u64
+    assert lm.wait_turn(3u64) == 1u64
+
+    lm.unregister_waiter(2u64)
+    lm.unregister_waiter(3u64)
+    lm.release_all(1u64)
+    lm.release_all(2u64)
+    lm.release()
 }

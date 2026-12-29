@@ -82,6 +82,7 @@ async function runWriters(db, mode, numWorkers, durationMs, extraAsyncFn) {
   let stop = false;
   let errors = 0;
   let commits = 0;
+  const errnos = {};
   const t0 = performance.now();
 
   const workers = conns.map(async (c, wi) => {
@@ -99,6 +100,8 @@ async function runWriters(db, mode, numWorkers, durationMs, extraAsyncFn) {
         commits++;
       } catch (e) {
         errors++;
+        const k = `${e.errno || "??"}:${(e.sqlMessage || e.message || "").slice(0, 60)}`;
+        errnos[k] = (errnos[k] || 0) + 1;
       }
     }
   });
@@ -111,7 +114,7 @@ async function runWriters(db, mode, numWorkers, durationMs, extraAsyncFn) {
   extraRes = await extraPromise;
   const elapsedSec = (performance.now() - t0) / 1000;
   for (const c of conns) await c.end().catch(() => {});
-  return { stats: summarize(lats, elapsedSec), commits, errors, extraRes };
+  return { stats: summarize(lats, elapsedSec), commits, errors, errnos, extraRes };
 }
 
 async function main() {
@@ -375,6 +378,11 @@ async function main() {
     const [preAccts] = await admin.query("SELECT id, tx_cnt, bal FROM accts ORDER BY id");
     const [[hotRow]] = await admin.query("SELECT tx_cnt AS c, bal AS b FROM hot_acct WHERE id = 1");
     const expSepCommits = sepBase.commits + sepMixed.commits + sepOverlap.commits;
+    for (const [label, r] of [["sepBase", sepBase], ["sepMixed", sepMixed], ["sepOverlap", sepOverlap], ["hotBase", hotBase], ["hotMixed", hotMixed]]) {
+      if (r.errors > 0) {
+        throw new Error(`${label} writer errors (errno counts): ${JSON.stringify(r.errnos)}`);
+      }
+    }
     const expHotCommits = hotBase.commits + hotMixed.commits;
     if (Number(acctSum.c) !== expSepCommits || Math.round(Number(acctSum.b) * 100) !== expSepCommits * 125) {
       throw new Error(`Separate-row money mismatch: db=(${acctSum.c}, ${acctSum.b}), exp=(${expSepCommits}, ${(expSepCommits * 1.25).toFixed(2)})`);
