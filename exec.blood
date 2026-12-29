@@ -3024,6 +3024,7 @@ struct FastAggSpec {
     col_idx: Option<u64>,
     arg_expr: Option<Expr>,
     arg_src: Option<Expr>,
+    distinct: bool,
     item_ix: u64,
 }
 
@@ -3060,6 +3061,7 @@ struct FastAggState {
     sum_val: Option<Value>,
     sum_dec: Decimal,
     best: Option<Value>,
+    distinct_seen: Map<Vec<u8>, u8>,
 }
 
 struct FastGroupAcc {
@@ -3080,7 +3082,7 @@ priv fn avg_div_decimal(sum_d: Decimal, cnt: i64) -> Decimal {
 }
 
 priv fn fast_agg_state_new() -> FastAggState {
-    FastAggState { count: 0u64, sum_val: .None, sum_dec: Decimal.zero(0u8), best: .None }
+    FastAggState { count: 0u64, sum_val: .None, sum_dec: Decimal.zero(0u8), best: .None, distinct_seen: Map.new() }
 }
 
 priv fn fast_col_index(
@@ -3188,6 +3190,29 @@ priv fn resolve_fast_order_col(
     .None
 }
 
+priv fn coltype_same(a: ColType, b: ColType) -> bool {
+    match a {
+        .TinyInt => b is .TinyInt,
+        .SmallInt => b is .SmallInt,
+        .Int => b is .Int,
+        .BigInt => b is .BigInt,
+        .Decimal { prec: ap, scale: asc } => {
+            if b is .Decimal { prec: bp, scale: bsc } { return ap == bp && asc == bsc }
+            false
+        }
+        .Float => b is .Float,
+        .Double => b is .Double,
+        .Varchar => b is .Varchar,
+        .Text => b is .Text,
+        .Json => b is .Json,
+        .Date => b is .Date,
+        .DateTime => b is .DateTime,
+        .Timestamp => b is .Timestamp,
+        .Blob => b is .Blob,
+        .Enum => b is .Enum,
+    }
+}
+
 // Conservative structural equality for expressions: true only when both trees
 // are identical in shape and leaf content for the deterministic subset the
 // fast grouped path understands. Anything exotic compares false, which simply
@@ -3265,7 +3290,9 @@ priv fn expr_shape_eq(a: Expr, b: Expr) -> bool {
             false
         }
         .Cast { expr: ae, target: aty } => {
-            if b is .Cast { expr: be, target: bty } { return expr_shape_eq(ae, be) }
+            if b is .Cast { expr: be, target: bty } {
+                return coltype_same(aty, bty) && expr_shape_eq(ae, be)
+            }
             false
         }
         _ => false,
@@ -3334,8 +3361,9 @@ priv fn having_shape_ok(e: Expr, key_srcs: [Expr], t: Table, tbl_k: str, alias: 
             let nl = ascii_to_lower(name)
             let is_agg = nl == "count" || nl == "sum" || nl == "avg" || nl == "min" || nl == "max"
             if is_agg {
-                if distinct || over is .Some(_) { return false }
-                if nl == "count" && (args.len() == 0u64 || (args.len() > 0u64 && args[0] is .Star { .. })) { return true }
+                if over is .Some(_) { return false }
+                if distinct && nl != "count" { return false }
+                if nl == "count" && (args.len() == 0u64 || (args.len() > 0u64 && args[0] is .Star { .. })) { return !distinct }
                 if args.len() != 1u64 { return false }
                 if fast_col_index(args[0], t, tbl_k, alias) is .Some(_) { return true }
                 return fast_expr_is_simple(args[0], t, tbl_k, alias)
@@ -3365,6 +3393,95 @@ priv fn having_shape_ok(e: Expr, key_srcs: [Expr], t: Table, tbl_k: str, alias: 
         }
         .Cast { expr, .. } => having_shape_ok(expr, key_srcs, t, tbl_k, alias),
         _ => false,
+    }
+}
+
+// Walk a validated HAVING tree and add every aggregate call that is not
+// already accumulated for the projection list into the plan's aggregate slots.
+// Returns false only on shapes the validator should already have rejected.
+priv fn collect_having_aggs(e: Expr, mut aggs: Vec<FastAggSpec>, t: Table, tbl_k: str, alias: str) -> bool {
+    if e is .Func { name, args, distinct, over } {
+        let nl = ascii_to_lower(name)
+        let is_agg = nl == "count" || nl == "sum" || nl == "avg" || nl == "min" || nl == "max"
+        if is_agg {
+            // already present from the select list?
+            let ai: u64 = 0u64
+            while ai < aggs.len() {
+                if agg_spec_matches(e, aggs[ai]) { return true }
+                ai = ai + 1u64
+            }
+            let kind_opt: Option<FastAggKind> = if nl == "count" {
+                if args.len() == 0u64 || (args.len() > 0u64 && args[0] is .Star { .. }) {
+                    .Some(.CountStar)
+                } else { .Some(.CountCol) }
+            } else if nl == "sum" { .Some(.Sum) }
+            else if nl == "avg" { .Some(.Avg) }
+            else if nl == "min" { .Some(.Min) }
+            else { .Some(.Max) }
+            if kind_opt is .Some(kind) {
+                let cidx: Option<u64> = .None
+                let aexpr: Option<Expr> = .None
+                if kind != .CountStar {
+                    if args.len() != 1u64 { return false }
+                    if fast_col_index(args[0], t, tbl_k, alias) is .Some(ci) {
+                        cidx = .Some(ci)
+                    } else if fast_expr_is_simple(args[0], t, tbl_k, alias) {
+                        aexpr = .Some(args[0].clone())
+                    } else {
+                        return false
+                    }
+                }
+                aggs.push(FastAggSpec { kind, col_idx: cidx, arg_expr: aexpr, arg_src: if kind == .CountStar { .None } else { .Some(args[0].clone()) }, distinct, item_ix: 0u64 })
+            }
+            return true
+        }
+    }
+    match e {
+        .Unary { expr, .. } => collect_having_aggs(expr, mut aggs, t, tbl_k, alias),
+        .Binary { left, right, .. } => {
+            collect_having_aggs(left, mut aggs, t, tbl_k, alias) && collect_having_aggs(right, mut aggs, t, tbl_k, alias)
+        }
+        .IsNull { expr, .. } => collect_having_aggs(expr, mut aggs, t, tbl_k, alias),
+        .Between { expr, lo, hi, .. } => {
+            collect_having_aggs(expr, mut aggs, t, tbl_k, alias) && collect_having_aggs(lo, mut aggs, t, tbl_k, alias) && collect_having_aggs(hi, mut aggs, t, tbl_k, alias)
+        }
+        .InList { expr, list, .. } => {
+            if !collect_having_aggs(expr, mut aggs, t, tbl_k, alias) { return false }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if !collect_having_aggs(list[i], mut aggs, t, tbl_k, alias) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        .Like { expr, pattern, .. } => {
+            collect_having_aggs(expr, mut aggs, t, tbl_k, alias) && collect_having_aggs(pattern, mut aggs, t, tbl_k, alias)
+        }
+        .Func { args, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                if !collect_having_aggs(args[i], mut aggs, t, tbl_k, alias) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(oe) {
+                if !collect_having_aggs(oe, mut aggs, t, tbl_k, alias) { return false }
+            }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if !collect_having_aggs(branches[i].cond, mut aggs, t, tbl_k, alias) { return false }
+                if !collect_having_aggs(branches[i].then_expr, mut aggs, t, tbl_k, alias) { return false }
+                i = i + 1u64
+            }
+            if else_expr is .Some(ee) {
+                if !collect_having_aggs(ee, mut aggs, t, tbl_k, alias) { return false }
+            }
+            true
+        }
+        .Cast { expr, .. } => collect_having_aggs(expr, mut aggs, t, tbl_k, alias),
+        _ => true,
     }
 }
 
@@ -3431,7 +3548,8 @@ priv fn fast_group_plan(sel: SelectStmt, t: Table, tbl_k: str, alias: str, param
                 return .None
             }
         } else if e is .Func { name, args, distinct, over } {
-            if distinct || over is .Some(_) { return .None }
+            if over is .Some(_) { return .None }
+            if distinct && name != "COUNT" { return .None }
             let kind_opt: Option<FastAggKind> = if name == "COUNT" {
                 if args.len() == 0u64 || (args.len() > 0u64 && args[0] is .Star { .. }) {
                     .Some(.CountStar)
@@ -3456,8 +3574,9 @@ priv fn fast_group_plan(sel: SelectStmt, t: Table, tbl_k: str, alias: str, param
                         return .None
                     }
                 }
+                if distinct && kind == .CountStar { return .None }
                 let agg_ix = aggs.len()
-                aggs.push(FastAggSpec { kind, col_idx: cidx, arg_expr: aexpr, arg_src: if kind == .CountStar { .None } else { .Some(args[0].clone()) }, item_ix: ii })
+                aggs.push(FastAggSpec { kind, col_idx: cidx, arg_expr: aexpr, arg_src: if kind == .CountStar { .None } else { .Some(args[0].clone()) }, distinct, item_ix: ii })
                 projects.push(FastProj { kind: .Agg(agg_ix), item_ix: ii })
             } else {
                 return .None
@@ -3497,6 +3616,7 @@ priv fn fast_group_plan(sel: SelectStmt, t: Table, tbl_k: str, alias: str, param
     let having_expr: Option<Expr> = .None
     if sel.having is .Some(hev) {
         if having_shape_ok(hev, group_src.view_of(), t, tbl_k, alias) {
+            if !collect_having_aggs(hev, mut aggs, t, tbl_k, alias) { return .None }
             having_expr = .Some(hev.clone())
         } else {
             return .None
@@ -4564,7 +4684,7 @@ priv fn try_fast_equi_join_agg(
         while pj < sel.items.len() {
             if item_kind[pj] == 0u64 {
                 let (akind, _, acol) = jaggs[item_agg_ix[pj]]
-                let fspec = FastAggSpec { kind: akind, col_idx: .Some(acol), arg_expr: .None, arg_src: .None, item_ix: pj }
+                let fspec = FastAggSpec { kind: akind, col_idx: .Some(acol), arg_expr: .None, arg_src: .None, distinct: false, item_ix: pj }
                 vals_out.push(fast_agg_result(fspec, accs[gi2].states[item_agg_ix[pj]].clone()))
             } else if item_kind[pj] == 1u64 {
                 let gp = item_gcol_ix[pj]
@@ -4590,7 +4710,7 @@ priv fn try_fast_equi_join_agg(
         while pj < sel.items.len() {
             if item_kind[pj] == 0u64 {
                 let (akind, _, acol) = jaggs[item_agg_ix[pj]]
-                let fspec = FastAggSpec { kind: akind, col_idx: .Some(acol), arg_expr: .None, arg_src: .None, item_ix: pj }
+                let fspec = FastAggSpec { kind: akind, col_idx: .Some(acol), arg_expr: .None, arg_src: .None, distinct: false, item_ix: pj }
                 vals_out.push(fast_agg_result(fspec, accs[0].states[item_agg_ix[pj]].clone()))
             } else {
                 vals_out.push(item_const[pj].clone())
@@ -5189,7 +5309,7 @@ priv fn try_fast_join_group_flat(
             if item_kind[pj3] == 0u64 {
                 let aix = item_agg_ix[pj3]
                 let (akind, acol) = jaggs[aix]
-                let fspec = FastAggSpec { kind: akind, col_idx: if acol == 1_844_674_407_370_000_000u64 { .None } else { .Some(acol) }, arg_expr: .None, arg_src: .None, item_ix: pj3 }
+                let fspec = FastAggSpec { kind: akind, col_idx: if acol == 1_844_674_407_370_000_000u64 { .None } else { .Some(acol) }, arg_expr: .None, arg_src: .None, distinct: false, item_ix: pj3 }
                 let st_cnt = if akind == .CountStar || akind == .CountCol || akind == .Avg { pool_cnt[aix][slot] } else { 0u64 }
                 let st_sumv: Option<Value> = if akind == .Sum {
                     if pool_has[aix][slot] == 1u8 { .Some(pool_sumv[aix][slot].clone()) } else { .None }
@@ -5199,7 +5319,7 @@ priv fn try_fast_join_group_flat(
                     let bv = pool_best[aix][slot].clone()
                     if bv is .Null { .None } else { .Some(bv) }
                 } else { .None }
-                let st = FastAggState { count: st_cnt, sum_val: st_sumv, sum_dec: st_sumd, best: st_best }
+                let st = FastAggState { count: st_cnt, sum_val: st_sumv, sum_dec: st_sumd, best: st_best, distinct_seen: Map.new() }
                 vals_out.push(fast_agg_result(fspec, st))
             } else if item_kind[pj3] == 1u64 {
                 vals_out.push(.Int(keys_t[wi]))
@@ -5307,7 +5427,14 @@ priv fn try_fast_group_select(
                             while gc < plan.group_cols.len() {
                                 if plan.group_exprs[gc] is .Some(ge) {
                                     if fast_eval_simple_expr(ge, t, tbl_k, alias, vals, sess, params) is .Some(gv) {
-                                        key_vals.push(gv)
+                                        if gv is .Dec(gd) && Decimal.is_overflow(gd) {
+                                            // Overflowing key expressions must raise 1690 exactly the way
+                                            // the generic path does — bail out and let it handle this query.
+                                            key_bail = true
+                                            key_vals.push(.Null)
+                                        } else {
+                                            key_vals.push(gv)
+                                        }
                                     } else {
                                         key_bail = true
                                         key_vals.push(.Null)
@@ -5322,6 +5449,7 @@ priv fn try_fast_group_select(
                                 bail = true
                                 row_ok = false
                             }
+                        if row_ok && !key_bail {
                             let gidx: u64 = if plan.group_cols.len() == 0u64 {
                                 0u64
                             } else {
@@ -5391,7 +5519,19 @@ priv fn try_fast_group_select(
                                         if !Value.is_null(v) {
                                             match spec.kind {
                                                 .CountCol => {
-                                                    accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
+                                                    if spec.distinct {
+                                                        let folded: Vec<Value> = [match v {
+                                                            .Text(ts) => .Text(ascii_to_lower(ts)),
+                                                            other => other.clone(),
+                                                        }]
+                                                        let dk = encode_all_vals_key(folded)
+                                                        if !accs[gidx].states[ai].distinct_seen.contains(dk) {
+                                                            accs[gidx].states[ai].distinct_seen.insert(dk, 1u8)
+                                                            accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
+                                                        }
+                                                    } else {
+                                                        accs[gidx].states[ai].count = accs[gidx].states[ai].count + 1u64
+                                                    }
                                                 }
                                                 .Sum => {
                                                     let prev_opt = accs[gidx].states[ai].sum_val.clone()
@@ -5422,6 +5562,7 @@ priv fn try_fast_group_select(
                                 }
                                 ai = ai + 1u64
                             }
+                        }
                         }
                                 }
                                 seen = seen + 1u64
@@ -5550,7 +5691,7 @@ priv fn try_fast_group_select(
 // Does an aggregate Func node correspond to a planned aggregate spec?
 priv fn agg_spec_matches(e: Expr, spec: FastAggSpec) -> bool {
     if e is .Func { name, args, distinct, over } {
-        if distinct || over is .Some(_) { return false }
+        if over is .Some(_) || distinct != spec.distinct { return false }
         let nl = ascii_to_lower(name)
         match spec.kind {
             .CountStar => {
