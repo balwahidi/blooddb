@@ -173,6 +173,32 @@ function check(label, cond, extra) {
       JSON.stringify(r6h)
     );
 
+    // 6i. unknown USING column raises error 1054 (even on float nested-loop path)
+    await c.query("CREATE TABLE uu1 (rate DOUBLE, id INT)");
+    await c.query("CREATE TABLE uu2 (rate DOUBLE, id INT)");
+    await c.query("INSERT INTO uu1 VALUES (1.5, 1)");
+    await c.query("INSERT INTO uu2 VALUES (1.5, 1)");
+    {
+      let threw = false;
+      try {
+        await c.query("SELECT uu1.id FROM uu1 JOIN uu2 USING (rate, typo_col)");
+      } catch (e) {
+        threw = e.code === "ER_BAD_FIELD_ERROR" || /using clause|Unknown column/i.test(e.message);
+      }
+      check("unknown USING column errors 1054", threw, "no error raised");
+    }
+
+    // 6j. overflow USING keys never match and raise 1690
+    {
+      let threw = false;
+      try {
+        await c.query(`SELECT d1.x FROM (SELECT CAST('999999999999999999999999999999999999999999999999999999999999999999999' AS DECIMAL(65,0)) * 10 AS x) d1 JOIN (SELECT CAST('999999999999999999999999999999999999999999999999999999999999999999999' AS DECIMAL(65,0)) * 10 AS x) d2 USING (x)`);
+      } catch (e) {
+        threw = true;
+      }
+      check("overflow USING keys raise error, never match silently", threw, "no error raised");
+    }
+
     // 7. residual non-equi ON conjunct still applied on hash path
     const [r7] = await c.query(
       `SELECT p.id, COALESCE(agg.s,0) AS s FROM p LEFT JOIN (SELECT pid, SUM(q*pr) AS s FROM ch GROUP BY pid) agg ON p.id = agg.pid AND agg.s > 10.5 ORDER BY p.id`

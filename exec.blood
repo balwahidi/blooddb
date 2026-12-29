@@ -3648,6 +3648,11 @@ priv fn exec_select(
     }
     let (cols, jrows) = run_select_joined(eng, mut sess, sel, EvalRow.empty(), params)
     sess.tx_current_read = prev_cr
+    if !sess.using_error.is_empty() {
+        let uemsg = sess.using_error.clone()
+        sess.using_error = ""
+        return .Err { code: 1054u16, sqlstate: "42S22", msg: uemsg }
+    }
 
     // Overflow in the predicate must error BEFORE any row lock is acquired:
     // a failed locking read that already held locks would block concurrent
@@ -9192,7 +9197,7 @@ priv fn coalesce_using_right_pad(mut padded: JoinedRow, rrow: JoinedRow, using_c
 
 priv fn try_hash_join(
     eng: Engine,
-    sess: Session,
+    mut sess: Session,
     left: [JoinedRow],
     right: [JoinedRow],
     kind: JoinKind,
@@ -9327,7 +9332,7 @@ priv fn try_hash_join(
                     let ii: u64 = 0u64
                     while ii < ids.len() {
                         let merged = merge_joined_rows(left[ids[ii]], right[rj])
-                        if (skip_residual_pre && pkd != 2) || Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                        if (skip_residual_pre && pkd != 2) || where_truthy(mut sess, eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
                             out.push(move merged)
                             matched = true
                         }
@@ -9361,7 +9366,7 @@ priv fn try_hash_join(
                 let ii: u64 = 0u64
                 while ii < ids.len() {
                     let merged = merge_joined_rows(left[li], right[ids[ii]])
-                    if (skip_residual_pre && pkd != 2) || Value.is_truthy(eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
+                    if (skip_residual_pre && pkd != 2) || where_truthy(mut sess, eval_expr(eng, sess, on_expr, merged.eval_row, params)) {
                         out.push(move merged)
                         matched = true
                     }
@@ -9395,8 +9400,23 @@ priv fn exec_join(
     if kind == .Cross || (eff_on is .None && using_cols.len == 0u64) {
         return cross_join(left, right)
     }
+    // Unknown columns in the USING list are a hard SQL error (1054), never
+    // silently ignored. Recorded on the session — the caller converts it to
+    // the wire error after execution unwinds.
+    if using_cols.len > 0u64 && sess.using_error.is_empty() && left.len > 0u64 && right.len > 0u64 {
+        let uv: u64 = 0u64
+        while uv < using_cols.len {
+            let lok = resolve_join_col_index(left[0].eval_row.col_names.view_of(), left[0].eval_row.qual_names.view_of(), "", using_cols[uv]) is .Some(_)
+            let rok = resolve_join_col_index(right[0].eval_row.col_names.view_of(), right[0].eval_row.qual_names.view_of(), "", using_cols[uv]) is .Some(_)
+            if !lok || !rok {
+                sess.using_error = "Unknown column '${using_cols[uv]}' in 'using clause'"
+                return []
+            }
+            uv = uv + 1u64
+        }
+    }
     let on_expr: Expr = if eff_on is .Some(e) { e } else { Expr.Lit(Value.Int(1)) }
-    if try_hash_join(eng, sess, left, right, kind, on_expr, params, using_cols) is .Some(hj) {
+    if try_hash_join(eng, mut sess, left, right, kind, on_expr, params, using_cols) is .Some(hj) {
         return hj
     }
     // resolve USING columns to per-side indexes for the exact nested-loop path
@@ -9429,6 +9449,16 @@ priv fn exec_join(
                 while uq < using_lidx.len() {
                     let lv = left[li].eval_row.vals[using_lidx[uq]].clone()
                     let rv = right[ri].eval_row.vals[using_ridx[uq]].clone()
+                    if lv is .Dec(ldv) && Decimal.is_overflow(ldv) {
+                        sess.where_overflow = true
+                        using_ok = false
+                        break
+                    }
+                    if rv is .Dec(rdv) && Decimal.is_overflow(rdv) {
+                        sess.where_overflow = true
+                        using_ok = false
+                        break
+                    }
                     if Value.is_null(lv) || Value.is_null(rv) || Value.cmp(lv, rv) != Ordering.Equal {
                         using_ok = false
                         break
@@ -9468,6 +9498,16 @@ priv fn exec_join(
             while uq < using_lidx.len() {
                 let lv = left[li].eval_row.vals[using_lidx[uq]].clone()
                 let rv = right[ri].eval_row.vals[using_ridx[uq]].clone()
+                if lv is .Dec(ldv) && Decimal.is_overflow(ldv) {
+                    sess.where_overflow = true
+                    using_ok = false
+                    break
+                }
+                if rv is .Dec(rdv) && Decimal.is_overflow(rdv) {
+                    sess.where_overflow = true
+                    using_ok = false
+                    break
+                }
                 if Value.is_null(lv) || Value.is_null(rv) || Value.cmp(lv, rv) != Ordering.Equal {
                     using_ok = false
                     break
@@ -9537,16 +9577,19 @@ priv fn pad_empty_outer_join(
             let uq: u64 = 0u64
             while uq < using_cols.len {
                 let ulow = ascii_to_lower(using_cols[uq])
+                // Row-value positions, not schema positions: correlated outer
+                // values interleave into eval rows without appearing in the
+                // factor schema, so schema indexes would misread shifted keys.
                 let lix: u64 = 0u64
                 let lfound: u64 = 18446744073709551615u64
-                while lix < left.col_names.len() {
-                    if left.col_names[lix] == ulow { lfound = lix; break }
+                while lix < left_null.eval_row.vals.len() {
+                    if padded.eval_row.col_names[lix] == ulow { lfound = lix; break }
                     lix = lix + 1u64
                 }
                 let rix: u64 = 0u64
                 let rfound: u64 = 18446744073709551615u64
-                while rix < right.col_names.len() {
-                    if right.col_names[rix] == ulow { rfound = rix; break }
+                while rix < right.rows[ri].eval_row.col_names.len() {
+                    if right.rows[ri].eval_row.col_names[rix] == ulow { rfound = rix; break }
                     rix = rix + 1u64
                 }
                 if lfound < padded.eval_row.vals.len() && rfound < right.rows[ri].eval_row.vals.len() {
