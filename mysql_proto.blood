@@ -1518,6 +1518,16 @@ priv fn exec_stmt_with_lock_retry(
         }
     }
 
+    // 2c. LOCK/UNLOCK TABLES implicitly commit too: route through the same durable
+    // write-ahead group commit so buffered rows never publish before the WAL flush
+    // succeeds (the in-engine commit_tx fallback applies before logging otherwise)
+    if (eff_stmt is .LockTables { .. } || eff_stmt is .UnlockTables) && sess.tx.active && sess.tx.ops.len() > 0u64 {
+        let cres = commit_active_tx_write_ahead(eng_shared, gc_sink, mut sess, deadline_ns)
+        if cres is .Err { .. } {
+            return cres
+        }
+    }
+
     // 3. Autocommit DML (INSERT / UPDATE / DELETE) -> 3-phase write-ahead group commit
     // with strict WAL-order Phase 3 publication so physical slots match crash recovery.
     let is_dml = match eff_stmt {

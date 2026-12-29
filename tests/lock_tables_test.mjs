@@ -131,6 +131,25 @@ async function run() {
     await b.query('INSERT INTO lt VALUES (22, 220, NULL)');
     ok('duplicate lock entries: write subsumes read, clean release');
 
+    // 11. CTE names are not physical tables: in-scope CTE references must not be
+    // lock-checked, while CTEs referencing locked tables still enforce
+    await a.query('LOCK TABLES lt WRITE');
+    const [cte] = await b.query('WITH x AS (SELECT 1 AS v) SELECT v FROM x');
+    assert.equal(Number(cte[0].v), 1);
+    await assert.rejects(b.query('WITH x AS (SELECT v FROM lt) SELECT v FROM x'), /lock|Lock/i);
+    await a.query('UNLOCK TABLES');
+    ok('CTE scoping: virtual CTEs pass, locked-table CTEs enforce');
+
+    // 12. rename destination requires no 1100 holder lock: only other-session
+    // locks on the destination name block
+    await a.query('LOCK TABLES lt WRITE');
+    await a.query('RENAME TABLE lt TO lt_renamed'); // must succeed: dest does not exist yet
+    await a.query('UNLOCK TABLES');
+    const [rn] = await b.query('SELECT COUNT(*) c FROM lt_renamed');
+    assert.ok(Number(rn[0].c) >= 5);
+    await b.query('RENAME TABLE lt_renamed TO lt'); // restore for symmetry
+    ok('rename destination exempt from holder 1100, source enforced');
+
     console.log(`ALL PASS (${passed} groups)`);
   } finally {
     await a.end().catch(() => {});

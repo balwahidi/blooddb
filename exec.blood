@@ -648,12 +648,18 @@ pub fn execute_stmt(
         .DropTable { db, names, if_exists } => {
             let target_db = resolve_db(db, sess)
             let now_ns = std.sys.Clock.now()
+            // preflight ALL targets before mutating any: a lock conflict must not
+            // leave earlier tables already dropped
+            let pf: u64 = 0u64
+            while pf < names.len() {
+                if table_access_error(eng, sess, target_db, ascii_to_lower(names[pf]), true) is .Some((lkc, lkm)) {
+                    return .Err { code: lkc, sqlstate: "HY000", msg: lkm }
+                }
+                pf = pf + 1u64
+            }
             let ni: u64 = 0u64
             while ni < names.len() {
                 let tbl_k = ascii_to_lower(names[ni])
-                if table_access_error(eng, sess, target_db, tbl_k, true) is .Some((lkc, lkm)) {
-                    return .Err { code: lkc, sqlstate: "HY000", msg: lkm }
-                }
                 let removed = false
                 if eng.dbs.remove(target_db) is .Some(d) {
                     if d.tables.remove(tbl_k) is .Some(t) {
@@ -800,7 +806,7 @@ pub fn execute_stmt(
             let rn_lk: u64 = 0u64
             while rn_lk < ops.len() {
                 if ops[rn_lk] is .RenameTable(rt_name) {
-                    if table_access_error(eng, sess, target_db, ascii_to_lower(rt_name), true) is .Some((lkc2, lkm2)) {
+                    if rename_target_lock_error(eng, sess, target_db, ascii_to_lower(rt_name)) is .Some((lkc2, lkm2)) {
                         return .Err { code: lkc2, sqlstate: "HY000", msg: lkm2 }
                     }
                 }
@@ -1382,60 +1388,107 @@ priv fn release_session_table_locks(mut eng: Engine, conn_id: u64) {
     }
 }
 
+// Rename destinations do not exist yet, so the full holder/restriction logic of
+// table_access_error (esp. the 1100 holder rule) cannot apply: the only hazard is
+// a DIFFERENT session already holding a lock on that name.
+priv fn rename_target_lock_error(eng: Engine, sess: Session, db: str, tbl: str) -> Option<(u16, str)> {
+    let key = tbl_lock_key(db, tbl)
+    if eng.table_locks.get_view(key) is .Some(entry) {
+        if entry.writer != 0u64 && entry.writer != sess.conn_id {
+            return .Some((1205u16, "Lock wait timeout exceeded; rename destination is locked by another session"))
+        }
+        let ri: u64 = 0u64
+        while ri < entry.readers.len() {
+            if entry.readers[ri] != sess.conn_id {
+                return .Some((1205u16, "Lock wait timeout exceeded; rename destination is locked by another session"))
+            }
+            ri = ri + 1u64
+        }
+    }
+    .None
+}
+
 // Walks every table reference a SELECT can reach — CTEs, derived tables,
 // grouped factors, joins, subqueries in any expression position, and set-op
 // chains — enforcing LOCK TABLES restrictions for each base table.
 pub fn select_table_access_error(eng: Engine, sess: Session, sel: SelectStmt) -> Option<(u16, str)> {
+    select_table_access_scoped(eng, sess, sel, [])
+}
+
+priv fn scope_has_cte(cte_scope: [str], name: str) -> bool {
+    let si: u64 = 0u64
+    while si < cte_scope.len() {
+        if cte_scope[si] == name { return true }
+        si = si + 1u64
+    }
+    false
+}
+
+priv fn select_table_access_scoped(eng: Engine, sess: Session, sel: SelectStmt, cte_scope: [str]) -> Option<(u16, str)> {
     if eng.table_locks.len() == 0u64 { return .None }
+    // CTE names bound at this level shadow physical tables inside the query
+    let scope: Vec<str> = Vec.with_capacity(cte_scope.len() + sel.ctes.len())
+    let sc: u64 = 0u64
+    while sc < cte_scope.len() {
+        scope.push(cte_scope[sc].clone())
+        sc = sc + 1u64
+    }
     let ci: u64 = 0u64
     while ci < sel.ctes.len() {
-        if select_table_access_error(eng, sess, sel.ctes[ci].query) is .Some((c, m)) { return .Some((c, m)) }
+        scope.push(ascii_to_lower(sel.ctes[ci].name))
         ci = ci + 1u64
     }
+    let civer: u64 = 0u64
+    while civer < sel.ctes.len() {
+        if select_table_access_scoped(eng, sess, sel.ctes[civer].query, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
+        civer = civer + 1u64
+    }
     if sel.from is .Some(tf) {
-        if factor_table_access_error(eng, sess, tf) is .Some((c, m)) { return .Some((c, m)) }
+        if factor_table_access_scoped(eng, sess, tf, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
     }
     let ji: u64 = 0u64
     while ji < sel.joins.len() {
-        if factor_table_access_error(eng, sess, sel.joins[ji].right) is .Some((c, m)) { return .Some((c, m)) }
+        if factor_table_access_scoped(eng, sess, sel.joins[ji].right, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
         if sel.joins[ji].on_expr is .Some(onx) {
-            if expr_table_access_error(eng, sess, onx) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, onx, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
         }
         ji = ji + 1u64
     }
     let pi: u64 = 0u64
     while pi < sel.items.len() {
-        if expr_table_access_error(eng, sess, sel.items[pi].expr) is .Some((c, m)) { return .Some((c, m)) }
+        if expr_table_access_scoped(eng, sess, sel.items[pi].expr, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
         pi = pi + 1u64
     }
     if sel.where_expr is .Some(wx) {
-        if expr_table_access_error(eng, sess, wx) is .Some((c, m)) { return .Some((c, m)) }
+        if expr_table_access_scoped(eng, sess, wx, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
     }
     if sel.having is .Some(hx) {
-        if expr_table_access_error(eng, sess, hx) is .Some((c, m)) { return .Some((c, m)) }
+        if expr_table_access_scoped(eng, sess, hx, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
     }
     if sel.union_next is .Some(un) {
-        if select_table_access_error(eng, sess, un) is .Some((c, m)) { return .Some((c, m)) }
+        if select_table_access_scoped(eng, sess, un, scope.view_of()) is .Some((c, m)) { return .Some((c, m)) }
     }
     .None
 }
 
-priv fn factor_table_access_error(eng: Engine, sess: Session, tf: TableFactor) -> Option<(u16, str)> {
+priv fn factor_table_access_scoped(eng: Engine, sess: Session, tf: TableFactor, cte_scope: [str]) -> Option<(u16, str)> {
     match tf {
         .Base { db, name, .. } => {
+            // an unqualified reference to an in-scope CTE is not a physical table
+            if db.is_empty() && scope_has_cte(cte_scope, ascii_to_lower(name)) { return .None }
             let db_k = resolve_db(db, sess)
             return table_access_error(eng, sess, db_k, ascii_to_lower(name), false)
         }
         .Subquery { query, .. } => {
-            if select_table_access_error(eng, sess, query) is .Some((c, m)) { return .Some((c, m)) }
+            if select_table_access_scoped(eng, sess, query, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
         }
         .Grouped { left, joins } => {
-            if factor_table_access_error(eng, sess, left) is .Some((c, m)) { return .Some((c, m)) }
+            if factor_table_access_scoped(eng, sess, left, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
             let gi: u64 = 0u64
             while gi < joins.len() {
-                if factor_table_access_error(eng, sess, joins[gi].right) is .Some((c, m)) { return .Some((c, m)) }
+                if factor_table_access_scoped(eng, sess, joins[gi].right, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
                 if joins[gi].on_expr is .Some(onx2) {
-                    if expr_table_access_error(eng, sess, onx2) is .Some((c, m)) { return .Some((c, m)) }
+                    if expr_table_access_scoped(eng, sess, onx2, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
                 }
                 gi = gi + 1u64
             }
@@ -1444,82 +1497,82 @@ priv fn factor_table_access_error(eng: Engine, sess: Session, tf: TableFactor) -
     .None
 }
 
-priv fn expr_table_access_error(eng: Engine, sess: Session, x: Expr) -> Option<(u16, str)> {
+priv fn expr_table_access_scoped(eng: Engine, sess: Session, x: Expr, cte_scope: [str]) -> Option<(u16, str)> {
     match x {
         .InSubquery { expr, query, .. } => {
-            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
-            if select_table_access_error(eng, sess, query) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            if select_table_access_scoped(eng, sess, query, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
         }
         .Subquery(query) => {
-            if select_table_access_error(eng, sess, query) is .Some((c, m)) { return .Some((c, m)) }
+            if select_table_access_scoped(eng, sess, query, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
         }
         .Exists { query, .. } => {
-            if select_table_access_error(eng, sess, query) is .Some((c, m)) { return .Some((c, m)) }
+            if select_table_access_scoped(eng, sess, query, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
         }
         .Unary { expr, .. } => {
-            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
         }
         .Binary { left, right, .. } => {
-            if expr_table_access_error(eng, sess, left) is .Some((c, m)) { return .Some((c, m)) }
-            if expr_table_access_error(eng, sess, right) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, left, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, right, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
         }
         .IsNull { expr, .. } => {
-            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
         }
         .Between { expr, lo, hi, .. } => {
-            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
-            if expr_table_access_error(eng, sess, lo) is .Some((c, m)) { return .Some((c, m)) }
-            if expr_table_access_error(eng, sess, hi) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, lo, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, hi, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
         }
         .InList { expr, list, .. } => {
-            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
             let li: u64 = 0u64
             while li < list.len() {
-                if expr_table_access_error(eng, sess, list[li]) is .Some((c, m)) { return .Some((c, m)) }
+                if expr_table_access_scoped(eng, sess, list[li], cte_scope) is .Some((c, m)) { return .Some((c, m)) }
                 li = li + 1u64
             }
         }
         .Like { expr, pattern, .. } => {
-            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
-            if expr_table_access_error(eng, sess, pattern) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, pattern, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
         }
         .Func { args, .. } => {
             let fi: u64 = 0u64
             while fi < args.len() {
-                if expr_table_access_error(eng, sess, args[fi]) is .Some((c, m)) { return .Some((c, m)) }
+                if expr_table_access_scoped(eng, sess, args[fi], cte_scope) is .Some((c, m)) { return .Some((c, m)) }
                 fi = fi + 1u64
             }
         }
         .Case { operand, branches, else_expr } => {
             if operand is .Some(opx) {
-                if expr_table_access_error(eng, sess, opx) is .Some((c, m)) { return .Some((c, m)) }
+                if expr_table_access_scoped(eng, sess, opx, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
             }
             let bi: u64 = 0u64
             while bi < branches.len() {
-                if expr_table_access_error(eng, sess, branches[bi].cond) is .Some((c, m)) { return .Some((c, m)) }
-                if expr_table_access_error(eng, sess, branches[bi].then_expr) is .Some((c, m)) { return .Some((c, m)) }
+                if expr_table_access_scoped(eng, sess, branches[bi].cond, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
+                if expr_table_access_scoped(eng, sess, branches[bi].then_expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
                 bi = bi + 1u64
             }
             if else_expr is .Some(ex) {
-                if expr_table_access_error(eng, sess, ex) is .Some((c, m)) { return .Some((c, m)) }
+                if expr_table_access_scoped(eng, sess, ex, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
             }
         }
         .Cast { expr, .. } => {
-            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
         }
         .MatchAgainst { cols, query, .. } => {
             let mi2: u64 = 0u64
             while mi2 < cols.len() {
-                if expr_table_access_error(eng, sess, cols[mi2]) is .Some((c, m)) { return .Some((c, m)) }
+                if expr_table_access_scoped(eng, sess, cols[mi2], cte_scope) is .Some((c, m)) { return .Some((c, m)) }
                 mi2 = mi2 + 1u64
             }
-            if expr_table_access_error(eng, sess, query) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, query, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
         }
         .Interval { expr, .. } => {
-            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
         }
         .AssignVar { expr, .. } => {
-            if expr_table_access_error(eng, sess, expr) is .Some((c, m)) { return .Some((c, m)) }
+            if expr_table_access_scoped(eng, sess, expr, cte_scope) is .Some((c, m)) { return .Some((c, m)) }
         }
         _ => ()
     }
@@ -2217,6 +2270,42 @@ pub fn prepare_ddl_wal(
     if eng.wal_path.is_empty() { return .Ok(.None) }
     let now_ns = std.sys.Clock.now()
     let _ = eng.reap_aborted_tx_views(now_ns)
+    // LOCK TABLES preflight BEFORE the DDL frame is flushed to WAL: a statement
+    // that lock enforcement would reject must never be logged (it would replay
+    // during recovery despite having been rejected to the client)
+    match stmt {
+        .DropTable { db, names, .. } => {
+            let pdb = resolve_db(db, sess)
+            let pi: u64 = 0u64
+            while pi < names.len() {
+                if table_access_error(eng, sess, pdb, ascii_to_lower(names[pi]), true) is .Some((pc, pm)) {
+                    return .Err(.Err { code: pc, sqlstate: "HY000", msg: pm })
+                }
+                pi = pi + 1u64
+            }
+        }
+        .TruncateTable { db, name } => {
+            if table_access_error(eng, sess, resolve_db(db, sess), ascii_to_lower(name), true) is .Some((pc, pm)) {
+                return .Err(.Err { code: pc, sqlstate: "HY000", msg: pm })
+            }
+        }
+        .AlterTable { db, name, ops } => {
+            let adb2 = resolve_db(db, sess)
+            if table_access_error(eng, sess, adb2, ascii_to_lower(name), true) is .Some((pc, pm)) {
+                return .Err(.Err { code: pc, sqlstate: "HY000", msg: pm })
+            }
+            let ri4: u64 = 0u64
+            while ri4 < ops.len() {
+                if ops[ri4] is .RenameTable(rt2) {
+                    if rename_target_lock_error(eng, sess, adb2, ascii_to_lower(rt2)) is .Some((pc2, pm2)) {
+                        return .Err(.Err { code: pc2, sqlstate: "HY000", msg: pm2 })
+                    }
+                }
+                ri4 = ri4 + 1u64
+            }
+        }
+        _ => ()
+    }
     match stmt {
         .CreateDb { name, if_not_exists } => {
             let k = ascii_to_lower(name)
