@@ -35,6 +35,31 @@ function startServer() {
 let passed = 0;
 function ok(name) { passed++; console.log(`  ok ${passed}: ${name}`); }
 
+function fnv1a(buf) {
+  let h = 0xcbf29ce484222325n;
+  for (const b of buf) { h ^= BigInt(b); h = (h * 0x100000001b3n) & 0xffffffffffffffffn; }
+  return h;
+}
+function walFrame(kind, payload) {
+  const body = Buffer.concat([Buffer.from([kind]), payload]);
+  const head = Buffer.alloc(16);
+  head.writeUInt32LE(0x57424442, 0);
+  head.writeUInt32LE(body.length, 4);
+  head.writeBigUInt64LE(fnv1a(body), 8);
+  return Buffer.concat([head, body]);
+}
+function encStr(s) {
+  const b = Buffer.from(s);
+  const o = Buffer.alloc(4);
+  o.writeUInt32LE(b.length, 0);
+  return Buffer.concat([o, b]);
+}
+function encInt(n) {
+  const o = Buffer.alloc(9);
+  o.writeUInt8(1, 0);
+  o.writeBigUInt64LE(BigInt(n), 1);
+  return o;
+}
 function crc32(buf) {
   if (!crc32.table) {
     crc32.table = [];
@@ -343,6 +368,81 @@ async function run() {
     } finally {
       await pool2.end().catch(() => {});
       srv2.proc.kill('SIGKILL');
+    }
+
+    // 8b. Legacy WAL tail upgrade: a v3 checkpoint followed by legacy WAL
+    // records (rename written when renames were no-ops + a commit into the
+    // original name) must replay with the rename suppressed so committed rows
+    // are not lost; frames after the recovery-written epoch marker must apply
+    // renames with active semantics.
+    fs.rmSync(DATA_DIR, { recursive: true, force: true });
+    const srvL = await startServer();
+    const poolL = mysql.createPool({
+      host: '127.0.0.1', port: PORT, user: TEST_USER, password: TEST_PASSWORD,
+      database: 'feat', connectionLimit: 2,
+    });
+    await poolL.query('CREATE TABLE legw (id INT PRIMARY KEY, v INT)');
+    await poolL.query('INSERT INTO legw VALUES (1, 10)');
+    await poolL.query('CHECKPOINT');
+    await poolL.end();
+    srvL.proc.kill('SIGKILL');
+    await new Promise((r) => setTimeout(r, 300));
+    // downgrade the snapshot to v3 (legacy) and refresh crc
+    const snapPathL = `${DATA_DIR}/snapshot.bdbs`;
+    const snapL = fs.readFileSync(snapPathL);
+    snapL.writeUInt16LE(3, 4);
+    snapL.writeBigUInt64LE(BigInt(crc32(snapL.subarray(0, snapL.length - 8))), snapL.length - 8);
+    fs.writeFileSync(snapPathL, snapL);
+    // the rotated WAL already holds the checkpoint marker for this cpid;
+    // append legacy-style frames exactly as a pre-upgrade server would have:
+    // a rename that was a no-op when written, then a commit into the ORIGINAL
+    // table name.
+    const walPath = `${DATA_DIR}/wal.bdb`;
+    const walCur = fs.readFileSync(walPath);
+    const ddlPayload = Buffer.concat([encStr('feat'), encStr('RENAME TABLE legw TO legw2')]);
+    const insPayload = Buffer.concat([
+      (() => { const o = Buffer.alloc(4); o.writeUInt32LE(1, 0); return o; })(),
+      Buffer.from([1]),
+      encStr('feat'), encStr('legw'),
+      (() => { const o = Buffer.alloc(8); o.writeBigUInt64LE(2n, 0); return o; })(),
+      (() => { const o = Buffer.alloc(4); o.writeUInt32LE(2, 0); return o; })(),
+      encInt(2), encInt(20),
+    ]);
+    fs.writeFileSync(walPath, Buffer.concat([walCur, walFrame(1, ddlPayload), walFrame(2, insPayload)]));
+    const srvL2 = await startServer();
+    const poolL2 = mysql.createPool({
+      host: '127.0.0.1', port: PORT, user: TEST_USER, password: TEST_PASSWORD,
+      database: 'feat', connectionLimit: 2,
+    });
+    try {
+      const [lw] = await poolL2.query('SELECT COUNT(*) c, SUM(v) s FROM legw');
+      assert.equal(Number(lw[0].c), 2, 'both pre/post rename rows present under original name');
+      assert.equal(Number(lw[0].s), 30);
+      await assert.rejects(poolL2.query('INSERT INTO legw2 VALUES (9, 9)'), /doesn't exist|Table/i);
+      // frames written after recovery land past the epoch marker: renames
+      // execute with active semantics again and survive a crash without checkpoint
+      await poolL2.query('RENAME TABLE legw TO legw3');
+      await poolL2.query('INSERT INTO legw3 VALUES (3, 30)');
+      await poolL2.end();
+      srvL2.proc.kill('SIGKILL');
+      await new Promise((r) => setTimeout(r, 300));
+      const srvL3 = await startServer();
+      const poolL3 = mysql.createPool({
+        host: '127.0.0.1', port: PORT, user: TEST_USER, password: TEST_PASSWORD,
+        database: 'feat', connectionLimit: 2,
+      });
+      try {
+        const [lw3] = await poolL3.query('SELECT COUNT(*) c, SUM(v) s FROM legw3');
+        assert.equal(Number(lw3[0].c), 3);
+        assert.equal(Number(lw3[0].s), 60);
+        ok('legacy WAL tail renames suppressed, post-epoch renames active');
+      } finally {
+        await poolL3.end();
+        srvL3.proc.kill('SIGKILL');
+      }
+    } finally {
+      await poolL2.end().catch(() => {});
+      srvL2.proc.kill('SIGKILL');
     }
 
     // 9. cross-session rename + commit: WAL encodes the live table name, so
