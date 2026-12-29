@@ -105,6 +105,7 @@ priv fn trigger_meta_query(meta: TriggerMeta) -> SelectStmt {
         lock_mode: .None,
         union_all: false,
         union_next: .None,
+        union_op: SetOp.Union,
     }
 }
 
@@ -790,6 +791,8 @@ pub fn execute_stmt(
                             }
                         }
                     }
+                    let rename_to = tbl_k.clone()
+                    let rename_taken = false
                     let oi: u64 = 0u64
                     while oi < ops.len() {
                         match ops[oi] {
@@ -825,11 +828,22 @@ pub fn execute_stmt(
                             .AddForeignKey(fk) => {
                                 t.foreign_keys.push(fk.clone())
                             }
+                            .RenameTable(new_name) => {
+                                rename_to = ascii_to_lower(new_name)
+                                rename_taken = rename_taken || d.tables.contains(rename_to) && rename_to != tbl_k
+                            }
                             _ => {}
                         }
                         oi = oi + 1u64
                     }
-                    d.tables.insert(tbl_k, move t)
+                    if rename_taken {
+                        // target name already exists — abort the rename but keep
+                        // the table intact under its original key
+                        d.tables.insert(tbl_k, move t)
+                        eng.dbs.insert(target_db.clone(), move d)
+                        return .Err { code: 1050u16, sqlstate: "42S01", msg: "Table already exists" }
+                    }
+                    d.tables.insert(rename_to, move t)
                     found = true
                 }
                 eng.dbs.insert(target_db.clone(), move d)
@@ -5960,24 +5974,69 @@ priv fn run_select_joined_scoped(
         sort_joined_rows(eng, mut proj_rows, mut sort_keys, sel.order_by)
     }
 
-    // 7. UNION / UNION ALL
+    // 7. UNION / INTERSECT / EXCEPT (ALL or DISTINCT)
     if sel.union_next is .Some(next_sel) {
         let (_, next_rows) = run_select_joined_scoped(eng, mut sess, next_sel, outer_row, clone_cte_map(cte_map), params)
-        let ni: u64 = 0u64
-        while ni < next_rows.len() {
-            proj_rows.push(next_rows[ni].clone())
-            ni = ni + 1u64
-        }
-        if !sel.union_all {
-            let seen: Set<Vec<u8>> = Set.new()
-            let dedup: Vec<JoinedRow> = []
+        if sel.union_op == SetOp.Union {
+            let ni: u64 = 0u64
+            while ni < next_rows.len() {
+                proj_rows.push(next_rows[ni].clone())
+                ni = ni + 1u64
+            }
+            if !sel.union_all {
+                let seen: Set<Vec<u8>> = Set.new()
+                let dedup: Vec<JoinedRow> = []
+                let i: u64 = 0u64
+                while i < proj_rows.len() {
+                    let k = encode_all_vals_key(proj_rows[i].eval_row.vals)
+                    if seen.insert(move k) { dedup.push(proj_rows[i].clone()) }
+                    i = i + 1u64
+                }
+                proj_rows = dedup
+            }
+        } else {
+            // INTERSECT / EXCEPT: count the right side once, then scan the left.
+            let right_counts: Map<Vec<u8>, u64> = Map.new()
+            let ri: u64 = 0u64
+            while ri < next_rows.len() {
+                let rk = encode_all_vals_key(next_rows[ri].eval_row.vals)
+                if right_counts.lookup(rk) is .Some(c) {
+                    let _ = right_counts.insert(move rk, c + 1u64)
+                } else {
+                    let _ = right_counts.insert(move rk, 1u64)
+                }
+                ri = ri + 1u64
+            }
+            let out: Vec<JoinedRow> = []
+            let seen_left: Set<Vec<u8>> = Set.new()
             let i: u64 = 0u64
             while i < proj_rows.len() {
                 let k = encode_all_vals_key(proj_rows[i].eval_row.vals)
-                if seen.insert(move k) { dedup.push(proj_rows[i].clone()) }
+                let rcount = if right_counts.lookup(k) is .Some(c) { c } else { 0u64 }
+                if sel.union_op == SetOp.Intersect {
+                    if rcount > 0u64 {
+                        if sel.union_all {
+                            out.push(proj_rows[i].clone())
+                            let _ = right_counts.insert(move k, rcount - 1u64)
+                        } else if seen_left.insert(encode_all_vals_key(proj_rows[i].eval_row.vals)) {
+                            out.push(proj_rows[i].clone())
+                        }
+                    }
+                } else {
+                    // EXCEPT
+                    if sel.union_all {
+                        if rcount > 0u64 {
+                            let _ = right_counts.insert(move k, rcount - 1u64)
+                        } else {
+                            out.push(proj_rows[i].clone())
+                        }
+                    } else if rcount == 0u64 && seen_left.insert(encode_all_vals_key(proj_rows[i].eval_row.vals)) {
+                        out.push(proj_rows[i].clone())
+                    }
+                }
                 i = i + 1u64
             }
-            proj_rows = dedup
+            proj_rows = out
         }
     }
 
@@ -10607,3 +10666,85 @@ test "upsert committed-before-buffered duplicate precedence, mid-tx ADD COLUMN p
         }
     }
 }
+
+test "rename table, intersect/except set operations, timestamp units end to end" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_setops_features", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+
+        // RENAME TABLE single pair
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE rn_old (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO rn_old VALUES (1, 10)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "RENAME TABLE rn_old TO rn_new", []) is .Ok { .. }
+        let rn = execute_sql(mut eng, mut sa, "SELECT v FROM rn_new", [])
+        assert rn is .Rows { rows, .. } && rows.len() == 1u64
+        // DML against the old name must fail with table-not-found
+        assert execute_sql(mut eng, mut sa, "INSERT INTO rn_old VALUES (2, 20)", []) is .Err { .. }
+        // renaming onto an existing table is rejected and the original survives
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE rn_dupe (id INT PRIMARY KEY)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "RENAME TABLE rn_new TO rn_dupe", []) is .Err { .. }
+        let rnc = execute_sql(mut eng, mut sa, "SELECT v FROM rn_new", [])
+        assert rnc is .Rows { rows, .. } && rows.len() == 1u64
+        // ALTER TABLE ... RENAME TO shares the same execution path
+        assert execute_sql(mut eng, mut sa, "ALTER TABLE rn_new RENAME TO rn_final", []) is .Ok { .. }
+        let rnf = execute_sql(mut eng, mut sa, "SELECT v FROM rn_final", [])
+        assert rnf is .Rows { rows, .. } && rows.len() == 1u64
+        assert execute_sql(mut eng, mut sa, "INSERT INTO rn_new VALUES (3, 30)", []) is .Err { .. }
+
+        // INTERSECT / EXCEPT distinct + all
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE so_a (x INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE so_b (x INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO so_a VALUES (1),(2),(2),(3),(4)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO so_b VALUES (2),(2),(2),(3),(5)", []) is .Ok { .. }
+        let isd = execute_sql(mut eng, mut sa, "SELECT x FROM so_a INTERSECT SELECT x FROM so_b ORDER BY x", [])
+        if isd is .Rows { rows, .. } {
+            assert rows.len() == 2u64
+            assert rows[0][0] == .Int(2) && rows[1][0] == .Int(3)
+        } else { assert false }
+        let isa = execute_sql(mut eng, mut sa, "SELECT x FROM so_a INTERSECT ALL SELECT x FROM so_b ORDER BY x", [])
+        if isa is .Rows { rows, .. } {
+            // min counts: 2 appears twice in a, thrice in b -> 2 rows of 2; 3 once each -> 1
+            assert rows.len() == 3u64
+            assert rows[0][0] == .Int(2) && rows[1][0] == .Int(2) && rows[2][0] == .Int(3)
+        } else { assert false }
+        let exd = execute_sql(mut eng, mut sa, "SELECT x FROM so_a EXCEPT SELECT x FROM so_b ORDER BY x", [])
+        if exd is .Rows { rows, .. } {
+            assert rows.len() == 2u64
+            assert rows[0][0] == .Int(1) && rows[1][0] == .Int(4)
+        } else { assert false }
+        let exa = execute_sql(mut eng, mut sa, "SELECT x FROM so_a EXCEPT ALL SELECT x FROM so_b ORDER BY x", [])
+        if exa is .Rows { rows, .. } {
+            // a: 1x1,2x2,3x1,4x1 minus b: 2x3,3x1,5x1 -> 1x1,4x1 (all 2s subtracted)
+            assert rows.len() == 2u64
+            assert rows[0][0] == .Int(1) && rows[1][0] == .Int(4)
+        } else { assert false }
+        // UNION still works after refactor
+        let un = execute_sql(mut eng, mut sa, "SELECT x FROM so_a UNION SELECT x FROM so_b ORDER BY x", [])
+        if un is .Rows { rows, .. } {
+            assert rows.len() == 5u64
+        } else { assert false }
+
+        // unquoted timestamp units
+        let td = execute_sql(mut eng, mut sa, "SELECT TIMESTAMPDIFF(DAY, '2026-01-01', '2026-01-11')", [])
+        if td is .Rows { rows, .. } {
+            assert rows[0][0] == .Int(10)
+        } else { assert false }
+        let ta = execute_sql(mut eng, mut sa, "SELECT TIMESTAMPADD(MONTH, 1, '2026-01-31 00:00:00')", [])
+        if ta is .Rows { rows, .. } {
+            assert rows[0][0] == .Text("2026-02-28 00:00:00")
+        } else { assert false }
+
+        // scalar coverage over the wire path
+        let sc = execute_sql(mut eng, mut sa, "SELECT REVERSE('abc'), LPAD('5',3,'0'), YEAR('2026-03-05'), DAYNAME('2026-03-05'), SQRT(16), INET_ATON('1.2.3.4')", [])
+        if sc is .Rows { rows, .. } {
+            assert rows[0][0] == .Text("cba")
+            assert rows[0][1] == .Text("005")
+            assert rows[0][2] == .Int(2026)
+            assert rows[0][3] == .Text("Thursday")
+            assert rows[0][4] == .Float(4.0)
+            assert rows[0][5] == .Int(16909060)
+        } else { assert false }
+    }
+}
+

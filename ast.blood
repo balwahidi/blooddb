@@ -137,6 +137,13 @@ pub struct CteDef {
     pub query: SelectStmt,
 }
 
+@derive(Copy, Eq)
+pub enum SetOp {
+    Union,
+    Intersect,
+    Except,
+}
+
 pub struct SelectStmt {
     pub ctes: Vec<CteDef>,
     pub distinct: bool,
@@ -151,6 +158,7 @@ pub struct SelectStmt {
     pub offset: Option<Expr>,
     pub lock_mode: LockMode,
     pub union_all: bool,
+    pub union_op: SetOp,
     pub union_next: Option<SelectStmt>,
 }
 

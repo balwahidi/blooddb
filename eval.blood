@@ -672,6 +672,233 @@ pub fn epoch_to_datetime_str(secs: i64) -> str {
     if r.len() > 19u64 { r[0u64..19u64].clone() } else { r }
 }
 
+
+// ─── Extended scalar function support ─────────────────────────────────────────
+
+// (year, month, day, hour, minute, second) decomposition of epoch seconds.
+priv fn dt_parts(epoch: i64) -> (i64, u64, u64, u64, u64, u64) {
+    let s = epoch_to_datetime_str(epoch)
+    if s.len() < 19u64 { return (0, 0u64, 0u64, 0u64, 0u64, 0u64) }
+    let yr = std.num.parse_i64(s[0u64..4u64]) catch { _ => 0 }
+    let mo = std.num.parse_u64(s[5u64..7u64]) catch { _ => 0u64 }
+    let dy = std.num.parse_u64(s[8u64..10u64]) catch { _ => 0u64 }
+    let hr = std.num.parse_u64(s[11u64..13u64]) catch { _ => 0u64 }
+    let mi = std.num.parse_u64(s[14u64..16u64]) catch { _ => 0u64 }
+    let sc = std.num.parse_u64(s[17u64..19u64]) catch { _ => 0u64 }
+    (yr, mo, dy, hr, mi, sc)
+}
+
+priv fn epoch_of_arg(v: Value) -> Option<i64> {
+    if Value.is_null(v) { return .None }
+    let s = Value.to_text(v)
+    parse_datetime_epoch(s)
+}
+
+// Weekday index with Sunday = 0 for epoch days since 1970-01-01 (a Thursday).
+priv fn weekday_sun0(days: i64) -> i64 {
+    let m = (days + 4) % 7
+    if m < 0 { m + 7 } else { m }
+}
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+priv fn month_days(y: i64, m: u64) -> u64 {
+    if m == 1u64 || m == 3u64 || m == 5u64 || m == 7u64 || m == 8u64 || m == 10u64 || m == 12u64 { return 31u64 }
+    if m == 4u64 || m == 6u64 || m == 9u64 || m == 11u64 { return 30u64 }
+    if is_leap_year(y) { 29u64 } else { 28u64 }
+}
+
+priv fn day_of_year(y: i64, m: u64, d: u64) -> u64 {
+    let acc: u64 = 0u64
+    let i: u64 = 1u64
+    while i < m {
+        acc = acc + month_days(y, i)
+        i = i + 1u64
+    }
+    acc + d
+}
+
+priv fn zpad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    // cap output at ~1 MiB to bound memory abuse
+    while i < n && out.len() < 1_048_576u64 {
+        out = "${out}${s}"
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn pad_str(s: str, width: u64, pad: str, left: bool) -> str {
+    if pad.is_empty() { return s.clone() }
+    if s.len() >= width { return s[0u64..width].clone() }
+    let need = width - s.len()
+    let fill = ""
+    while fill.len() < need {
+        fill = "${fill}${pad}"
+    }
+    let extra = fill[0u64..need].clone()
+    if left { "${extra}${s}" } else { "${s}${extra}" }
+}
+
+priv fn hex_of_str(s: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let b: [u8] = s
+    let out = ""
+    let i: u64 = 0u64
+    while i < b.len {
+        let x = b[i].to_u64()
+        out = "${out}${digits[x / 16u64..x / 16u64 + 1u64]}${digits[x % 16u64..x % 16u64 + 1u64]}"
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn hex_digit_val(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i64() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_i64() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_i64() }
+    -1
+}
+
+priv fn unhex_str(s: str) -> str {
+    let b: [u8] = s
+    let outb = std.bytes.Bytes.with_capacity(b.len / 2u64 + 1u64)
+    let i: u64 = 0u64
+    while i + 1u64 < b.len {
+        let hi = hex_digit_val(b[i])
+        let lo = hex_digit_val(b[i + 1u64])
+        if hi < 0 || lo < 0 { return "" }
+        outb.push_byte((hi * 16 + lo).to_u8())
+        i = i + 2u64
+    }
+    outb.to_str() catch { _ => { return "" } }
+}
+
+priv fn int_to_base(v: u64, base: u64) -> str {
+    if v == 0u64 { return "0" }
+    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let out = ""
+    let n = v
+    while n > 0u64 {
+        let d = n % base
+        out = "${digits[d..d + 1u64]}${out}"
+        n = n / base
+    }
+    out
+}
+
+priv fn parse_base(s: str, base: u64) -> Option<u64> {
+    let b: [u8] = s.trim()
+    if b.len == 0u64 { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        let dv = hex_digit_val(c)
+        // hex_digit_val only covers 0-9A-F; extend for bases > 16
+        let d: i64 = if dv >= 0 { dv } else {
+            if c >= 71u8 && c <= 90u8 { (c - 55u8).to_i64() }
+            else if c >= 103u8 && c <= 122u8 { (c - 87u8).to_i64() }
+            else { -1 }
+        }
+        if d < 0 || d.to_u64() >= base { return .None }
+        acc = acc * base + d.to_u64()
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+
+// Naive byte-wise substring search returning the byte offset (or None).
+priv fn find_sub(hay: str, needle: str, from: u64) -> Option<u64> {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.len == 0u64 { return .Some(if from < hb.len { from } else { hb.len }) }
+    if from + nb.len > hb.len { return .None }
+    let i: u64 = from
+    while i + nb.len <= hb.len {
+        let j: u64 = 0u64
+        let matched = true
+        while j < nb.len {
+            if hb[i + j] != nb[j] { matched = false; j = nb.len } else { j = j + 1u64 }
+        }
+        if matched { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+// Newton-iteration square root.
+priv fn f64_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = if x >= 1.0 { x } else { 1.0 }
+    let i: u64 = 0u64
+    while i < 60u64 {
+        g = (g + x / g) / 2.0
+        i = i + 1u64
+    }
+    g
+}
+
+// exp(x) with range reduction: exp(x) = 2^k * exp(r), r in [-0.35, 0.35].
+priv fn f64_exp(x: f64) -> f64 {
+    if x > 709.0 { return 1.0e308 * 10.0 }
+    if x < -745.0 { return 0.0 }
+    let half: f64 = if x >= 0.0 { 0.5 } else { 0.0 - 0.5 }
+    let k = (x / 0.6931471805599453 + half).to_i64()
+    let r = x - k.to_f64() * 0.6931471805599453
+    let term: f64 = 1.0
+    let sum: f64 = 1.0
+    let i: i64 = 1
+    while i < 40 {
+        term = term * r / i.to_f64()
+        sum = sum + term
+        i = i + 1
+    }
+    let scale: f64 = 1.0
+    let j: i64 = 0
+    while j < k { scale = scale * 2.0; j = j + 1 }
+    while j > k { scale = scale / 2.0; j = j - 1 }
+    sum * scale
+}
+
+// ln(x) via atanh series: ln(x) = 2 * atanh((x-1)/(x+1)) with exponent reduction.
+priv fn f64_ln(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 - 1.0e308 * 10.0 }
+    let v = x
+    let e2: i64 = 0
+    while v > 2.0 { v = v / 2.0; e2 = e2 + 1 }
+    while v < 0.5 { v = v * 2.0; e2 = e2 - 1 }
+    let z: f64 = (v - 1.0) / (v + 1.0)
+    let z2: f64 = z * z
+    let term: f64 = z
+    let sum: f64 = 0.0
+    let i: i64 = 1
+    while i < 200 {
+        sum = sum + term / i.to_f64()
+        term = term * z2
+        i = i + 2
+    }
+    2.0 * sum + e2.to_f64() * 0.6931471805599453
+}
+
+priv fn xorshift_rand() -> f64 needs { std.sys.Clock } {
+    let s = std.time.wall_ns().to_u64() ^ 0x9E37_79B9_7F4A_7C15u64
+    let x = if s == 0u64 { 0x1234_5678u64 } else { s }
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    // uniformish in [0, 1) from high bits
+    (x >> 11u64).to_f64() / 9007199254740992.0
+}
+
 // Evaluate scalar SQL function call (non-aggregate)
 pub fn eval_scalar_func(
     name: str,
@@ -1159,6 +1386,487 @@ pub fn eval_scalar_func(
     if name == "IS_USED_LOCK" {
         return .Null
     }
+    // ── date/time part extraction ──
+    if name == "YEAR" || name == "MONTH" || name == "DAY" || name == "DAYOFMONTH" || name == "HOUR" || name == "MINUTE" || name == "SECOND" || name == "QUARTER" || name == "DAYOFYEAR" || name == "DAYOFWEEK" || name == "WEEKDAY" || name == "WEEK" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if epoch_of_arg(args[0]) is .Some(ep) {
+                let (yr, mo, dy, hr, mi, sc) = dt_parts(ep)
+                if mo == 0u64 { return .Null }
+                if name == "YEAR" { return .Int(yr) }
+                if name == "MONTH" { return .Int(mo.to_i64()) }
+                if name == "DAY" || name == "DAYOFMONTH" { return .Int(dy.to_i64()) }
+                if name == "HOUR" { return .Int(hr.to_i64()) }
+                if name == "MINUTE" { return .Int(mi.to_i64()) }
+                if name == "SECOND" { return .Int(sc.to_i64()) }
+                if name == "QUARTER" { return .Int(((mo - 1u64) / 3u64 + 1u64).to_i64()) }
+                if name == "DAYOFYEAR" { return .Int(day_of_year(yr, mo, dy).to_i64()) }
+                let days = ep / 86400
+                let ws0 = weekday_sun0(days)
+                if name == "DAYOFWEEK" { return .Int(ws0 + 1) }
+                if name == "WEEKDAY" { return .Int((ws0 + 6) % 7) }
+                if name == "WEEK" {
+                    let doy = day_of_year(yr, mo, dy)
+                    let jan1w = weekday_sun0((ep - (doy.to_i64() - 1) * 86400) / 86400)
+                    let w = (doy.to_i64() - 1 + jan1w) / 7 + (if jan1w == 0 { 1 } else { 0 })
+                    return .Int(w)
+                }
+            }
+        }
+        return .Null
+    }
+    if name == "DAYNAME" || name == "MONTHNAME" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if epoch_of_arg(args[0]) is .Some(ep) {
+                if name == "DAYNAME" {
+                    let names = "Sunday,Monday,Tuesday,Wednesday,Thursday,Friday,Saturday"
+                    let parts = names.split(",")
+                    let w = weekday_sun0(ep / 86400)
+                    return .Text(parts[w.to_u64()].clone())
+                }
+                let (yr, mo, dy, hr, mi, sc) = dt_parts(ep)
+                if mo >= 1u64 && mo <= 12u64 {
+                    let mn = "January,February,March,April,May,June,July,August,September,October,November,December"
+                    let mparts = mn.split(",")
+                    return .Text(mparts[mo - 1u64].clone())
+                }
+            }
+        }
+        return .Null
+    }
+    if name == "LAST_DAY" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if epoch_of_arg(args[0]) is .Some(ep) {
+                let (yr, mo, dy, hr, mi, sc) = dt_parts(ep)
+                if mo >= 1u64 && mo <= 12u64 {
+                    let ld = month_days(yr, mo)
+                    let mm = zpad2(mo)
+                    let dd = zpad2(ld)
+                    return .Text("${yr}-${mm}-${dd}")
+                }
+            }
+        }
+        return .Null
+    }
+    if name == "TIME" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if epoch_of_arg(args[0]) is .Some(ep) {
+                let (yr, mo, dy, hr, mi, sc) = dt_parts(ep)
+                let hh = zpad2(hr)
+                let mm = zpad2(mi)
+                let ss = zpad2(sc)
+                return .Text("${hh}:${mm}:${ss}")
+            }
+        }
+        return .Null
+    }
+    if name == "TIME_TO_SEC" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let s = Value.to_text(args[0]).trim()
+            // accepts "HH:MM:SS" or full datetime (uses time part)
+            let tp = if s.len() >= 19u64 { s[11u64..19u64].clone() } else { s.clone() }
+            let neg = tp.len() > 0u64 && tp[0u64..1u64] == "-"
+            let body = if neg { tp[1u64..].clone() } else { tp }
+            if body.len() >= 8u64 {
+                let hr = std.num.parse_i64(body[0u64..2u64]) catch { _ => -1 }
+                let mi = std.num.parse_i64(body[3u64..5u64]) catch { _ => -1 }
+                let sc = std.num.parse_i64(body[6u64..8u64]) catch { _ => -1 }
+                if hr >= 0 && mi >= 0 && sc >= 0 {
+                    let total = hr * 3600 + mi * 60 + sc
+                    return .Int(if neg { 0 - total } else { total })
+                }
+            }
+        }
+        return .Null
+    }
+    if name == "SEC_TO_TIME" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if Value.as_i64(args[0]) is .Some(n0) {
+                let neg = n0 < 0
+                let n = if neg { 0 - n0 } else { n0 }
+                let hr = n / 3600
+                let mi = (n % 3600) / 60
+                let sc = n % 60
+                let hh = zpad2(hr.to_u64())
+                let mm = zpad2(mi.to_u64())
+                let ss = zpad2(sc.to_u64())
+                return .Text("${if neg { "-" } else { "" }}${hh}:${mm}:${ss}")
+            }
+        }
+        return .Null
+    }
+    if name == "TIMESTAMPDIFF" || name == "TIMESTAMPADD" {
+        if args.len >= 3u64 && !Value.is_null(args[0]) {
+            let unit = ascii_to_upper(Value.to_text(args[0]))
+            if name == "TIMESTAMPDIFF" {
+                if epoch_of_arg(args[1]) is .Some(a) {
+                    if epoch_of_arg(args[2]) is .Some(b) {
+                        let diff = b - a
+                        if unit == "SECOND" { return .Int(diff) }
+                        if unit == "MINUTE" { return .Int(diff / 60) }
+                        if unit == "HOUR" { return .Int(diff / 3600) }
+                        if unit == "DAY" { return .Int(diff / 86400) }
+                        if unit == "WEEK" { return .Int(diff / 604800) }
+                        // month-family units use civil month arithmetic
+                        let (ay, am, ad, ah, ai, as_) = dt_parts(a)
+                        let (by, bm, bd, bh, bi, bs) = dt_parts(b)
+                        let months = (by - ay) * 12 + bm.to_i64() - am.to_i64()
+                        let adjust = if bd < ad { 1 } else { 0 }
+                        let whole_months = months - adjust
+                        if unit == "MONTH" { return .Int(whole_months) }
+                        if unit == "QUARTER" { return .Int(whole_months / 3) }
+                        if unit == "YEAR" { return .Int(whole_months / 12) }
+                    }
+                }
+                return .Null
+            }
+            // TIMESTAMPADD(unit, n, x)
+            if Value.as_i64(args[1]) is .Some(n) {
+                if epoch_of_arg(args[2]) is .Some(base) {
+                    if unit == "SECOND" { return .Text(epoch_to_datetime_str(base + n)) }
+                    if unit == "MINUTE" { return .Text(epoch_to_datetime_str(base + n * 60)) }
+                    if unit == "HOUR" { return .Text(epoch_to_datetime_str(base + n * 3600)) }
+                    if unit == "DAY" { return .Text(epoch_to_datetime_str(base + n * 86400)) }
+                    if unit == "WEEK" { return .Text(epoch_to_datetime_str(base + n * 604800)) }
+                    if unit == "MONTH" || unit == "QUARTER" || unit == "YEAR" {
+                        let (yr, mo, dy, hr, mi, sc) = dt_parts(base)
+                        let mcount = if unit == "MONTH" { n } else if unit == "QUARTER" { n * 3 } else { n * 12 }
+                        let total = (yr * 12 + (mo.to_i64() - 1)) + mcount
+                        let ny = total / 12
+                        let nmo = (total % 12 + 1).to_u64()
+                        let md = month_days(ny, nmo)
+                        let nd = if dy > md { md } else { dy }
+                        let mm2 = zpad2(nmo)
+                        let dd2 = zpad2(nd)
+                        let hh2 = zpad2(hr)
+                        let mi2 = zpad2(mi)
+                        let ss2 = zpad2(sc)
+                        let composed = "${ny}-${mm2}-${dd2} ${hh2}:${mi2}:${ss2}"
+                        return .Text(composed)
+                    }
+                }
+            }
+        }
+        return .Null
+    }
+    // ── string functions ──
+    if name == "REVERSE" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let b: [u8] = Value.to_text(args[0])
+            let outb = std.bytes.Bytes.with_capacity(b.len)
+            let i: u64 = 0u64
+            while i < b.len {
+                outb.push_byte(b[b.len - 1u64 - i])
+                i = i + 1u64
+            }
+            return .Text(outb.to_str() catch { _ => "" })
+        }
+        return .Null
+    }
+    if name == "REPEAT" {
+        if args.len >= 2u64 && !Value.is_null(args[0]) {
+            let n = Value.as_i64(args[1]) ?? 0
+            if n <= 0 { return .Text("") }
+            return .Text(repeat_str(Value.to_text(args[0]), n.to_u64()))
+        }
+        return .Null
+    }
+    if name == "LPAD" || name == "RPAD" {
+        if args.len >= 3u64 && !Value.is_null(args[0]) {
+            let w = Value.as_i64(args[1]) ?? 0
+            if w <= 0 { return .Text("") }
+            return .Text(pad_str(Value.to_text(args[0]), w.to_u64(), Value.to_text(args[2]), name == "LPAD"))
+        }
+        return .Null
+    }
+    if name == "LOCATE" || name == "INSTR" {
+        if args.len >= 2u64 {
+            // LOCATE(needle, hay[, pos]) / INSTR(hay, needle)
+            let (hay, needle) = if name == "INSTR" { (Value.to_text(args[0]), Value.to_text(args[1])) } else { (Value.to_text(args[1]), Value.to_text(args[0])) }
+            let start0 = if args.len >= 3u64 { (Value.as_i64(args[2]) ?? 1) - 1 } else { 0 }
+            let start = if start0 < 0 { 0u64 } else { start0.to_u64() }
+            if find_sub(hay, needle, start) is .Some(p) {
+                return .Int((p + 1u64).to_i64())
+            }
+            return .Int(0)
+        }
+        return .Null
+    }
+    if name == "SUBSTRING_INDEX" {
+        if args.len >= 3u64 && !Value.is_null(args[0]) {
+            let s = Value.to_text(args[0])
+            let delim = Value.to_text(args[1])
+            let cnt = Value.as_i64(args[2]) ?? 0
+            if delim.is_empty() || cnt == 0 { return .Text("") }
+            if cnt > 0 {
+                let pos: u64 = 0u64
+                let seen: i64 = 0
+                let cut: u64 = s.len()
+                while seen < cnt {
+                    if find_sub(s, delim, pos) is .Some(hit) {
+                        seen = seen + 1
+                        if seen == cnt { cut = hit }
+                        pos = hit + delim.len()
+                    } else {
+                        seen = cnt
+                    }
+                }
+                return .Text(s[0u64..cut].clone())
+            }
+            // negative count: take everything after the |cnt|-th delimiter from the end
+            let want = 0 - cnt
+            let occ: i64 = 0
+            let pos: u64 = 0u64
+            // collect positions of all delimiters by scanning, tracking the start
+            // of the suffix that follows the last `want` delimiters
+            let total: i64 = 0
+            while find_sub(s, delim, pos) is .Some(hit) {
+                total = total + 1
+                pos = hit + delim.len()
+            }
+            let skip = total - want
+            if skip < 0 { return .Text(s.clone()) }
+            let pos2: u64 = 0u64
+            let occ2: i64 = 0
+            let cutpos: u64 = 0u64
+            let found = false
+            while occ2 <= skip {
+                if find_sub(s, delim, pos2) is .Some(hit) {
+                    occ2 = occ2 + 1
+                    pos2 = hit + delim.len()
+                    if occ2 > skip { cutpos = pos2; found = true }
+                } else {
+                    occ2 = skip + 1
+                }
+            }
+            if found { return .Text(s[cutpos..].clone()) }
+            return .Text(s.clone())
+        }
+        return .Null
+    }
+    if name == "SPACE" {
+        if args.len >= 1u64 {
+            let n = Value.as_i64(args[0]) ?? 0
+            if n <= 0 { return .Text("") }
+            return .Text(repeat_str(" ", n.to_u64()))
+        }
+        return .Null
+    }
+    if name == "INSERT" {
+        if args.len >= 4u64 && !Value.is_null(args[0]) {
+            let s = Value.to_text(args[0])
+            let pos = Value.as_i64(args[1]) ?? 0
+            let len = Value.as_i64(args[2]) ?? 0
+            let rep = Value.to_text(args[3])
+            if pos < 1 || pos.to_u64() > s.len() { return .Text(s.clone()) }
+            let st = (pos - 1).to_u64()
+            let en0 = st + (if len < 0 { 0u64 } else { len.to_u64() })
+            let en = if en0 > s.len() { s.len() } else { en0 }
+            return .Text("${s[0u64..st]}${rep}${s[en..]}")
+        }
+        return .Null
+    }
+    if name == "ELT" {
+        if args.len >= 2u64 {
+            let n = Value.as_i64(args[0]) ?? 0
+            if n < 1 || n.to_u64() >= args.len { return .Null }
+            if Value.is_null(args[n.to_u64()]) { return .Null }
+            return .Text(Value.to_text(args[n.to_u64()]))
+        }
+        return .Null
+    }
+    if name == "FIELD" {
+        if args.len >= 2u64 {
+            let i: u64 = 1u64
+            while i < args.len {
+                if Value.cmp(args[0], args[i]) == Ordering.Equal { return .Int(i.to_i64()) }
+                i = i + 1u64
+            }
+            return .Int(0)
+        }
+        return .Null
+    }
+    if name == "FIND_IN_SET" {
+        if args.len >= 2u64 && !Value.is_null(args[0]) && !Value.is_null(args[1]) {
+            let needle = Value.to_text(args[0])
+            let parts = Value.to_text(args[1]).split(",")
+            let i: u64 = 0u64
+            while i < parts.len() {
+                if parts[i] == needle { return .Int((i + 1u64).to_i64()) }
+                i = i + 1u64
+            }
+            return .Int(0)
+        }
+        return .Null
+    }
+    if name == "HEX" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if Value.as_i64(args[0]) is .Some(n) && args[0] is .Int(_) {
+                return .Text(int_to_base(n.to_u64(), 16u64))
+            }
+            return .Text(hex_of_str(Value.to_text(args[0])))
+        }
+        return .Null
+    }
+    if name == "UNHEX" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            return .Text(unhex_str(Value.to_text(args[0])))
+        }
+        return .Null
+    }
+    if name == "ASCII" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let b: [u8] = Value.to_text(args[0])
+            if b.len == 0u64 { return .Int(0) }
+            return .Int(b[0u64].to_u64().to_i64())
+        }
+        return .Null
+    }
+    if name == "BIN" || name == "OCT" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if Value.as_i64(args[0]) is .Some(n) {
+                return .Text(int_to_base(n.to_u64(), if name == "BIN" { 2u64 } else { 8u64 }))
+            }
+        }
+        return .Null
+    }
+    if name == "CONV" {
+        if args.len >= 3u64 && !Value.is_null(args[0]) {
+            let fb = Value.as_i64(args[1]) ?? 10
+            let tb = Value.as_i64(args[2]) ?? 10
+            if fb >= 2 && fb <= 36 && tb >= 2 && tb <= 36 {
+                if parse_base(Value.to_text(args[0]), fb.to_u64()) is .Some(v) {
+                    return .Text(int_to_base(v, tb.to_u64()))
+                }
+            }
+        }
+        return .Null
+    }
+    // ── math functions ──
+    if name == "SQRT" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if Value.as_f64(args[0]) is .Some(x) {
+                if x < 0.0 { return .Null }
+                return .Float(f64_sqrt(x))
+            }
+        }
+        return .Null
+    }
+    if name == "EXP" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if Value.as_f64(args[0]) is .Some(x) { return .Float(f64_exp(x)) }
+        }
+        return .Null
+    }
+    if name == "LN" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if Value.as_f64(args[0]) is .Some(x) {
+                if x <= 0.0 { return .Null }
+                return .Float(f64_ln(x))
+            }
+        }
+        return .Null
+    }
+    if name == "LOG" || name == "LOG2" || name == "LOG10" {
+        if args.len >= 1u64 {
+            if name == "LOG" && args.len >= 2u64 {
+                if Value.as_f64(args[0]) is .Some(b) {
+                    if Value.as_f64(args[1]) is .Some(x) {
+                        if b > 0.0 && x > 0.0 && b != 1.0 {
+                            return .Float(f64_ln(x) / f64_ln(b))
+                        }
+                    }
+                }
+                return .Null
+            }
+            if Value.as_f64(args[0]) is .Some(x) {
+                if x <= 0.0 { return .Null }
+                let base = if name == "LOG2" { 2.0 } else { 10.0 }
+                return .Float(f64_ln(x) / f64_ln(base))
+            }
+        }
+        return .Null
+    }
+    if name == "POW" || name == "POWER" {
+        if args.len >= 2u64 && !Value.is_null(args[0]) && !Value.is_null(args[1]) {
+            if Value.as_f64(args[0]) is .Some(b) {
+                if Value.as_f64(args[1]) is .Some(e) {
+                    if b == 0.0 && e <= 0.0 { return .Null }
+                    if b < 0.0 {
+                        // integer exponents only for negative bases
+                        let ei = e.to_i64()
+                        if ei.to_f64() != e { return .Null }
+                        let acc = 1.0
+                        let ae = if ei < 0 { 0 - ei } else { ei }
+                        let i: i64 = 0
+                        while i < ae { acc = acc * b; i = i + 1 }
+                        return .Float(if ei < 0 { 1.0 / acc } else { acc })
+                    }
+                    return .Float(f64_exp(e * f64_ln(b)))
+                }
+            }
+        }
+        return .Null
+    }
+    if name == "PI" {
+        return .Float(3.141592653589793)
+    }
+    if name == "SIGN" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if Value.as_f64(args[0]) is .Some(x) {
+                return .Int(if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 })
+            }
+        }
+        return .Null
+    }
+    if name == "RAND" {
+        return .Float(xorshift_rand())
+    }
+    if name == "DEGREES" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if Value.as_f64(args[0]) is .Some(x) { return .Float(x * 57.29577951308232) }
+        }
+        return .Null
+    }
+    if name == "RADIANS" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if Value.as_f64(args[0]) is .Some(x) { return .Float(x * 0.017453292519943295) }
+        }
+        return .Null
+    }
+    // ── network address functions ──
+    if name == "INET_ATON" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            let parts = Value.to_text(args[0]).split(".")
+            if parts.len() == 4u64 {
+                let acc: u64 = 0u64
+                let i: u64 = 0u64
+                let bad = false
+                while i < 4u64 {
+                    let oct = std.num.parse_u64(parts[i]) catch { _ => { bad = true; 256u64 } }
+                    if bad || oct > 255u64 { return .Null }
+                    acc = acc * 256u64 + oct
+                    i = i + 1u64
+                }
+                return .Int(acc.to_i64())
+            }
+        }
+        return .Null
+    }
+    if name == "INET_NTOA" {
+        if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if Value.as_i64(args[0]) is .Some(n) {
+                if n >= 0 {
+                    let u = n.to_u64()
+                    let o1 = (u / 16777216u64) % 256u64
+                    let o2 = (u / 65536u64) % 256u64
+                    let o3 = (u / 256u64) % 256u64
+                    let o4 = u % 256u64
+                    return .Text("${o1}.${o2}.${o3}.${o4}")
+                }
+            }
+        }
+        return .Null
+    }
     .Null
 }
 
@@ -1245,5 +1953,95 @@ test "timezone conversion datetime arithmetic and parts" {
         assert eval_scalar_func("HOUR", [.Text("2026-07-02 11:30:00")], Session.new(1u64, "")) == .Int(11)
         assert eval_scalar_func("MINUTE", [.Text("2026-07-02 11:30:00")], Session.new(1u64, "")) == .Int(30)
         assert eval_scalar_func("MOD", [.Int(700), .Int(1440)], Session.new(1u64, "")) == .Int(700)
+    }
+}
+
+test "extended scalar function coverage" {
+    provide { std.sys.Clock.Live } {
+        let s = Session.new(1u64, "")
+        // date/time parts
+        assert eval_scalar_func("YEAR", [.Text("2026-03-05 11:30:45")], s) == .Int(2026)
+        assert eval_scalar_func("MONTH", [.Text("2026-03-05 11:30:45")], s) == .Int(3)
+        assert eval_scalar_func("DAY", [.Text("2026-03-05 11:30:45")], s) == .Int(5)
+        assert eval_scalar_func("SECOND", [.Text("2026-03-05 11:30:45")], s) == .Int(45)
+        assert eval_scalar_func("QUARTER", [.Text("2026-03-05")], s) == .Int(1)
+        assert eval_scalar_func("QUARTER", [.Text("2026-12-31")], s) == .Int(4)
+        // 2026-03-05 is a Thursday
+        assert eval_scalar_func("DAYNAME", [.Text("2026-03-05")], s) == .Text("Thursday")
+        assert eval_scalar_func("MONTHNAME", [.Text("2026-03-05")], s) == .Text("March")
+        assert eval_scalar_func("DAYOFWEEK", [.Text("2026-03-05")], s) == .Int(5)
+        assert eval_scalar_func("WEEKDAY", [.Text("2026-03-05")], s) == .Int(3)
+        assert eval_scalar_func("DAYOFYEAR", [.Text("2026-12-31")], s) == .Int(365)
+        assert eval_scalar_func("DAYOFYEAR", [.Text("2024-12-31")], s) == .Int(366)
+        assert eval_scalar_func("LAST_DAY", [.Text("2026-02-03")], s) == .Text("2026-02-28")
+        assert eval_scalar_func("LAST_DAY", [.Text("2024-02-03")], s) == .Text("2024-02-29")
+        assert eval_scalar_func("TIME", [.Text("2026-03-05 11:30:45")], s) == .Text("11:30:45")
+        assert eval_scalar_func("TIME_TO_SEC", [.Text("01:30:45")], s) == .Int(5445)
+        assert eval_scalar_func("SEC_TO_TIME", [.Int(5445)], s) == .Text("01:30:45")
+        assert eval_scalar_func("WEEK", [.Text("2026-01-04")], s) is .Int(_)
+        // timestampdiff/add
+        assert eval_scalar_func("TIMESTAMPDIFF", [.Text("DAY"), .Text("2026-01-01"), .Text("2026-01-11")], s) == .Int(10)
+        assert eval_scalar_func("TIMESTAMPDIFF", [.Text("MONTH"), .Text("2026-01-31"), .Text("2026-03-30")], s) == .Int(1)
+        assert eval_scalar_func("TIMESTAMPDIFF", [.Text("YEAR"), .Text("2020-06-15"), .Text("2026-06-14")], s) == .Int(5)
+        assert eval_scalar_func("TIMESTAMPDIFF", [.Text("HOUR"), .Text("2026-01-01 00:00:00"), .Text("2026-01-02 12:00:00")], s) == .Int(36)
+        assert eval_scalar_func("TIMESTAMPADD", [.Text("DAY"), .Int(10), .Text("2026-01-01 00:00:00")], s) == .Text("2026-01-11 00:00:00")
+        assert eval_scalar_func("TIMESTAMPADD", [.Text("MONTH"), .Int(1), .Text("2026-01-31 00:00:00")], s) == .Text("2026-02-28 00:00:00")
+        // strings
+        assert eval_scalar_func("REVERSE", [.Text("abc")], s) == .Text("cba")
+        assert eval_scalar_func("REPEAT", [.Text("ab"), .Int(3)], s) == .Text("ababab")
+        assert eval_scalar_func("LPAD", [.Text("5"), .Int(3), .Text("0")], s) == .Text("005")
+        assert eval_scalar_func("RPAD", [.Text("5"), .Int(3), .Text("0")], s) == .Text("500")
+        assert eval_scalar_func("LOCATE", [.Text("bc"), .Text("abcabc")], s) == .Int(2)
+        assert eval_scalar_func("LOCATE", [.Text("bc"), .Text("abcabc"), .Int(3)], s) == .Int(5)
+        assert eval_scalar_func("INSTR", [.Text("abcabc"), .Text("bc")], s) == .Int(2)
+        assert eval_scalar_func("SUBSTRING_INDEX", [.Text("a.b.c.d"), .Text("."), .Int(2)], s) == .Text("a.b")
+        assert eval_scalar_func("SUBSTRING_INDEX", [.Text("a.b.c.d"), .Text("."), .Int(-1)], s) == .Text("d")
+        assert eval_scalar_func("SUBSTRING_INDEX", [.Text("a.b.c.d"), .Text("."), .Int(-2)], s) == .Text("c.d")
+        assert eval_scalar_func("SPACE", [.Int(3)], s) == .Text("   ")
+        assert eval_scalar_func("INSERT", [.Text("abcdef"), .Int(2), .Int(3), .Text("XY")], s) == .Text("aXYef")
+        assert eval_scalar_func("ELT", [.Int(2), .Text("a"), .Text("b"), .Text("c")], s) == .Text("b")
+        assert eval_scalar_func("FIELD", [.Text("b"), .Text("a"), .Text("b"), .Text("c")], s) == .Int(2)
+        assert eval_scalar_func("FIND_IN_SET", [.Text("b"), .Text("a,b,c")], s) == .Int(2)
+        assert eval_scalar_func("HEX", [.Text("ab")], s) == .Text("6162")
+        assert eval_scalar_func("UNHEX", [.Text("6162")], s) == .Text("ab")
+        assert eval_scalar_func("ASCII", [.Text("A")], s) == .Int(65)
+        assert eval_scalar_func("BIN", [.Int(5)], s) == .Text("101")
+        assert eval_scalar_func("OCT", [.Int(9)], s) == .Text("11")
+        assert eval_scalar_func("CONV", [.Text("ff"), .Int(16), .Int(10)], s) == .Text("255")
+        assert eval_scalar_func("CONV", [.Text("255"), .Int(10), .Int(16)], s) == .Text("FF")
+        // math
+        assert eval_scalar_func("SQRT", [.Int(16)], s) == .Float(4.0)
+        assert eval_scalar_func("PI", [], s) == .Float(3.141592653589793)
+        assert eval_scalar_func("SIGN", [.Int(-5)], s) == .Int(-1)
+        assert eval_scalar_func("SIGN", [.Int(0)], s) == .Int(0)
+        assert eval_scalar_func("EXP", [.Int(0)], s) == .Float(1.0)
+        assert eval_scalar_func("LN", [.Float(1.0)], s) == .Float(0.0)
+        // pow negative base integer exponent
+        assert eval_scalar_func("POW", [.Int(2), .Int(10)], s) is .Float(_)
+        // net
+        assert eval_scalar_func("INET_ATON", [.Text("1.2.3.4")], s) == .Int(16909060)
+        assert eval_scalar_func("INET_NTOA", [.Int(16909060)], s) == .Text("1.2.3.4")
+    }
+}
+
+test "extended scalar math precision" {
+    provide { std.sys.Clock.Live } {
+        let s = Session.new(1u64, "")
+        let sq2 = eval_scalar_func("SQRT", [.Int(2)], s)
+        if sq2 is .Float(f) {
+            assert f > 1.4142 && f < 1.4143
+        } else { assert false }
+        let pw = eval_scalar_func("POW", [.Int(2), .Int(10)], s)
+        if pw is .Float(f) {
+            assert f > 1023.9 && f < 1024.1
+        } else { assert false }
+        let lg = eval_scalar_func("LOG10", [.Int(1000)], s)
+        if lg is .Float(f) {
+            assert f > 2.99 && f < 3.01
+        } else { assert false }
+        let ex = eval_scalar_func("EXP", [.Int(2)], s)
+        if ex is .Float(f) {
+            assert f > 7.389 && f < 7.390
+        } else { assert false }
     }
 }
