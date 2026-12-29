@@ -53,6 +53,33 @@ pub struct Table {
     pub fulltext: Vec<FulltextIndex>,
     pub foreign_keys: Vec<ForeignKeyDef>,
     pub checks: Vec<Expr>,
+    // Monotonic index-mutation generation: bumped on every row index add/remove,
+    // truncate, and index DDL. Pinned read snapshots share a frozen index bundle
+    // only when its generation matches, so a stale bundle is never served.
+    pub write_gen: u64,
+}
+
+// Frozen immutable index bundle for outside-mutex pinned read snapshots.
+// One bundle per table write-generation is cached in the engine behind a
+// std.sync.Shared handle: the first pin of a generation deep-clones once,
+// every concurrent or later pin of the same generation shares it with an O(1)
+// refcount bump instead of re-cloning full index maps under Mutex<Engine>.
+pub struct TableIndexSnap {
+    pub gen: u64,
+    pub pk_int_idx: Map<i64, u64>,
+    pub indexes: Vec<TableIndex>,
+}
+
+pub struct PinIdxCacheEntry {
+    pub ptid: u64,
+    pub snap: std.sync.Shared<TableIndexSnap>,
+}
+
+// One pinned shell table's shared handle into its generation's frozen bundle,
+// keyed by the shell's snapshot page_table_id so read paths can resolve it.
+pub struct SnapIdxShare {
+    pub ptid: u64,
+    pub snap: std.sync.Shared<TableIndexSnap>,
 }
 
 pub struct ViewDef {
@@ -307,6 +334,7 @@ pub fn Table.new(name: str, cols: Vec<ColDef>, indexes: Vec<IndexDef>, fks: Vec<
         fulltext: built_ft,
         foreign_keys: fks.clone(),
         checks: col_checks,
+        write_gen: 0u64,
     }
 }
 
@@ -490,6 +518,7 @@ pub fn Table.check_unique(t: Table, vals: [Value], skip_row_id: Option<u64>) -> 
 }
 
 pub fn Table.index_row_add(mut t: Table, row_id: u64, vals: [Value]) {
+    t.write_gen = t.write_gen + 1u64
     if t.pk_int_col is .Some(pk_ci) {
         if pk_ci < vals.len {
             if Value.as_i64(vals[pk_ci]) is .Some(pk_val) {
@@ -515,6 +544,7 @@ pub fn Table.index_row_add(mut t: Table, row_id: u64, vals: [Value]) {
 }
 
 pub fn Table.index_row_remove(mut t: Table, row_id: u64, vals: [Value]) {
+    t.write_gen = t.write_gen + 1u64
     if t.pk_int_col is .Some(pk_ci) {
         if pk_ci < vals.len {
             if Value.as_i64(vals[pk_ci]) is .Some(pk_val) {
@@ -619,6 +649,7 @@ pub fn Table.compact_slots(mut t: Table, mut ps: PageStore) {
 }
 
 pub fn Table.truncate(mut t: Table, mut ps: PageStore) {
+    t.write_gen = t.write_gen + 1u64
     ps.truncate_table_committed(t.page_table_id, 0u64)
     t.free_slots.clear()
     t.live_count = 0u64
@@ -1187,6 +1218,8 @@ pub struct Engine {
     pub aborted_tx_views: Set<u64>,
     pub snap_deadline_ns: u64,
     pub snap_cancel_flags: Vec<std.sync.Shared<std.sync.Mutex<bool>>>,
+    pub pin_idx_cache: Vec<PinIdxCacheEntry>,
+    pub snap_idx_shares: Vec<SnapIdxShare>,
     pub started_ns: u64,
     pub total_connections: u64,
     pub active_connections: u64,
@@ -1201,6 +1234,12 @@ pub fn Engine.release(move eng: Engine) {
     }
     Vec.drain_with(move eng.snap_cancel_flags) { move fl =>
         std.sync.Shared.release_mutex(move fl)
+    }
+    Vec.drain_with(move eng.pin_idx_cache) { move ce =>
+        std.sync.Shared.release(move ce.snap)
+    }
+    Vec.drain_with(move eng.snap_idx_shares) { move sh =>
+        std.sync.Shared.release(move sh.snap)
     }
     eng.locks.release()
     eng.page_store.release()
@@ -1357,6 +1396,8 @@ pub fn Engine.new(data_dir: str, no_fsync: bool) -> Engine {
         cfg_wait_timeout_ms: 28_800_000u64,
         cfg_max_packet: 16_777_216u64,
         snap_cancel_flags: Vec.new_linear(),
+        pin_idx_cache: Vec.new_linear(),
+        snap_idx_shares: Vec.new_linear(),
     }
 }
 

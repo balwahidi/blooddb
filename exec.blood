@@ -663,6 +663,7 @@ pub fn execute_stmt(
                 let removed = false
                 if eng.dbs.remove(target_db) is .Some(d) {
                     if d.tables.remove(tbl_k) is .Some(t) {
+                        evict_pin_idx_cache(mut eng, t.page_table_id)
                         if !log_wal {
                             eng.page_store.drop_table_committed(t.page_table_id, now_ns)
                             let _ = std.mem.trim_heap()
@@ -972,6 +973,7 @@ pub fn execute_stmt(
                         }
                         oi = oi + 1u64
                     }
+                    t.write_gen = t.write_gen + 1u64
                     let did_rename = rename_to != tbl_k
                     if did_rename {
                         t.name = rename_raw.clone()
@@ -1689,6 +1691,7 @@ priv fn add_index_to_table(mut t: Table, ps: PageStore, idef: IndexDef) {
         }
         t.indexes.push(move tidx)
     }
+    t.write_gen = t.write_gen + 1u64
 }
 
 // ─── Transaction commit ───────────────────────────────────────────────────────
@@ -3114,6 +3117,51 @@ priv fn float_exact_for_int_probe(v: Value) -> bool {
     true
 }
 
+// Snapshot-aware index point lookup. On a pinned shell table (whose own index
+// fields are empty), resolves the frozen shared index bundle registered for the
+// shell's snapshot page_table_id and reads inside the Shared borrow; on the live
+// engine (no registered shares) falls straight through to the live table maps.
+priv fn snap_lookup_by_col(eng: Engine, t: Table, col_idx: u64, val: Value) -> Option<Vec<u64>> {
+    let si: u64 = 0u64
+    while si < eng.snap_idx_shares.len_linear() {
+        if eng.snap_idx_shares.view_linear()[si].ptid == t.page_table_id {
+            let h = eng.snap_idx_shares.view_linear()[si].snap
+            return std.sync.Shared.with(h) { sn =>
+                let out: Option<Vec<u64>> = .None
+                if t.pk_int_col is .Some(pk_ci) {
+                    if pk_ci == col_idx {
+                        if Value.as_i64(val) is .Some(n) {
+                            if sn.pk_int_idx.lookup(n) is .Some(rid) {
+                                out = .Some([rid])
+                            } else {
+                                out = .Some([])
+                            }
+                        }
+                    }
+                }
+                if out is .None {
+                    let ii: u64 = 0u64
+                    while ii < sn.indexes.len() {
+                        if sn.indexes[ii].col_idxs.len() == 1u64 && sn.indexes[ii].col_idxs[0] == col_idx {
+                            let key = encode_index_key([val.clone()])
+                            if sn.indexes[ii].entries.get_view(key) is .Some(rids) {
+                                out = .Some(rids.to_owned())
+                            } else {
+                                out = .Some([])
+                            }
+                            break
+                        }
+                        ii = ii + 1u64
+                    }
+                }
+                out
+            }
+        }
+        si = si + 1u64
+    }
+    t.lookup_by_col(col_idx, val)
+}
+
 priv fn try_indexed_scan(
     eng: Engine,
     sess: Session,
@@ -3167,7 +3215,7 @@ priv fn try_indexed_scan(
                             // the lookup would silently miss every row, hiding the pending
                             // 1690. Bail to full evaluation, which surfaces the error.
                             if lookup_val is .Dec(ovd) && Decimal.is_overflow(ovd) { return .None }
-                            if t.lookup_by_col(ci, lookup_val) is .Some(rids) {
+                            if snap_lookup_by_col(eng, t, ci, lookup_val) is .Some(rids) {
                                 let out: Vec<LiveRow> = []
                                 let i: u64 = 0u64
                                 while i < rids.len() {
@@ -3224,7 +3272,7 @@ priv fn try_indexed_scan(
                                     let out: Vec<LiveRow> = []
                                     let k = lo_i
                                     while true {
-                                        if t.lookup_by_col(ci, .Int(k)) is .Some(rids) {
+                                        if snap_lookup_by_col(eng, t, ci, .Int(k)) is .Some(rids) {
                                             let ri: u64 = 0u64
                                             while ri < rids.len() {
                                                 let rid = rids[ri]
@@ -11321,6 +11369,81 @@ priv fn is_fast_indexed_single_table_select(
 // (zero row cloning, zero index-map cloning). Returns .Ok(.None) when the
 // query should fall back to normal execution under Mutex<Engine> (views,
 // information_schema, subqueries, CTEs, UNIONs, or fast indexed point lookups).
+// Drop a table's cached frozen index bundle (memory hygiene on DROP TABLE;
+// correctness never depends on this because the cache is keyed by the unique
+// page_table_id and validated by write generation).
+pub fn evict_pin_idx_cache(mut eng: Engine, ptid: u64) {
+    let i: u64 = 0u64
+    while i < eng.pin_idx_cache.len_linear() {
+        if eng.pin_idx_cache.view_linear()[i].ptid == ptid {
+            let stale = eng.pin_idx_cache.swap_remove(i) catch { _ =>
+                PinIdxCacheEntry { ptid: 0u64, snap: std.sync.Shared.new(TableIndexSnap { gen: 0u64, pk_int_idx: Map.new(), indexes: [] }) }
+            }
+            std.sync.Shared.release(move stale.snap)
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+// Resolve the frozen immutable index bundle for one table pin. One bundle per
+// (db, table) write generation is cached in the engine behind std.sync.Shared:
+// the first pin of a generation deep-clones the index maps exactly once, and
+// every concurrent or later pin of the same generation shares the same bundle
+// with an O(1) refcount bump — zero cloning under Mutex<Engine>. Any write
+// mutation bumps write_gen, so a pin rebuilds at most once per write batch,
+// never once per reader. The frozen bundle stays alive as long as any pin
+// holds it, exactly matching the frozen pinned-page generation.
+priv fn resolve_pin_idx_share(
+    mut eng: Engine,
+    db_k: str,
+    tbl_k: str,
+    ptid: u64,
+    wgen: u64,
+) -> std.sync.Shared<TableIndexSnap> {
+    // The cache is keyed by page_table_id — unique for the table object's whole
+    // lifetime — so DROP+CREATE or RENAME can never collide a fresh table with
+    // a stale bundle keyed by name.
+    let centry: i64 = -1
+    let cscan: u64 = 0u64
+    while cscan < eng.pin_idx_cache.len_linear() {
+        if eng.pin_idx_cache.view_linear()[cscan].ptid == ptid {
+            centry = cscan.to_i64()
+            break
+        }
+        cscan = cscan + 1u64
+    }
+    if centry >= 0 {
+        let ce = eng.pin_idx_cache.view_linear()[centry.to_u64()]
+        let cached_gen = std.sync.Shared.with(ce.snap) { sn => sn.gen }
+        if cached_gen == wgen {
+            return std.sync.Shared.share(ce.snap)
+        }
+    }
+    if eng.dbs.get_view(db_k) is .Some(d2) {
+        if d2.tables.get_view(tbl_k) is .Some(t2) {
+            let snap_data = TableIndexSnap {
+                gen: wgen,
+                pk_int_idx: t2.pk_int_idx.clone(),
+                indexes: t2.indexes.clone(),
+            }
+            let nsnap = std.sync.Shared.new(move snap_data)
+            let out = std.sync.Shared.share(nsnap)
+            if centry >= 0 {
+                let stale = eng.pin_idx_cache.swap_remove(centry.to_u64()) catch { _ =>
+                    PinIdxCacheEntry { ptid: 0u64, snap: std.sync.Shared.new(TableIndexSnap { gen: 0u64, pk_int_idx: Map.new(), indexes: [] }) }
+                }
+                std.sync.Shared.release(move stale.snap)
+            }
+            eng.pin_idx_cache.push_linear(PinIdxCacheEntry { ptid, snap: move nsnap })
+            return move out
+        }
+    }
+    // Unreachable in practice (pinning verifies table existence first); an
+    // empty bundle is harmless because a missing table never resolves rows.
+    std.sync.Shared.new(TableIndexSnap { gen: 0u64, pk_int_idx: Map.new(), indexes: [] })
+}
+
 pub fn try_pin_select_snapshot(
     mut eng: Engine,
     sess: Session,
@@ -11376,8 +11499,7 @@ pub fn try_pin_select_snapshot(
         let t_live: u64 = 0u64
         let t_auto: i64 = 1
         let t_pk_col: Option<u64> = .None
-        let t_pk_idx: Map<i64, u64> = Map.new()
-        let t_indexes: Vec<TableIndex> = []
+        let t_wgen: u64 = 0u64
         if eng.dbs.get_view(db_k) is .Some(d) {
             if d.tables.get_view(tbl_k) is .Some(t) {
                 ptid = t.page_table_id
@@ -11386,15 +11508,14 @@ pub fn try_pin_select_snapshot(
                 t_col_map = t.col_map.clone()
                 t_live = t.live_count
                 t_auto = t.auto_inc
-                // Index entries map values to page row-ids, and the pinned pages
-                // keep the same row-ids — so the in-memory index clone is valid
-                // verbatim on the snapshot and point lookups never degrade into
-                // per-row full scans inside subqueries.
                 t_pk_col = t.pk_int_col
-                t_pk_idx = t.pk_int_idx.clone()
-                t_indexes = t.indexes.clone()
+                t_wgen = t.write_gen
             }
         }
+        // Zero-clone index sharing: pin-time work inside Mutex<Engine> is an
+        // O(1) refcount bump whenever a frozen bundle for the table's current
+        // write generation is already cached (see resolve_pin_idx_share).
+        let idx_share = resolve_pin_idx_share(mut eng, db_k, tbl_k, ptid, t_wgen)
         match eng.page_store.pin_table(ptid, now_ns, "select_ro") {
             .Ok(pinned) => {
                 let dl = eng.page_store.pin_deadline_ns(pinned.pin_id)
@@ -11414,18 +11535,27 @@ pub fn try_pin_select_snapshot(
                         live_count: t_live,
                         auto_inc: t_auto,
                         pk_int_col: t_pk_col,
-                        pk_int_idx: move t_pk_idx,
-                        indexes: move t_indexes,
+                        // Index data is NOT cloned into the shell: lookups resolve
+                        // through the shared frozen bundle registered in
+                        // snap_idx_shares (see snap_lookup_by_col). Index entries
+                        // map values to page row-ids, and the pinned pages keep
+                        // the same row-ids, so the frozen bundle is valid verbatim
+                        // on the snapshot.
+                        pk_int_idx: Map.new(),
+                        indexes: [],
                         fulltext: [],
                         foreign_keys: [],
                         checks: [],
+                        write_gen: 0u64,
                     }
                     sd.tables.insert(tbl_k.clone(), move shell)
                     snap_eng.dbs.insert(db_k.clone(), move sd)
                 }
+                snap_eng.snap_idx_shares.push_linear(SnapIdxShare { ptid: snap_ptid, snap: move idx_share })
                 pins.push_linear(move pinned)
             }
             .Err(_) => {
+                std.sync.Shared.release(move idx_share)
                 snap_eng.release()
                 for p in move pins { eng.page_store.unpin_table(move p) }
                 return .Err(.Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot pin limit exceeded; retry later" })

@@ -1,0 +1,186 @@
+// Wave 4B-1 wire proof: zero-clone shared index snapshots for pinned reads.
+//
+//   node tests/shared_idx_snapshot_test.mjs [port]
+//
+// Proves:
+//   1. pinned reads never serve stale index data across concurrent writes:
+//      indexed probes on pinned snapshots always reflect a consistent
+//      point-in-time generation.
+//   2. generation invalidation is correct: after committed writes, the next
+//      pinned read sees the new data (no stale cached bundle).
+//   3. TRUNCATE / ALTER / DROP+CREATE never resurrect stale index bundles.
+//   4. concurrent readers share one frozen bundle: correct results under
+//      pin pressure with heavy write invalidation.
+
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const mysql = require('mysql2/promise');
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+
+const PORT = parseInt(process.argv[2] || '3431', 10);
+const dataDir = `/tmp/bdb_shsnap_${process.pid}`;
+fs.rmSync(dataDir, { recursive: true, force: true });
+fs.mkdirSync(dataDir, { recursive: true });
+
+const srv = spawn('./blooddb', ['--port', String(PORT), '--data', dataDir, '--db', 'wtest'], {
+    env: { ...process.env, BLOODDB_USER: 'root', BLOODDB_PASSWORD: 'rootpw' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+});
+srv.stderr.on('data', () => {});
+await new Promise(r => setTimeout(r, 1500));
+
+let passed = 0;
+function ok(name) {
+    passed += 1;
+    console.log(`  ok ${passed}: ${name}`);
+}
+function fail(name, extra) {
+    console.error(`FAIL: ${name}`, extra ?? '');
+    process.exit(1);
+}
+
+function cfg() {
+    return { host: '127.0.0.1', port: PORT, user: 'root', password: 'rootpw', database: 'wtest' };
+}
+
+try {
+    const setup = await mysql.createConnection(cfg());
+    await setup.query('CREATE TABLE items (id INT PRIMARY KEY, grp INT, val INT, KEY k_grp (grp))');
+    const rows = [];
+    for (let i = 1; i <= 2000; i++) rows.push([i, i % 10, i * 3]);
+    await setup.query('INSERT INTO items VALUES ?', [rows]);
+
+    // ── part 1: generation invalidation correctness — sequential write then read ──
+    // a GROUP BY scan query pins outside the mutex; the scalar correlated
+    // subquery exercises indexed lookups on the pinned snapshot.
+    async function pinnedRead(conn) {
+        const [r] = await conn.query(
+            'SELECT grp, COUNT(*) AS c, (SELECT COUNT(*) FROM items x WHERE x.grp = items.grp) AS xtra FROM items GROUP BY grp ORDER BY grp'
+        );
+        return r;
+    }
+    {
+        const conn = await mysql.createConnection(cfg());
+        const r1 = await pinnedRead(conn);
+        if (r1.length !== 10) fail('group count baseline', r1.length);
+        const c1 = r1.reduce((a, r) => a + Number(r.c), 0);
+        if (c1 !== 2000) fail('baseline row count', c1);
+        if (Number(r1[0].xtra) !== Number(r1[0].c)) fail('correlated index probe mismatch baseline', r1[0]);
+        // write rows, then read again: the pin must see the new generation
+        await conn.query('INSERT INTO items VALUES (9001, 3, 1), (9002, 3, 1)');
+        const r2 = await pinnedRead(conn);
+        const c2 = r2.reduce((a, r) => a + Number(r.c), 0);
+        if (c2 !== 2002) fail('post-insert row count (stale bundle!)', c2);
+        const g3 = r2.find(r => r.grp === 3);
+        if (Number(g3.c) !== 202 || Number(g3.xtra) !== 202) fail('post-insert grp=3 count', g3);
+        // delete them again: next pin must not see them
+        await conn.query('DELETE FROM items WHERE id >= 9001');
+        const r3 = await pinnedRead(conn);
+        const c3 = r3.reduce((a, r) => a + Number(r.c), 0);
+        if (c3 !== 2000) fail('post-delete row count (stale bundle!)', c3);
+        ok('write generations invalidate cached bundles correctly');
+        await conn.end();
+    }
+
+    // ── part 2: concurrent write invalidation — reads never error or corrupt ──
+    {
+        const wconn = await mysql.createConnection(cfg());
+        let stopW = false;
+        let werr = null;
+        const wp = (async () => {
+            let n = 0;
+            while (!stopW) {
+                try {
+                    const k = (n % 2000) + 1;
+                    await wconn.query('UPDATE items SET val = val + 1 WHERE id = ?', [k]);
+                    n += 1;
+                } catch (e) { werr = e; return; }
+            }
+        })();
+        const readers = [];
+        let badReads = 0;
+        for (let i = 0; i < 6; i++) {
+            readers.push((async () => {
+                const conn = await mysql.createConnection(cfg());
+                for (let it = 0; it < 25; it++) {
+                    const r = await pinnedRead(conn);
+                    const c = r.reduce((a, x) => a + Number(x.c), 0);
+                    // every consistent generation of this table has exactly
+                    // 2000 rows across 10 groups — anything else is corruption
+                    if (c !== 2000 || r.length !== 10) badReads += 1;
+                    for (const x of r) {
+                        if (Number(x.xtra) !== Number(x.c)) badReads += 1;
+                    }
+                }
+                await conn.end();
+            })());
+        }
+        await Promise.all(readers);
+        stopW = true;
+        await wp;
+        if (werr) fail('writer error during concurrent phase', werr);
+        if (badReads > 0) fail('inconsistent pinned reads under write pressure', badReads);
+        ok('150 concurrent pinned reads consistent under write invalidation');
+    }
+
+    // ── part 3: TRUNCATE / ALTER / DROP+CREATE never resurrect stale bundles ──
+    {
+        const conn = await mysql.createConnection(cfg());
+        await conn.query('TRUNCATE TABLE items');
+        const r0 = await pinnedRead(conn);
+        if (r0.length !== 0) fail('post-truncate rows visible', r0.length);
+        ok('TRUNCATE invalidates index bundles');
+
+        const rows2 = [];
+        for (let i = 1; i <= 500; i++) rows2.push([i, i % 5, i]);
+        await conn.query('INSERT INTO items VALUES ?', [rows2]);
+        const r1 = await pinnedRead(conn);
+        if (r1.length !== 5) fail('post-truncate repopulate group count', r1.length);
+        const c1 = r1.reduce((a, x) => a + Number(x.c), 0);
+        if (c1 !== 500) fail('post-truncate repopulate count', c1);
+        ok('repopulation after TRUNCATE correct');
+
+        await conn.query('ALTER TABLE items ADD COLUMN extra INT');
+        const r2 = await pinnedRead(conn);
+        const c2 = r2.reduce((a, x) => a + Number(x.c), 0);
+        if (c2 !== 500) fail('post-alter count', c2);
+        ok('ALTER preserves correct pinned reads');
+
+        await conn.query('ALTER TABLE items ADD INDEX k_val (val)');
+        const [rv] = await conn.query('SELECT COUNT(*) AS c FROM items WHERE val = 42');
+        if (Number(rv[0].c) !== 1) fail('new index after ALTER serves lookups', rv);
+        ok('index created after ALTER works');
+
+        await conn.query('DROP TABLE items');
+        await conn.query('CREATE TABLE items (id INT PRIMARY KEY, grp INT, val INT, KEY k_grp (grp))');
+        await conn.query('INSERT INTO items VALUES (1, 7, 1), (2, 7, 2)');
+        const r3 = await pinnedRead(conn);
+        const c3 = r3.reduce((a, x) => a + Number(x.c), 0);
+        if (c3 !== 2) fail('drop+create fresh table count (stale bundle!)', c3);
+        ok('DROP+CREATE never resurrects stale bundles');
+        await conn.end();
+    }
+
+    // ── part 4: mixed DDL + read pressure ──
+    {
+        const conn = await mysql.createConnection(cfg());
+        for (let round = 0; round < 5; round++) {
+            await conn.query(`INSERT INTO items VALUES (${100 + round}, 7, ${round})`);
+            const r = await pinnedRead(conn);
+            const g7 = r.find(x => x.grp === 7);
+            if (!g7) fail('grp 7 missing round ' + round, r);
+            if (Number(g7.c) !== 3) fail('grp 7 count round ' + round, g7);
+            await conn.query(`DELETE FROM items WHERE id = ${100 + round}`);
+        }
+        ok('interleaved single writes and pins track generations exactly');
+        await conn.end();
+    }
+
+    console.log(`shared-index-snapshot wire test: ${passed} groups passed`);
+} catch (e) {
+    console.error('FATAL', e);
+    process.exitCode = 1;
+} finally {
+    srv.kill();
+}
