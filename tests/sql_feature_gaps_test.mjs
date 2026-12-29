@@ -186,6 +186,28 @@ async function run() {
     assert.equal(una.length, 10);
     ok('UNION/UNION ALL regression');
 
+    // 5b. CHECK constraints over the wire
+    await pool.query('CREATE TABLE ckw (id INT PRIMARY KEY, age INT CHECK (age >= 0), price INT, CHECK (price > 0))');
+    await pool.query('INSERT INTO ckw VALUES (1, 25, 100)');
+    await assert.rejects(pool.query('INSERT INTO ckw VALUES (2, -1, 100)'), /heck constraint/i);
+    await assert.rejects(pool.query('INSERT INTO ckw VALUES (3, 10, 0)'), /heck constraint/i);
+    await pool.query('INSERT INTO ckw VALUES (4, NULL, 5)');
+    await assert.rejects(pool.query('UPDATE ckw SET age = -5 WHERE id = 1'), /heck constraint/i);
+    const [ckok] = await pool.query('SELECT COUNT(*) c FROM ckw');
+    assert.equal(Number(ckok[0].c), 2);
+    ok('CHECK constraints enforced over the wire');
+
+    // 5c. EXPLAIN over the wire
+    const [exp] = await pool.query('EXPLAIN SELECT * FROM ckw WHERE id = 1');
+    assert.equal(exp.length, 1);
+    assert.equal(exp[0].type, 'const');
+    assert.equal(exp[0].key, 'PRIMARY');
+    const [expa] = await pool.query('EXPLAIN SELECT * FROM ckw WHERE price = 5');
+    assert.equal(expa[0].type, 'ALL');
+    const [desc] = await pool.query('EXPLAIN ckw');
+    assert.ok(desc.length >= 2);
+    ok('EXPLAIN select + EXPLAIN tbl over the wire');
+
     // 6. Rename survives checkpoint + restart under the new name
     await pool.query('CREATE TABLE rn_restart (id INT PRIMARY KEY, v INT)');
     await pool.query('INSERT INTO rn_restart VALUES (1, 42)');
@@ -200,6 +222,49 @@ async function run() {
       database: 'feat', connectionLimit: 2,
     });
     try {
+      // CHECK constraints survive checkpoint+restart (schema DDL is replayed as SQL text)
+      await assert.rejects(pool2.query('INSERT INTO ckw VALUES (20, -1, 100)'), /heck constraint/i);
+      // ALTER ADD CHECK + column-level CHECK via ALTER
+      await pool2.query('CREATE TABLE acw (id INT PRIMARY KEY, v INT)');
+      await pool2.query('ALTER TABLE acw ADD CHECK (v < 100)');
+      await assert.rejects(pool2.query('INSERT INTO acw VALUES (1, 150)'), /heck constraint/i);
+      await pool2.query('ALTER TABLE acw ADD COLUMN w INT CHECK (w >= 0)');
+      await assert.rejects(pool2.query('INSERT INTO acw VALUES (2, 10, -1)'), /heck constraint/i);
+      await pool2.query('INSERT INTO acw VALUES (3, 10, 5)');
+      ok('CHECK survives restart; ALTER ADD CHECK enforced');
+
+      // ALTER ADD CHECK validates existing rows and leaves the table unmodified on violation
+      await pool2.query('CREATE TABLE acx (id INT PRIMARY KEY, n INT)');
+      await pool2.query('INSERT INTO acx VALUES (1, -5)');
+      await assert.rejects(pool2.query('ALTER TABLE acx ADD CHECK (n >= 0)'), /heck constraint/i);
+      await pool2.query('INSERT INTO acx VALUES (2, -1)');
+      await pool2.query('DELETE FROM acx');
+      await pool2.query('INSERT INTO acx VALUES (3, 5)');
+      await pool2.query('ALTER TABLE acx ADD CHECK (n >= 0)');
+      await assert.rejects(pool2.query('INSERT INTO acx VALUES (4, -1)'), /heck constraint/i);
+      // in-flight transactions cannot bypass a concurrently added CHECK at commit
+      await pool2.query('CREATE TABLE ccx (id INT PRIMARY KEY, n INT)');
+      const xc1 = await pool2.getConnection();
+      const xc2 = await pool2.getConnection();
+      try {
+        await xc1.query('BEGIN');
+        await xc1.query('INSERT INTO ccx VALUES (1, -9)');
+        await xc2.query('ALTER TABLE ccx ADD CHECK (n >= 0)');
+        await assert.rejects(xc1.query('COMMIT'), /heck constraint/i);
+        const [crows] = await xc2.query('SELECT COUNT(*) c FROM ccx');
+        assert.equal(Number(crows[0].c), 0);
+      } finally {
+        xc1.release();
+        xc2.release();
+      }
+      // XOR end to end
+      const [xr] = await pool2.query('SELECT 1 XOR 0 a, 1 XOR 1 b, 0 XOR 0 c, 1 XOR NULL d');
+      assert.equal(Number(xr[0].a), 1);
+      assert.equal(Number(xr[0].b), 0);
+      assert.equal(Number(xr[0].c), 0);
+      assert.equal(xr[0].d, null);
+      ok('ADD CHECK validates rows, commit re-checks in-flight writes, XOR');
+
       const [rr] = await pool2.query('SELECT v FROM rn_restarted');
       assert.equal(rr.length, 1);
       assert.equal(Number(rr[0].v), 42);

@@ -1752,12 +1752,12 @@ test "RowPage widen overwrite keeps approx_bytes algebraically exact" {
 
 test "choose_page_rows uses smaller pages for wide TEXT/BLOB/JSON schemas" {
     let narrow: Vec<ColDef> = [
-        ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
-        ColDef { name: "amt", ty: .Decimal { prec: 12u8, scale: 3u8 }, raw_type: "DECIMAL(12,3)", nullable: false, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+        ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
+        ColDef { name: "amt", ty: .Decimal { prec: 12u8, scale: 3u8 }, raw_type: "DECIMAL(12,3)", nullable: false, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
     ]
     let wide: Vec<ColDef> = [
-        ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
-        ColDef { name: "notes", ty: .Text, raw_type: "TEXT", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [] },
+        ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
+        ColDef { name: "notes", ty: .Text, raw_type: "TEXT", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
     ]
     assert choose_page_rows(narrow) == DEFAULT_NARROW_PAGE_ROWS
     assert choose_page_rows(wide) == DEFAULT_WIDE_PAGE_ROWS

@@ -18,6 +18,7 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    Xor,
     BitAnd,
     BitOr,
     BitXor,
@@ -175,6 +176,7 @@ pub struct ColDef {
     pub on_update_now: bool,
     pub generated_expr: Option<Expr>,
     pub enum_vals: Vec<str>,
+    pub check_expr: Option<Expr>,
 }
 
 @derive(Copy, Eq)
@@ -241,6 +243,7 @@ pub enum AlterOp {
     AddIndex(IndexDef),
     DropIndex(str),
     AddForeignKey(ForeignKeyDef),
+    AddCheck(Expr),
     DropForeignKey(str),
     RenameTable(str),
     Noop,
@@ -260,6 +263,7 @@ pub enum Stmt {
         indexes: Vec<IndexDef>,
         foreign_keys: Vec<ForeignKeyDef>,
         select_as: Option<SelectStmt>,
+        checks: Vec<Expr>,
     },
     CreateTableLike {
         db: str,
@@ -321,6 +325,7 @@ pub enum Stmt {
     SetStatement { max_time_ms: u64, inner: Stmt },
     Show { kind: str, target: str, like_pat: str, global_scope: bool },
     Describe { db: str, table: str },
+    ExplainSelect { query: SelectStmt },
     DoExpr(Vec<Expr>),
     PrepareSql { name: str, expr: Expr },
     ExecuteSql { name: str, using: Vec<Expr> },

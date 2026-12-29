@@ -399,7 +399,7 @@ pub fn execute_stmt(
             .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
         }
 
-        .CreateTable { db, name, if_not_exists, cols, indexes, foreign_keys, .. } => {
+        .CreateTable { db, name, if_not_exists, cols, indexes, foreign_keys, checks, .. } => {
             let target_db = resolve_db(db, sess)
             if target_db.is_empty() {
                 return .Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" }
@@ -415,6 +415,11 @@ pub fn execute_stmt(
                     return .Err { code: 1050u16, sqlstate: "42S01", msg: "Table '$name' already exists" }
                 }
                 let t = Table.new(name.clone(), cols.clone(), indexes.clone(), foreign_keys.clone())
+                let cki: u64 = 0u64
+                while cki < checks.len() {
+                    t.checks.push(checks[cki].clone())
+                    cki = cki + 1u64
+                }
                 t.page_table_id = eng.page_store.alloc_table(choose_page_rows(t.cols.view_of()))
                 d.tables.insert(tbl_k, move t)
                 eng.dbs.insert(target_db.clone(), move d)
@@ -820,12 +825,86 @@ pub fn execute_stmt(
                         }
                         pf = pf + 1u64
                     }
+                    // MySQL validates existing rows when a CHECK is added:
+                    // ALTER fails with 3819 and leaves the table unmodified
+                    // if any row violates the new constraint.
+                    let new_checks: Vec<Expr> = []
+                    let added_cols: u64 = 0u64
+                    let vc: u64 = 0u64
+                    while vc < ops.len() {
+                        match ops[vc] {
+                            .AddCheck(cexpr) => { new_checks.push(cexpr.clone()) }
+                            .AddColumn(cdef) => {
+                                if !t.col_map.contains(ascii_to_lower(cdef.name)) {
+                                    if cdef.check_expr is .Some(ce) { new_checks.push(ce.clone()) }
+                                    added_cols = added_cols + 1u64
+                                }
+                            }
+                            _ => {}
+                        }
+                        vc = vc + 1u64
+                    }
+                    if new_checks.len() > 0u64 {
+                        let val_cols: Vec<ColDef> = []
+                        let cc: u64 = 0u64
+                        while cc < t.cols.len() { val_cols.push(t.cols[cc].clone()); cc = cc + 1u64 }
+                        let vc2: u64 = 0u64
+                        while vc2 < ops.len() {
+                            if ops[vc2] is .AddColumn(cdef) {
+                                if !t.col_map.contains(ascii_to_lower(cdef.name)) { val_cols.push(cdef.clone()) }
+                            }
+                            vc2 = vc2 + 1u64
+                        }
+                        // CHANGE/MODIFY COLUMN renames columns in the same ALTER:
+                        // validation must evaluate checks against the new names,
+                        // otherwise a reference to the renamed column reads NULL
+                        let vc3: u64 = 0u64
+                        while vc3 < ops.len() {
+                            if ops[vc3] is .ModifyColumn { old_name, col } {
+                                let mok = ascii_to_lower(old_name)
+                                let mi: u64 = 0u64
+                                while mi < val_cols.len() {
+                                    if ascii_to_lower(val_cols[mi].name) == mok {
+                                        val_cols[mi] = col.clone()
+                                    }
+                                    mi = mi + 1u64
+                                }
+                            }
+                            vc3 = vc3 + 1u64
+                        }
+                        let rc_chk = eng.page_store.row_count(t.page_table_id)
+                        let ri_chk: u64 = 0u64
+                        let chk_fail: Option<(u16, str)> = .None
+                        while ri_chk < rc_chk {
+                            if chk_fail is .Some(_) { break }
+                            if eng.page_store.read_slot(t.page_table_id, ri_chk) is .Some(rs) {
+                                if rs.alive {
+                                    let rv: Vec<Value> = []
+                                    let rvi: u64 = 0u64
+                                    while rvi < rs.vals.len() { rv.push(rs.vals[rvi].clone()); rvi = rvi + 1u64 }
+                                    let pad: u64 = 0u64
+                                    while pad < added_cols { rv.push(.Null); pad = pad + 1u64 }
+                                    chk_fail = check_constraints_error(eng, sess, val_cols.view_of(), new_checks.view_of(), rv.view_of(), [])
+                                }
+                            }
+                            ri_chk = ri_chk + 1u64
+                        }
+                        if chk_fail is .Some((cf_code, cf_msg)) {
+                            d.tables.insert(tbl_k, move t)
+                            eng.dbs.insert(target_db.clone(), move d)
+                            let cf_sqlstate = if cf_code == 1690u16 { "22003" } else { "HY000" }
+                            return .Err { code: cf_code, sqlstate: cf_sqlstate, msg: cf_msg.clone() }
+                        }
+                    }
                     let oi: u64 = 0u64
                     while oi < ops.len() {
                         match ops[oi] {
                             .AddColumn(cdef) => {
                                 let ck = ascii_to_lower(cdef.name)
                                 if !t.col_map.contains(ck) {
+                                    if cdef.check_expr is .Some(ce) {
+                                        t.checks.push(ce.clone())
+                                    }
                                     let idx = t.cols.len()
                                     t.col_map.insert(ck, idx)
                                     t.cols.push(cdef.clone())
@@ -854,6 +933,9 @@ pub fn execute_stmt(
                             }
                             .AddForeignKey(fk) => {
                                 t.foreign_keys.push(fk.clone())
+                            }
+                            .AddCheck(cexpr) => {
+                                t.checks.push(cexpr.clone())
                             }
                             .RenameTable(new_name) => {
                                 rename_to = ascii_to_lower(new_name)
@@ -1123,6 +1205,8 @@ pub fn execute_stmt(
         .Show { kind, target, like_pat, global_scope, .. } => exec_show(eng, sess, kind, target, like_pat, global_scope),
 
         .Describe { table, .. } => exec_show(eng, sess, "COLUMNS", table, "", false),
+
+        .ExplainSelect { query } => exec_explain(eng, sess, query),
 
         .Select(sel) => {
             let _ = take_where_overflow(mut sess)
@@ -1634,6 +1718,12 @@ priv fn commit_tx(mut eng: Engine, mut sess: Session, log_wal: bool) -> ExecResu
         eng.locks.release_all(tx_id)
         sess.tx.reset()
         return err
+    }
+    if validate_canon_checks(eng, sess, canon.view_of()) is .Some(ck_err) {
+        eng.release_tx_view(tx_id)
+        eng.locks.release_all(tx_id)
+        sess.tx.reset()
+        return ck_err
     }
     apply_canonical_ops(mut eng, canon.view_of())
     if log_wal && canon.len() > 0u64 {
@@ -2206,6 +2296,45 @@ priv fn estimate_tx_shared_retention_bytes(eng: Engine, canon: [TxOp]) -> u64 {
     estimate_tx_retention_bytes_mode(eng, canon, true)
 }
 
+// Re-validate buffered INSERT/UPDATE row images against the table's CURRENT
+// check constraints at commit time: a concurrent ALTER ... ADD CHECK must not
+// be bypassed by writes buffered before the constraint existed.
+priv fn validate_canon_checks(eng: Engine, sess: Session, canon: [TxOp]) -> Option<ExecResult> needs { std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < canon.len {
+        let op = canon[i]
+        if op.kind == .Insert || op.kind == .Update {
+            if eng.dbs.get_view(op.db) is .Some(d) {
+                let tbl_key = op.table.clone()
+                if !d.tables.contains(tbl_key) && op.table_id != 0u64 {
+                    let scan_keys = d.tables.keys_view()
+                    let ski: u64 = 0u64
+                    while ski < scan_keys.len() {
+                        let cand = scan_keys[ski]
+                        if d.tables.get_view(cand) is .Some(ct) {
+                            if ct.page_table_id == op.table_id {
+                                tbl_key = cand.clone()
+                                break
+                            }
+                        }
+                        ski = ski + 1u64
+                    }
+                }
+                if d.tables.get_view(tbl_key) is .Some(t) {
+                    if t.checks.len() > 0u64 {
+                        if check_constraints_error(eng, sess, t.cols.view_of(), t.checks.view_of(), op.vals, []) is .Some((code, msg)) {
+                            let sqlstate = if code == 1690u16 { "22003" } else { "HY000" }
+                            return .Some(ExecResult.Err { code, sqlstate, msg: msg.clone() })
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
 pub fn prepare_commit_wal(mut eng: Engine, mut sess: Session) -> Result<Vec<u8>, ExecResult> needs { std.sys.Clock } {
     if eng.checkpoint_draining {
         return .Err(.Err { code: 1205u16, sqlstate: "HY000", msg: "Waiting for checkpoint boundary" })
@@ -2229,6 +2358,11 @@ pub fn prepare_commit_wal(mut eng: Engine, mut sess: Session) -> Result<Vec<u8>,
     // retention estimation so its own pin never self-blocks a bulk commit over the cap.
     eng.release_tx_view(sess.tx.tx_id)
     let canon = canonicalize_tx_ops_with_autoinc(eng, sess.tx.ops.view_of())
+    if validate_canon_checks(eng, sess, canon.view_of()) is .Some(ck_err) {
+        eng.locks.release_all(sess.tx.tx_id)
+        sess.tx.reset()
+        return .Err(ck_err)
+    }
     let est_ret = estimate_tx_retention_bytes(eng, canon.view_of())
     let tbl_growth = estimate_tx_table_growth(eng, canon.view_of())
     match eng.page_store.reserve_retention(est_ret, now_ns) {
@@ -2810,6 +2944,16 @@ pub fn eval_expr(
                 if !Value.is_null(rv) && Value.is_truthy(rv) { return .Int(1) }
                 if Value.is_null(lv) || Value.is_null(rv) { return .Null }
                 return .Int(0)
+            }
+            if op == .Xor {
+                let lv = eval_expr(eng, sess, left, row, params)
+                if lv is .Dec(ad) && Decimal.is_overflow(ad) { return lv }
+                let rv = eval_expr(eng, sess, right, row, params)
+                if rv is .Dec(bd) && Decimal.is_overflow(bd) { return rv }
+                if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+                let lt = Value.is_truthy(lv)
+                let rt = Value.is_truthy(rv)
+                return .Int(if lt != rt { 1 } else { 0 })
             }
             let lv = eval_expr(eng, sess, left, row, params)
             let rv = eval_expr(eng, sess, right, row, params)
@@ -8074,6 +8218,12 @@ priv fn eval_agg_expr(
                 if Value.is_null(lv) || Value.is_null(rv) { return .Null }
                 return .Int(0)
             }
+            if op == .Xor {
+                if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+                let xlt = Value.is_truthy(lv)
+                let xrt = Value.is_truthy(rv)
+                return .Int(if xlt != xrt { 1 } else { 0 })
+            }
             // overflow propagates through comparisons exactly like eval_expr:
             // collapsing the sentinel into a boolean here would hide 1690 in HAVING
             if lv is .Dec(ld) && Decimal.is_overflow(ld) { return lv }
@@ -8901,6 +9051,100 @@ priv fn show_name_matches(name: str, like_pat: str) -> bool {
     like_pat.is_empty() || sql_like_match(ascii_to_lower(name), ascii_to_lower(like_pat))
 }
 
+// Best-effort EXPLAIN output: one row per table in join order with the
+// standard MySQL column layout. Access types are derived from whether the
+// WHERE clause equality-references primary/unique key columns (const/ref)
+// or falls back to a full scan (ALL). Row estimates use live row counts.
+priv fn explain_col_names() -> Vec<ResultCol> {
+    let cols: Vec<ResultCol> = []
+    let names = ["id", "select_type", "table", "type", "possible_keys", "key", "key_len", "ref", "rows", "Extra"]
+    let n = names.len
+    let i: u64 = 0u64
+    while i < n {
+        cols.push(ResultCol { name: names[i].clone(), table: "", col_type: .Text })
+        i = i + 1u64
+    }
+    cols
+}
+
+priv fn expr_refs_col_eq(e: Expr, col: str, const_arg: bool) -> bool {
+    // true when e is `col = const` (or const = col) on the target column
+    if e is .Binary { op, left, right } {
+        if op == .Eq {
+            let l_is_col = left is .Col { name, .. } && ascii_to_lower(name) == col
+            let r_is_col = right is .Col { name, .. } && ascii_to_lower(name) == col
+            let l_const = left is .Lit(_)
+            let r_const = right is .Lit(_)
+            return (l_is_col && r_const) || (r_is_col && l_const)
+        }
+        if op == .And {
+            return expr_refs_col_eq(left.clone(), col, const_arg) || expr_refs_col_eq(right.clone(), col, const_arg)
+        }
+    }
+    false
+}
+
+priv fn exec_explain(eng: Engine, sess: Session, query: SelectStmt) -> ExecResult needs { std.sys.Clock } {
+    let out_rows: Vec<Vec<Value>> = []
+    let table_names: Vec<str> = []
+    if query.from is .Some(.Base { db, name, .. }) {
+        let db_k = resolve_db(db, sess)
+        table_names.push("${db_k}.${name}")
+    }
+    let ji: u64 = 0u64
+    while ji < query.joins.len() {
+        if query.joins[ji].right is .Base { db, name, .. } {
+            let db_k = resolve_db(db, sess)
+            table_names.push("${db_k}.${name}")
+        }
+        ji = ji + 1u64
+    }
+    if table_names.len() == 0u64 {
+        // SELECT without FROM: a single row describing the constant result
+        out_rows.push([.Int(1), .Text("SIMPLE"), .Null, .Null, .Null, .Null, .Null, .Null, .Null, .Text("No tables used")])
+        return .Rows { cols: explain_col_names(), rows: move out_rows }
+    }
+    let ti: u64 = 0u64
+    while ti < table_names.len() {
+        let full = table_names[ti]
+        let dot = full.find(".") ?? 0u64
+        let db_k = full[0u64..dot].clone()
+        let tbl = full[dot + 1u64..full.len()].clone()
+        let tbl_k = ascii_to_lower(tbl)
+        let access = "ALL"
+        let poss = ""
+        let used_key: Value = .Null
+        let est_rows: Value = .Null
+        if eng.dbs.get_view(db_k) is .Some(d) {
+            if d.tables.get_view(tbl_k) is .Some(t) {
+                est_rows = .Int(t.live_count.to_i64())
+                // collect key candidates
+                let pk_hit = false
+                let ui: u64 = 0u64
+                while ui < t.indexes.len() {
+                    let idf = t.indexes[ui].def.clone()
+                    if poss.len() > 0u64 { poss = "${poss},${idf.name}" } else { poss = idf.name.clone() }
+                    if query.where_expr is .Some(w) {
+                        if (idf.kind == .Primary || idf.kind == .Unique) && idf.cols.len() == 1u64 {
+                            if expr_refs_col_eq(w.clone(), ascii_to_lower(idf.cols[0]), true) {
+                                access = if idf.kind == .Primary { "const" } else { "ref" }
+                                used_key = .Text(idf.name.clone())
+                                pk_hit = true
+                            }
+                        }
+                    }
+                    ui = ui + 1u64
+                }
+                if !pk_hit && query.where_expr is .Some(_) { access = "ALL" }
+            }
+        }
+        let poss_v: Value = if poss.is_empty() { .Null } else { .Text(poss) }
+        out_rows.push([.Int(1), .Text("SIMPLE"), .Text(tbl), .Text(access), poss_v, used_key, .Null, .Null, est_rows, .Text("")])
+        ti = ti + 1u64
+    }
+    .Rows { cols: explain_col_names(), rows: move out_rows }
+}
+
 priv fn exec_show(eng: Engine, sess: Session, what: str, target: str, like_pat: str, global_scope: bool) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
     if what == "STATUS" {
         let rows: Vec<Vec<Value>> = []
@@ -9043,11 +9287,13 @@ priv fn exec_insert(
     let tcols: Vec<ColDef> = []
     let t_auto_inc: i64 = 1
     let t_fks: Vec<ForeignKeyDef> = []
+    let t_checks: Vec<Expr> = []
     if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
             tcols = t.cols.clone()
             t_auto_inc = t.auto_inc
             t_fks = t.foreign_keys.clone()
+            t_checks = t.checks.clone()
         } else {
             return .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" }
         }
@@ -9141,6 +9387,11 @@ priv fn exec_insert(
             if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
             return .Err { code: dec_code, sqlstate: "22003", msg: dec_msg }
         }
+        if check_constraints_error(eng, sess, tcols, t_checks.view_of(), full_vals.view_of(), params) is .Some((cck_code, cck)) {
+            while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+            if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+            return .Err { code: cck_code, sqlstate: if cck_code == 1690u16 { "22003" } else { "HY000" }, msg: cck }
+        }
         if before_trigger_error(eng, db_k, tbl_k, .Insert, tcols, full_vals) is .Some((trg_code, trg_state, trg_msg)) {
             while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
             if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
@@ -9228,6 +9479,11 @@ priv fn exec_insert(
                     while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
                     if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
                     return .Err { code: dec_code, sqlstate: "22003", msg: dec_msg }
+                }
+                if check_constraints_error(eng, sess, tcols, t_checks.view_of(), updated.view_of(), params) is .Some((occk_code, occk)) {
+                    while sess.tx.ops.len() > ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                    if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                    return .Err { code: occk_code, sqlstate: if occk_code == 1690u16 { "22003" } else { "HY000" }, msg: occk }
                 }
                 let oi: u64 = 0u64
                 while oi < on_dup.len {
@@ -9416,6 +9672,47 @@ priv fn recompute_generated_cols(
         }
         ci = ci + 1u64
     }
+}
+
+// Evaluate a table's CHECK constraints against a fully-formed row image.
+// SQL semantics: a constraint passes when it evaluates TRUE or NULL; it fails
+// only when it evaluates FALSE. Returns the failing constraint index as an
+// error message, or "" when all constraints pass.
+priv fn check_constraints_error(
+    eng: Engine,
+    sess: Session,
+    tcols: [ColDef],
+    checks: [Expr],
+    vals: [Value],
+    params: [Value],
+) -> Option<(u16, str)> needs { std.sys.Clock } {
+    if checks.len() == 0u64 { return .None }
+    let cnames: Vec<str> = []
+    let qnames: Vec<str> = []
+    let ci: u64 = 0u64
+    while ci < tcols.len {
+        cnames.push(ascii_to_lower(tcols[ci].name))
+        qnames.push("")
+        ci = ci + 1u64
+    }
+    let vvec: Vec<Value> = []
+    let vi: u64 = 0u64
+    while vi < vals.len { vvec.push(vals[vi].clone()); vi = vi + 1u64 }
+    let er = EvalRow { col_names: cnames, qual_names: qnames, vals: move vvec }
+    let ki: u64 = 0u64
+    while ki < checks.len() {
+        let cv = eval_expr(eng, sess, checks[ki], er, params)
+        // arithmetic overflow inside a CHECK must surface as error 1690 rather
+        // than silently passing via the truthy overflow sentinel
+        if cv is .Dec(cd) && Decimal.is_overflow(cd) {
+            return .Some((1690u16, "BIGINT value is out of range in check constraint"))
+        }
+        if !Value.is_null(cv) && !Value.is_truthy(cv) {
+            return .Some((3819u16, "Check constraint #${ki + 1u64} is violated"))
+        }
+        ki = ki + 1u64
+    }
+    .None
 }
 
 // True when two row images share any primary/unique key value (exact index-key equality).
@@ -9811,6 +10108,12 @@ priv fn exec_update(
         return .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" }
     }
     let (tcols, lrows): (Vec<ColDef>, Vec<LiveRow>) = if scan_res is .Some(p) { p } else { ([], []) }
+    let upd_checks: Vec<Expr> = []
+    if eng.dbs.get_view(db_k) is .Some(d) {
+        if d.tables.get_view(tbl_k) is .Some(t) {
+            upd_checks = t.checks.clone()
+        }
+    }
 
     let lim_opt: Option<u64> = if limit is .Some(le) {
         let v = Value.as_i64(eval_expr(eng, sess, le, EvalRow.empty(), params)) ?? 0
@@ -9904,6 +10207,11 @@ priv fn exec_update(
                 while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
                 if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
                 return .Err { code: dec_code, sqlstate: "22003", msg: dec_msg }
+            }
+            if check_constraints_error(eng, sess, tcols, upd_checks.view_of(), new_vals.view_of(), params) is .Some((ucck_code, ucck)) {
+                while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
+                if implicit_tx { eng.locks.release_all(sess.tx.tx_id); sess.tx.reset() }
+                return .Err { code: ucck_code, sqlstate: if ucck_code == 1690u16 { "22003" } else { "HY000" }, msg: ucck }
             }
             if before_trigger_error(eng, db_k, tbl_k, .Update, tcols, new_vals) is .Some((trg_code, trg_state, trg_msg)) {
                 while sess.tx.ops.len() > upd_ops_mark { let _ = try { let _ = sess.tx.ops.pop()? } catch { _ => () } }
@@ -10305,6 +10613,7 @@ pub fn try_pin_select_snapshot(
                         indexes: [],
                         fulltext: [],
                         foreign_keys: [],
+                        checks: [],
                     }
                     sd.tables.insert(tbl_k.clone(), move shell)
                     snap_eng.dbs.insert(db_k.clone(), move sd)
@@ -12340,6 +12649,132 @@ test "rename table, intersect/except set operations, timestamp units end to end"
         } else { assert false }
     }
 }
+
+test "check constraints enforced on insert update and upsert" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_check_constraints", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        // column-level and table-level checks both enforced
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ck (id INT PRIMARY KEY, age INT CHECK (age >= 0), price INT, CONSTRAINT positive_price CHECK (price > 0))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ck VALUES (1, 25, 100)", []) is .Ok { .. }
+        let bad1 = execute_sql(mut eng, mut sa, "INSERT INTO ck VALUES (2, -1, 100)", [])
+        assert bad1 is .Err { code: 3819u16, .. }
+        let bad2 = execute_sql(mut eng, mut sa, "INSERT INTO ck VALUES (3, 10, 0)", [])
+        assert bad2 is .Err { code: 3819u16, .. }
+        // NULL passes per SQL semantics
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ck VALUES (4, NULL, 5)", []) is .Ok { .. }
+        // UPDATE enforcement
+        assert execute_sql(mut eng, mut sa, "UPDATE ck SET age = 30 WHERE id = 1", []) is .Ok { .. }
+        let bad3 = execute_sql(mut eng, mut sa, "UPDATE ck SET age = -5 WHERE id = 1", [])
+        assert bad3 is .Err { code: 3819u16, .. }
+        let still = execute_sql(mut eng, mut sa, "SELECT age FROM ck WHERE id = 1", [])
+        if still is .Rows { rows, .. } { assert rows[0][0] == .Int(30) } else { assert false }
+        // ON DUPLICATE KEY UPDATE enforcement
+        let bad4 = execute_sql(mut eng, mut sa, "INSERT INTO ck VALUES (1, 10, 10) ON DUPLICATE KEY UPDATE price = -3", [])
+        assert bad4 is .Err { code: 3819u16, .. }
+        // multi-row insert is atomic: no partial rows survive a violated check
+        let bad5 = execute_sql(mut eng, mut sa, "INSERT INTO ck VALUES (10, 1, 1), (11, -1, 1)", [])
+        assert bad5 is .Err { .. }
+        let cnt = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM ck WHERE id >= 10", [])
+        if cnt is .Rows { rows, .. } { assert rows[0][0] == .Int(0) } else { assert false }
+    }
+}
+
+test "explain output shape and access types" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_explain", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ex (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ex VALUES (1, 1), (2, 2)", []) is .Ok { .. }
+        // PK equality lookup shows const access with the PRIMARY key
+        let pk = execute_sql(mut eng, mut sa, "EXPLAIN SELECT * FROM ex WHERE id = 1", [])
+        if pk is .Rows { cols, rows } {
+            assert rows.len() == 1u64
+            assert cols.len() == 10u64
+            assert rows[0][3] == .Text("const")
+            assert rows[0][5] == .Text("PRIMARY")
+            assert rows[0][8] == .Int(2)
+        } else { assert false }
+        // no usable key shows ALL
+        let scan = execute_sql(mut eng, mut sa, "EXPLAIN SELECT * FROM ex WHERE v = 1", [])
+        if scan is .Rows { rows, .. } {
+            assert rows[0][3] == .Text("ALL")
+        } else { assert false }
+        // EXPLAIN tbl synonym for DESCRIBE
+        let desc = execute_sql(mut eng, mut sa, "EXPLAIN ex", [])
+        assert desc is .Rows { .. }
+        // no-FROM select
+        let nf = execute_sql(mut eng, mut sa, "EXPLAIN SELECT 1", [])
+        if nf is .Rows { rows, .. } {
+            assert rows.len() == 1u64
+            assert rows[0][9] == .Text("No tables used")
+        } else { assert false }
+    }
+}
+
+test "alter add check, column-level check, overflow in check expressions" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_check_alter", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        // ALTER TABLE ... ADD CHECK is enforced, not silently dropped
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ac (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "ALTER TABLE ac ADD CHECK (v < 100)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ac VALUES (1, 50)", []) is .Ok { .. }
+        let bad = execute_sql(mut eng, mut sa, "INSERT INTO ac VALUES (2, 150)", [])
+        assert bad is .Err { code: 3819u16, .. }
+        // ALTER TABLE ... ADD COLUMN with a column-level CHECK wires the constraint
+        assert execute_sql(mut eng, mut sa, "ALTER TABLE ac ADD COLUMN w INT CHECK (w >= 0)", []) is .Ok { .. }
+        let bad2 = execute_sql(mut eng, mut sa, "INSERT INTO ac VALUES (3, 10, -1)", [])
+        assert bad2 is .Err { code: 3819u16, .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ac VALUES (4, 10, 5)", []) is .Ok { .. }
+        // arithmetic overflow inside a CHECK surfaces as 1690, never a silent pass
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ov (id INT PRIMARY KEY, x BIGINT, CHECK (x + 1 > 0))", []) is .Ok { .. }
+        let ovf = execute_sql(mut eng, mut sa, "INSERT INTO ov VALUES (1, 9223372036854775807)", [])
+        assert ovf is .Err { code: 1690u16, .. }
+        // ALTER ADD CHECK validates existing rows: violation fails 3819, table unmodified
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE acv (id INT PRIMARY KEY, n INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO acv VALUES (1, -5)", []) is .Ok { .. }
+        let acbad = execute_sql(mut eng, mut sa, "ALTER TABLE acv ADD CHECK (n >= 0)", [])
+        assert acbad is .Err { code: 3819u16, .. }
+        // table unmodified: the constraint was not added
+        assert execute_sql(mut eng, mut sa, "INSERT INTO acv VALUES (2, -1)", []) is .Ok { .. }
+        // valid rows allow the alter, and it is enforced afterwards
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE acok (id INT PRIMARY KEY, n INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO acok VALUES (1, 5)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "ALTER TABLE acok ADD CHECK (n >= 0)", []) is .Ok { .. }
+        let acpost = execute_sql(mut eng, mut sa, "INSERT INTO acok VALUES (2, -1)", [])
+        assert acpost is .Err { code: 3819u16, .. }
+        // ADD COLUMN ... CHECK validates backfilled rows the same way
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE acc (id INT PRIMARY KEY, n INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO acc VALUES (1, -5)", []) is .Ok { .. }
+        let accbad = execute_sql(mut eng, mut sa, "ALTER TABLE acc ADD COLUMN m INT CHECK (n >= 0)", [])
+        assert accbad is .Err { code: 3819u16, .. }
+        // XOR parses and evaluates with MySQL semantics
+        let xr = execute_sql(mut eng, mut sa, "SELECT 1 XOR 0 a, 1 XOR 1 b, 0 XOR 0 c, 1 XOR NULL d", [])
+        if xr is .Rows { rows, .. } {
+            assert rows[0][0] == .Int(1) && rows[0][1] == .Int(0) && rows[0][2] == .Int(0) && rows[0][3] == .Null
+        } else { assert false }
+        // CHECK constraints using XOR are enforced
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE xck (id INT PRIMARY KEY, a INT, b INT, CHECK (a XOR b))", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO xck VALUES (1, 1, 0)", []) is .Ok { .. }
+        let xbad = execute_sql(mut eng, mut sa, "INSERT INTO xck VALUES (2, 1, 1)", [])
+        assert xbad is .Err { code: 3819u16, .. }
+        // CHANGE COLUMN rename + ADD CHECK in one ALTER validates against the new name
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE mck (id INT PRIMARY KEY, n INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO mck VALUES (1, -5)", []) is .Ok { .. }
+        let mcres = execute_sql(mut eng, mut sa, "ALTER TABLE mck CHANGE COLUMN n n2 INT, ADD CHECK (n2 >= 0)", [])
+        assert mcres is .Err { code: 3819u16, .. }
+        assert execute_sql(mut eng, mut sa, "DELETE FROM mck", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO mck VALUES (2, 5)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "ALTER TABLE mck CHANGE COLUMN n n2 INT, ADD CHECK (n2 >= 0)", []) is .Ok { .. }
+        let mcpost = execute_sql(mut eng, mut sa, "INSERT INTO mck VALUES (3, -1)", [])
+        assert mcpost is .Err { code: 3819u16, .. }
+    }
+}
+
 
 test "cross-session rename preserves committed writes" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
