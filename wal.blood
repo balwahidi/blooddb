@@ -3125,8 +3125,8 @@ test "wal checkpoint snapshot compaction and exact slot recovery" {
         defer eng.release()
         eng.ensure_db("benchdb")
         let cols: Vec<ColDef> = [
-            ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
-            ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(64)", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
+            ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, generated_stored: false, enum_vals: [], check_expr: .None, check_name: "" },
+            ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(64)", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, generated_stored: false, enum_vals: [], check_expr: .None, check_name: "" },
         ]
         let tbl = Table.new("items", cols, [], [])
         tbl.page_table_id = eng.page_store.alloc_table(choose_page_rows(tbl.cols.view_of()))
@@ -3285,8 +3285,8 @@ test "streaming snapshot recovery preserves slots and replays post-checkpoint wa
         defer eng.release()
         eng.ensure_db("benchdb")
         let cols: Vec<ColDef> = [
-            ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
-            ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(64)", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, enum_vals: [], check_expr: .None },
+            ColDef { name: "id", ty: .Int, raw_type: "INT", nullable: false, auto_increment: true, primary_key: true, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, generated_stored: false, enum_vals: [], check_expr: .None, check_name: "" },
+            ColDef { name: "name", ty: .Varchar, raw_type: "VARCHAR(64)", nullable: true, auto_increment: false, primary_key: false, unique_key: false, default_expr: .None, on_update_now: false, generated_expr: .None, generated_stored: false, enum_vals: [], check_expr: .None, check_name: "" },
         ]
         let tbl = Table.new("items", cols, [], [])
         tbl.page_table_id = eng.page_store.alloc_table(choose_page_rows(tbl.cols.view_of()))

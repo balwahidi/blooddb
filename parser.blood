@@ -575,7 +575,7 @@ priv fn Parser.parse_create_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         let cols: Vec<ColDef> = []
         let indexes: Vec<IndexDef> = []
         let foreign_keys: Vec<ForeignKeyDef> = []
-        let checks: Vec<Expr> = []
+        let checks: Vec<CheckDef> = []
         let select_as: Option<SelectStmt> = .None
         if p.eat_kw("LIKE") {
             let src = p.parse_db_table()?
@@ -694,7 +694,7 @@ priv fn Parser.parse_table_element(
     mut cols: Vec<ColDef>,
     mut indexes: Vec<IndexDef>,
     mut fks: Vec<ForeignKeyDef>,
-    mut checks: Vec<Expr>,
+    mut checks: Vec<CheckDef>,
 ) fails { ParseError } {
     let constraint_name = ""
     let ine_flag = false
@@ -798,7 +798,7 @@ priv fn Parser.parse_table_element(
             let parsed_ck: Option<Expr> = try { .Some(p.parse_expr()?) } catch { _ => .None }
             if parsed_ck is .Some(cexpr) {
                 p.expect_kind(.RParen, ")")?
-                checks.push(cexpr)
+                checks.push(CheckDef { name: constraint_name, expr: cexpr })
             } else {
                 let depth: u64 = 1u64
                 while depth > 0u64 && p.peek().kind != .Eof {
@@ -924,7 +924,9 @@ priv fn Parser.parse_col_def(mut p: Parser) -> ColDef fails { ParseError } {
     let default_expr: Option<Expr> = .None
     let on_update_now = false
     let generated_expr: Option<Expr> = .None
+    let generated_stored = false
     let check_expr: Option<Expr> = .None
+    let col_check_name = ""
 
     while p.peek().kind != .Comma && p.peek().kind != .RParen && p.peek().kind != .Semi && p.peek().kind != .Eof {
         if p.eat_kw("NOT") {
@@ -954,7 +956,7 @@ priv fn Parser.parse_col_def(mut p: Parser) -> ColDef fails { ParseError } {
             p.expect_kind(.LParen, "(")?
             generated_expr = .Some(p.parse_expr()?)
             p.expect_kind(.RParen, ")")?
-            let _ = p.eat_kw("STORED") || p.eat_kw("VIRTUAL")
+            if p.eat_kw("STORED") { generated_stored = true } else { let _ = p.eat_kw("VIRTUAL") }
         } else if p.eat_kw("COMMENT") {
             let _ = p.advance()
         } else if p.eat_kw("CHARACTER") {
@@ -962,6 +964,12 @@ priv fn Parser.parse_col_def(mut p: Parser) -> ColDef fails { ParseError } {
             let _ = p.advance()
         } else if p.eat_kw("COLLATE") {
             let _ = p.advance()
+        } else if p.eat_kw("CONSTRAINT") {
+            // column-level named constraint prefix: only CHECK is meaningful here;
+            // the name attaches to the following CHECK clause
+            if p.peek().kind == .Ident || p.peek().kind == .QuotedIdent {
+                col_check_name = p.parse_ident()?
+            }
         } else if p.eat_kw("CHECK") {
             if p.eat_kind(.LParen) {
                 let parsed_ck: Option<Expr> = try { .Some(p.parse_expr()?) } catch { _ => .None }
@@ -997,8 +1005,10 @@ priv fn Parser.parse_col_def(mut p: Parser) -> ColDef fails { ParseError } {
         default_expr,
         on_update_now,
         generated_expr,
+        generated_stored,
         enum_vals: ct.2,
         check_expr,
+        check_name: col_check_name,
     }
 }
 
@@ -1056,7 +1066,7 @@ priv fn Parser.parse_alter_stmt(mut p: Parser) -> Stmt fails { ParseError } {
         if p.eat_kw("ADD") {
             if p.is_kw("CONSTRAINT") || p.is_kw("PRIMARY") || p.is_kw("UNIQUE") || p.is_kw("KEY") || p.is_kw("INDEX") || p.is_kw("FULLTEXT") || p.is_kw("FOREIGN") || p.is_kw("CHECK") {
                 let dummy_cols: Vec<ColDef> = []
-                let dummy_checks: Vec<Expr> = []
+                let dummy_checks: Vec<CheckDef> = []
                 let idxs: Vec<IndexDef> = []
                 let fks: Vec<ForeignKeyDef> = []
                 p.parse_table_element(mut dummy_cols, mut idxs, mut fks, mut dummy_checks)?

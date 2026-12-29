@@ -433,7 +433,8 @@ pub fn execute_stmt(
                     }
                     return .Err { code: 1050u16, sqlstate: "42S01", msg: "Table '$name' already exists" }
                 }
-                let t = Table.new(name.clone(), cols.clone(), indexes.clone(), foreign_keys.clone())
+                let eff_indexes = add_fk_backing_indexes(indexes.clone(), foreign_keys.view_of(), name.clone())
+                let t = Table.new(name.clone(), cols.clone(), eff_indexes, foreign_keys.clone())
                 let cki: u64 = 0u64
                 while cki < checks.len() {
                     t.checks.push(checks[cki].clone())
@@ -904,7 +905,7 @@ pub fn execute_stmt(
                     // MySQL validates existing rows when a CHECK is added:
                     // ALTER fails with 3819 and leaves the table unmodified
                     // if any row violates the new constraint.
-                    let new_checks: Vec<Expr> = []
+                    let new_checks: Vec<CheckDef> = []
                     let added_cols: u64 = 0u64
                     let vc: u64 = 0u64
                     while vc < ops.len() {
@@ -912,7 +913,7 @@ pub fn execute_stmt(
                             .AddCheck(cexpr) => { new_checks.push(cexpr.clone()) }
                             .AddColumn(cdef) => {
                                 if !t.col_map.contains(ascii_to_lower(cdef.name)) {
-                                    if cdef.check_expr is .Some(ce) { new_checks.push(ce.clone()) }
+                                    if cdef.check_expr is .Some(ce) { new_checks.push(CheckDef { name: cdef.check_name.clone(), expr: ce.clone() }) }
                                     added_cols = added_cols + 1u64
                                 }
                             }
@@ -979,7 +980,7 @@ pub fn execute_stmt(
                                 let ck = ascii_to_lower(cdef.name)
                                 if !t.col_map.contains(ck) {
                                     if cdef.check_expr is .Some(ce) {
-                                        t.checks.push(ce.clone())
+                                        t.checks.push(CheckDef { name: cdef.check_name.clone(), expr: ce.clone() })
                                     }
                                     let idx = t.cols.len()
                                     t.col_map.insert(ck, idx)
@@ -1054,6 +1055,15 @@ pub fn execute_stmt(
                                 }
                                 if !dup_fk {
                                     t.foreign_keys.push(fk.clone())
+                                    if !fk_has_covering_index({
+                                        let idefs: Vec<IndexDef> = []
+                                        let ix: u64 = 0u64
+                                        while ix < t.indexes.len() { idefs.push(t.indexes[ix].def.clone()); ix = ix + 1u64 }
+                                        idefs
+                                    }.view_of(), fk.cols.view_of()) {
+                                        let fkname2 = if fk.name.is_empty() { "${tbl_k}_ibfk_${t.foreign_keys.len()}" } else { fk.name.clone() }
+                                        add_index_to_table(mut t, eng.page_store, IndexDef { name: fkname2, kind: .Normal, cols: fk.cols.clone(), if_not_exists: false })
+                                    }
                                 }
                             }
                             .AddCheck(cexpr) => {
@@ -1810,6 +1820,49 @@ priv fn drop_index_from_table(mut t: Table, dk: str, pk_syntax: bool) {
         }
         dpc = dpc + 1u64
     }
+}
+
+
+// InnoDB backing-index rule: a foreign key needs an index whose leading
+// columns are exactly the FK columns (in order); when none exists the server
+// creates one implicitly, named after the constraint.
+priv fn fk_has_covering_index(indexes: [IndexDef], fk_cols: [str]) -> bool {
+    let ii: u64 = 0u64
+    while ii < indexes.len {
+        let idef = indexes[ii]
+        if idef.cols.len() >= fk_cols.len && fk_cols.len > 0u64 {
+            let covers = true
+            let ci: u64 = 0u64
+            while ci < fk_cols.len {
+                if ascii_to_lower(idef.cols[ci].clone()) != ascii_to_lower(fk_cols[ci].clone()) { covers = false; break }
+                ci = ci + 1u64
+            }
+            if covers { return true }
+        }
+        ii = ii + 1u64
+    }
+    false
+}
+
+// mutate an index definition list, adding implicit backing indexes for any
+// foreign keys that lack covering indexes (InnoDB semantics)
+priv fn add_fk_backing_indexes(indexes: Vec<IndexDef>, fks: [ForeignKeyDef], tname: str) -> Vec<IndexDef> {
+    let out: Vec<IndexDef> = []
+    let ii: u64 = 0u64
+    while ii < indexes.len() {
+        out.push(indexes[ii].clone())
+        ii = ii + 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < fks.len {
+        let fk = fks[fi]
+        if fk.cols.len() > 0u64 && !fk_has_covering_index(out.view_of(), fk.cols.view_of()) {
+            let fkname = if fk.name.is_empty() { "${tname}_ibfk_${fi + 1u64}" } else { fk.name.clone() }
+            out.push(IndexDef { name: fkname, kind: .Normal, cols: fk.cols.clone(), if_not_exists: false })
+        }
+        fi = fi + 1u64
+    }
+    out
 }
 
 priv fn add_index_to_table(mut t: Table, ps: PageStore, idef: IndexDef) {
@@ -9558,11 +9611,48 @@ priv fn coltype_base_params(raw: str) -> (str, str) {
 // information_schema.check_constraints — covers the common comparison,
 // boolean, null-test, range and list shapes; anything else degrades to a
 // generic placeholder rather than failing the introspection query.
+priv fn bin_op_prec(op: BinOp) -> u64 {
+    match op {
+        .Or => 1u64,
+        .Xor => 2u64,
+        .And => 3u64,
+        .Eq => 5u64,
+        .Neq => 5u64,
+        .NullSafeEq => 5u64,
+        .Lt => 5u64,
+        .Le => 5u64,
+        .Gt => 5u64,
+        .Ge => 5u64,
+        .BitOr => 6u64,
+        .BitAnd => 7u64,
+        .Add => 9u64,
+        .Sub => 9u64,
+        .Mul => 10u64,
+        .Div => 10u64,
+        .IntDiv => 10u64,
+        .Mod => 10u64,
+        .BitXor => 11u64,
+        _ => 5u64,
+    }
+}
+
+// Render a binary child, parenthesizing only when its own operator binds
+// weaker than the parent's (MariaDB-style minimal parenthesization).
+priv fn expr_child_sql(e: Expr, parent_prec: u64, is_right: bool) -> str {
+    if e is .Binary { op, .. } {
+        let cp = bin_op_prec(op)
+        if cp < parent_prec || (is_right && cp == parent_prec) {
+            return "(${expr_to_sql(e)})"
+        }
+    }
+    expr_to_sql(e)
+}
+
 priv fn expr_to_sql(e: Expr) -> str {
     match e {
         .Lit(v) => {
             match v {
-                .Null => "NULL",
+                .Null => "null",
                 .Int(n) => "${n}",
                 .Dec(d) => Decimal.to_str(d),
                 .Float(f) => std.text.show(f),
@@ -9577,7 +9667,7 @@ priv fn expr_to_sql(e: Expr) -> str {
                 .Sub => "-",
                 .Mul => "*",
                 .Div => "/",
-                .IntDiv => "DIV",
+                .IntDiv => "div",
                 .Mod => "%",
                 .Eq => "=",
                 .Neq => "<>",
@@ -9586,19 +9676,20 @@ priv fn expr_to_sql(e: Expr) -> str {
                 .Le => "<=",
                 .Gt => ">",
                 .Ge => ">=",
-                .And => "AND",
-                .Or => "OR",
-                .Xor => "XOR",
+                .And => "and",
+                .Or => "or",
+                .Xor => "xor",
                 .BitAnd => "&",
                 .BitOr => "|",
                 .BitXor => "^",
                 _ => "?",
             }
-            "(${expr_to_sql(left)} ${opname} ${expr_to_sql(right)})"
+            let prec = bin_op_prec(op)
+            "${expr_child_sql(left.clone(), prec, false)} ${opname} ${expr_child_sql(right.clone(), prec, true)}"
         }
-        .Unary { op, expr } => "(${if op == .Neg { "-" } else { "NOT " }}${expr_to_sql(expr)})",
-        .IsNull { expr, negated } => "(${expr_to_sql(expr)} IS ${if negated { "NOT " } else { "" }}NULL)",
-        .Between { expr, lo, hi, negated } => "(${expr_to_sql(expr)} ${if negated { "NOT " } else { "" }}BETWEEN ${expr_to_sql(lo)} AND ${expr_to_sql(hi)})",
+        .Unary { op, expr } => if op == .Neg { "-${expr_to_sql(expr)}" } else { "not ${expr_to_sql(expr)}" },
+        .IsNull { expr, negated } => "${expr_to_sql(expr)} is ${if negated { "not " } else { "" }}null",
+        .Between { expr, lo, hi, negated } => "${expr_to_sql(expr)} ${if negated { "not " } else { "" }}between ${expr_to_sql(lo)} and ${expr_to_sql(hi)}",
         .InList { expr, list, negated } => {
             let parts = ""
             let i: u64 = 0u64
@@ -9607,7 +9698,7 @@ priv fn expr_to_sql(e: Expr) -> str {
                 parts = "${parts}${expr_to_sql(list[i].clone())}"
                 i = i + 1u64
             }
-            "(${expr_to_sql(expr)} ${if negated { "NOT " } else { "" }}IN (${parts}))"
+            "${expr_to_sql(expr)} ${if negated { "not " } else { "" }}in (${parts})"
         }
         .Func { name, args, .. } => {
             let parts = ""
@@ -9617,20 +9708,23 @@ priv fn expr_to_sql(e: Expr) -> str {
                 parts = "${parts}${expr_to_sql(args[i].clone())}"
                 i = i + 1u64
             }
-            "${name}(${parts})"
+            let fname = ascii_to_lower(name)
+            if fname == "upper" { fname = "ucase" }
+            if fname == "lower" { fname = "lcase" }
+            "${fname}(${parts})"
         }
-        .Like { expr, pattern, negated, .. } => "(${expr_to_sql(expr)} ${if negated { "NOT " } else { "" }}LIKE ${expr_to_sql(pattern)})",
-        .Cast { expr, target } => "CAST(${expr_to_sql(expr)} AS ${coltype_sql(target)})",
+        .Like { expr, pattern, negated, .. } => "${expr_to_sql(expr)} ${if negated { "not " } else { "" }}like ${expr_to_sql(pattern)}",
+        .Cast { expr, target } => "cast(${expr_to_sql(expr)} as ${coltype_sql(target)})",
         .Case { operand, branches, else_expr } => {
-            let out = "CASE"
+            let out = "case"
             if operand is .Some(op) { out = "${out} ${expr_to_sql(op.clone())}" }
             let bi: u64 = 0u64
             while bi < branches.len() {
-                out = "${out} WHEN ${expr_to_sql(branches[bi].cond.clone())} THEN ${expr_to_sql(branches[bi].then_expr.clone())}"
+                out = "${out} when ${expr_to_sql(branches[bi].cond.clone())} then ${expr_to_sql(branches[bi].then_expr.clone())}"
                 bi = bi + 1u64
             }
-            if else_expr is .Some(ee) { out = "${out} ELSE ${expr_to_sql(ee.clone())}" }
-            "${out} END"
+            if else_expr is .Some(ee) { out = "${out} else ${expr_to_sql(ee.clone())}" }
+            "${out} end"
         }
         _ => "(1)",
     }
@@ -9639,27 +9733,306 @@ priv fn expr_to_sql(e: Expr) -> str {
 // render a cast target the way CAST() accepts it; decimal keeps precision/scale
 priv fn coltype_sql(ct: ColType) -> str {
     match ct {
-        .TinyInt => "TINYINT",
-        .SmallInt => "SMALLINT",
-        .Int => "INT",
-        .BigInt => "BIGINT",
-        .Decimal { prec, scale } => "DECIMAL(${prec},${scale})",
-        .Float => "FLOAT",
-        .Double => "DOUBLE",
-        .Varchar => "CHAR",
-        .Text => "CHAR",
-        .Json => "JSON",
-        .Date => "DATE",
-        .DateTime => "DATETIME",
-        .Timestamp => "DATETIME",
-        .Blob => "BINARY",
-        .Enum => "CHAR",
+        .TinyInt => "tinyint",
+        .SmallInt => "smallint",
+        .Int => "int",
+        .BigInt => "bigint",
+        .Decimal { prec, scale } => "decimal(${prec},${scale})",
+        .Float => "float",
+        .Double => "double",
+        .Varchar => "char charset utf8mb4",
+        .Text => "char charset utf8mb4",
+        .Json => "json",
+        .Date => "date",
+        .DateTime => "datetime",
+        .Timestamp => "datetime",
+        .Blob => "binary",
+        .Enum => "char",
     }
+}
+
+
+// ── MariaDB-compatible information_schema formatting helpers ─────────────────
+
+// true when the type is character-oriented and carries a collation
+priv fn is_char_family(base_t: str) -> bool {
+    base_t == "char" || base_t == "varchar" || base_t == "text" || base_t == "tinytext"
+        || base_t == "mediumtext" || base_t == "longtext" || base_t == "enum" || base_t == "set"
+        || base_t == "json"
+}
+
+priv fn col_is_unsigned(raw_lower: str) -> bool {
+    raw_lower.contains("unsigned")
+}
+
+// MariaDB integer display width: tinyint(4/3) smallint(6/5) mediumint(9/8)
+// int(11/10) bigint(20/20); 0 means the type family has no width.
+priv fn maria_int_width(base_t: str, uns: bool) -> u64 {
+    if base_t == "tinyint" { return if uns { 3u64 } else { 4u64 } }
+    if base_t == "smallint" { return if uns { 5u64 } else { 6u64 } }
+    if base_t == "mediumint" { return if uns { 8u64 } else { 9u64 } }
+    if base_t == "int" || base_t == "integer" { return if uns { 10u64 } else { 11u64 } }
+    if base_t == "bigint" { return 20u64 }
+    0u64
+}
+
+// Full COLUMN_TYPE the way MariaDB 10.6 renders it: lowercase, default integer
+// display widths inserted when none was written, enum/set quotes doubled,
+// JSON reported as its longtext alias.
+priv fn maria_column_type(raw_type: str) -> str {
+    let low = lower_type_decl(raw_type)
+    let (base_t, params_t) = coltype_base_params(raw_type)
+    if base_t == "json" { return "longtext" }
+    let w = maria_int_width(base_t, col_is_unsigned(low))
+    if w > 0u64 && params_t.is_empty() {
+        // insert the width right after the type keyword, keeping any trailing
+        // unsigned/zerofill attributes
+        let rest = std.text.from_utf8_slice(low[base_t.len()..low.len()]) ?? ""
+        return "${base_t}(${w})${rest}"
+    }
+    if base_t == "int" || base_t == "integer" {
+        // explicit width on integer: normalize the keyword to int
+        if base_t == "integer" {
+            let rest = std.text.from_utf8_slice(low[7u64..low.len()]) ?? ""
+            return "int${rest}"
+        }
+    }
+    // enum/set: single quotes inside member values are doubled in the declaration
+    if base_t == "enum" || base_t == "set" {
+        let out: Vec<u8> = []
+        let b: [u8] = low
+        let i: u64 = 0u64
+        let in_q = false
+        while i < b.len {
+            let ch = b[i]
+            if ch == 39u8 {
+                if in_q && i + 1u64 < b.len && b[i + 1u64] == 39u8 {
+                    // already-doubled quote inside a value: keep both
+                    out.push_byte(39u8)
+                    out.push_byte(39u8)
+                    i = i + 2u64
+                    continue
+                }
+                in_q = !in_q
+                out.push_byte(39u8)
+                i = i + 1u64
+                continue
+            }
+            out.push_byte(ch)
+            i = i + 1u64
+        }
+        // raw_type stores member values with SQL escapes resolved; single quotes
+        // inside values must be re-doubled for the declaration form
+        // (values are already quoted, so interior quotes come from the data)
+        // -> handled by the state machine above only for pre-doubled quotes;
+        // interior raw quotes are doubled below in a second pass
+        let first = std.text.from_utf8_slice(out.view_of()) ?? low
+        // second pass: double any quote that is not a value delimiter —
+        // delimiters are quotes at positions right after '(' or ',' or right
+        // before ',' or ')'
+        let res: Vec<u8> = []
+        let fb: [u8] = first
+        let j: u64 = 0u64
+        while j < fb.len {
+            if fb[j] == 39u8 {
+                let prev_c = if j > 0u64 { fb[j - 1u64] } else { 0u8 }
+                let next_c = if j + 1u64 < fb.len { fb[j + 1u64] } else { 0u8 }
+                let opener = prev_c == 40u8 || prev_c == 44u8
+                let closer = next_c == 44u8 || next_c == 41u8
+                if opener || closer {
+                    res.push_byte(39u8)
+                } else {
+                    res.push_byte(39u8)
+                    res.push_byte(39u8)
+                }
+            } else {
+                res.push_byte(fb[j])
+            }
+            j = j + 1u64
+        }
+        return std.text.from_utf8_slice(res.view_of()) ?? first
+    }
+    low
+}
+
+// DATA_TYPE: lowercase base type, JSON reported as longtext (MariaDB alias).
+priv fn maria_data_type(raw_type: str) -> str {
+    let (base_t, _) = coltype_base_params(raw_type)
+    if base_t == "json" { return "longtext" }
+    if base_t == "integer" { return "int" }
+    base_t
+}
+
+// COLUMN_DEFAULT in MariaDB text form: numbers bare with the column scale,
+// strings single-quoted, current_timestamp() lowercase, explicit NULL the
+// string NULL; SQL NULL only when the column has no default at all.
+priv fn maria_column_default(c: ColDef) -> Value needs { std.sys.Clock } {
+    if c.auto_increment { return .Null }
+    if c.default_expr is .Some(de) {
+        match de {
+            .Lit(v) => {
+                match v {
+                    .Null => return .Text("NULL"),
+                    .Int(n) => return .Text("${n}"),
+                    .Dec(d) => {
+                        // render with the declared scale, e.g. DEFAULT 5.5 on
+                        // decimal(10,2) shows as 5.50
+                        let (_, params_t) = coltype_base_params(c.raw_type.clone())
+                        let pb: [u8] = params_t
+                        let comma_at = params_t.len()
+                        let pi: u64 = 0u64
+                        while pi < pb.len {
+                            if pb[pi] == 44u8 { comma_at = pi; break }
+                            pi = pi + 1u64
+                        }
+                        if comma_at < params_t.len() {
+                            let s2 = std.text.from_utf8_slice(pb[comma_at + 1u64..pb.len]) ?? ""
+                            let sv = std.num.parse_i64(s2.trim()) catch { _ => -1 }
+                            if sv >= 0 && sv < 31 {
+                                let rs = Decimal.rescale(d, sv.to_u8())
+                                if !Decimal.is_overflow(rs) { return .Text(Decimal.to_str(rs)) }
+                            }
+                        }
+                        return .Text(Decimal.to_str(d))
+                    }
+                    .Float(f) => return .Text(std.text.show(f)),
+                    .Text(t) => {
+                        // numeric columns coerce quoted numeric literals:
+                        // DEFAULT '0.00' on a decimal renders bare with the column scale
+                        let (bt, _) = coltype_base_params(c.raw_type.clone())
+                        if bt == "decimal" || bt == "numeric" {
+                            if Decimal.parse(t.clone()) is .Some(pd) {
+                                let (_, params_t) = coltype_base_params(c.raw_type.clone())
+                                let pb: [u8] = params_t
+                                let comma_at = params_t.len()
+                                let pi: u64 = 0u64
+                                while pi < pb.len {
+                                    if pb[pi] == 44u8 { comma_at = pi; break }
+                                    pi = pi + 1u64
+                                }
+                                if comma_at < params_t.len() {
+                                    let s2 = std.text.from_utf8_slice(pb[comma_at + 1u64..pb.len]) ?? ""
+                                    let sv = std.num.parse_i64(s2.trim()) catch { _ => -1 }
+                                    if sv >= 0 && sv < 31 {
+                                        let rs = Decimal.rescale(pd, sv.to_u8())
+                                        if !Decimal.is_overflow(rs) { return .Text(Decimal.to_str(rs)) }
+                                    }
+                                }
+                                return .Text(Decimal.to_str(pd))
+                            }
+                        }
+                        if bt == "tinyint" || bt == "smallint" || bt == "mediumint" || bt == "int" || bt == "integer" || bt == "bigint" {
+                            if Decimal.parse(t.clone()) is .Some(pd) {
+                                return .Text(Decimal.to_str(pd))
+                            }
+                        }
+                        return .Text("'${t.replace("'", "''")}'")
+                    }
+                    .Blob(_) => return .Null,
+                }
+            }
+            .Func { name, .. } => {
+                let ln = ascii_to_lower(name)
+                if ln == "now" { return .Text("current_timestamp()") }
+                if ln == "curdate" { return .Text("curdate()") }
+                return .Text(expr_to_sql(de.clone()))
+            }
+            .DefaultVal => return .Null,
+            _ => return .Text(expr_to_sql(de.clone())),
+        }
+    }
+    // no explicit default: nullable columns report the string NULL
+    if c.nullable { return .Text("NULL") }
+    .Null
+}
+
+// EXTRA in MariaDB 10.6 form
+priv fn maria_extra(c: ColDef) -> str {
+    if c.generated_expr is .Some(_) {
+        return if c.generated_stored { "STORED GENERATED" } else { "VIRTUAL GENERATED" }
+    }
+    if c.auto_increment { return "auto_increment" }
+    if c.on_update_now { return "on update current_timestamp()" }
+    ""
+}
+
+// utf8mb4 collation by type family: json aliases to the binary collation,
+// non-character types carry no collation at all
+priv fn maria_collation(c: ColDef) -> Value {
+    let (base_t, _) = coltype_base_params(c.raw_type.clone())
+    if base_t == "json" { return .Text("utf8mb4_bin") }
+    if is_char_family(base_t) { return .Text("utf8mb4_general_ci") }
+    if base_t == "binary" || base_t == "varbinary" { return .Text("utf8mb4_general_ci") }
+    .Null
+}
+
+// max member length for enum, joined length for set (MariaDB character length)
+priv fn enum_set_charlen(c: ColDef) -> u64 {
+    if c.enum_vals.len() == 0u64 { return 0u64 }
+    let (base_t, _) = coltype_base_params(c.raw_type.clone())
+    if base_t == "enum" {
+        let best: u64 = 0u64
+        let i: u64 = 0u64
+        while i < c.enum_vals.len() {
+            let l = c.enum_vals[i].len()
+            if l > best { best = l }
+            i = i + 1u64
+        }
+        return best
+    }
+    // set: sum of member lengths plus the joining commas
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.enum_vals.len() {
+        total = total + c.enum_vals[i].len()
+        if i > 0u64 { total = total + 1u64 }
+        i = i + 1u64
+    }
+    total
+}
+
+// check constraint display name: declared name when present, otherwise
+// MariaDB's CONSTRAINT_N numbering across the table's unnamed checks
+priv fn maria_check_name(ck: CheckDef, unnamed_ord: u64) -> str {
+    if !ck.name.is_empty() { return ck.name.clone() }
+    "CONSTRAINT_${unnamed_ord}"
+}
+
+// COLUMN_KEY: PRI for primary key columns, UNI for the first column of a
+// single-column unique index, MUL for the first column of any other index
+priv fn maria_column_key(t: Table, col_name: str) -> str {
+    let cl = ascii_to_lower(col_name)
+    let ii: u64 = 0u64
+    let in_pk = false
+    let first_uni = false
+    let first_idx = false
+    while ii < t.indexes.len() {
+        let idx = t.indexes[ii]
+        if idx.def.cols.len() > 0u64 {
+            if idx.def.kind == .Primary {
+                let ci: u64 = 0u64
+                while ci < idx.def.cols.len() {
+                    if ascii_to_lower(idx.def.cols[ci].clone()) == cl { in_pk = true }
+                    ci = ci + 1u64
+                }
+            } else if idx.def.kind == .Unique {
+                if idx.def.cols.len() == 1u64 && ascii_to_lower(idx.def.cols[0u64].clone()) == cl { first_uni = true }
+            } else if ascii_to_lower(idx.def.cols[0u64].clone()) == cl {
+                first_idx = true
+            }
+        }
+        ii = ii + 1u64
+    }
+    if in_pk { return "PRI" }
+    if first_uni { return "UNI" }
+    if first_idx { return "MUL" }
+    ""
 }
 
 // ─── Virtual information_schema ───────────────────────────────────────────────
 
-priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Vec<ResultCol>, ShapedRows) {
+
+priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Vec<ResultCol>, ShapedRows) needs { std.sys.Clock } {
     if tbl_k == "tables" {
         let cols: Vec<ResultCol> = [
             ResultCol { name: "TABLE_SCHEMA", table: eff_alias.clone(), col_type: .Varchar },
@@ -9686,7 +10059,7 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
                         .Text(tname),
                         .Text("BASE TABLE"),
                         .Text("InnoDB"),
-                        .Text("utf8mb4_unicode_ci"),
+                        .Text("utf8mb4_general_ci"),
                         move ai,
                     ])
                     ti = ti + 1u64
@@ -9712,6 +10085,7 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
             ResultCol { name: "NUMERIC_PRECISION", table: eff_alias.clone(), col_type: .BigInt },
             ResultCol { name: "NUMERIC_SCALE", table: eff_alias.clone(), col_type: .BigInt },
             ResultCol { name: "GENERATION_EXPRESSION", table: eff_alias.clone(), col_type: .Varchar },
+            ResultCol { name: "COLUMN_KEY", table: eff_alias.clone(), col_type: .Varchar },
         ]
         let rows: Vec<Vec<Value>> = []
         let db_names = eng.dbs.keys_view()
@@ -9775,23 +10149,37 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
                             else if base_t == "bigint" { numprec = .Int(19); numscale = .Int(0) }
                             else if base_t == "float" { numprec = .Int(12) }
                             else if base_t == "double" { numprec = .Int(22) }
-                            let extra_s = if c.auto_increment { "auto_increment" } else if c.generated_expr is .Some(_) { "VIRTUAL GENERATED" } else { "" }
-                            let genexpr: Value = if c.generated_expr is .Some(ge) { .Text(expr_to_sql(ge.clone())) } else { .Text("") }
+                            // enum/set/json character lengths and unsigned integer
+                            // precision adjustments for MariaDB parity
+                            let uns = col_is_unsigned(lower_type_decl(c.raw_type.clone()))
+                            if base_t == "enum" || base_t == "set" {
+                                let esl = enum_set_charlen(c.clone())
+                                if esl > 0u64 { charlen = .Int(esl.to_i64()) }
+                            } else if base_t == "json" {
+                                charlen = .Int(4294967295)
+                            } else if base_t == "blob" { charlen = .Int(65535) }
+                            else if base_t == "tinyblob" { charlen = .Int(255) }
+                            else if base_t == "mediumblob" { charlen = .Int(16777215) }
+                            else if base_t == "longblob" { charlen = .Int(4294967295) }
+                            if base_t == "bigint" && uns { numprec = .Int(20) }
+                            if base_t == "mediumint" && uns { numprec = .Int(8) }
+                            let genexpr: Value = if c.generated_expr is .Some(ge) { .Text(expr_to_sql(ge.clone())) } else { .Null }
                             rows.push([
                                 .Text(dname.clone()),
                                 .Text(tname.clone()),
                                 .Int((ci + 1u64).to_i64()),
                                 .Text(c.name.clone()),
-                                .Text(base_t.clone()),
-                                .Text(lower_type_decl(c.raw_type.clone())),
+                                .Text(maria_data_type(c.raw_type.clone())),
+                                .Text(maria_column_type(c.raw_type.clone())),
                                 .Text(if c.nullable { "YES" } else { "NO" }),
-                                .Null,
-                                .Text(extra_s),
-                                .Text("utf8mb4_unicode_ci"),
+                                maria_column_default(c.clone()),
+                                .Text(maria_extra(c.clone())),
+                                maria_collation(c.clone()),
                                 charlen,
                                 numprec,
                                 numscale,
                                 genexpr,
+                                .Text(maria_column_key(t.clone(), c.name.clone())),
                             ])
                             ci = ci + 1u64
                         }
@@ -9972,15 +10360,33 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
                 while ti < tnames.len {
                     let tname = tnames[ti].clone()
                     if d.tables.get_view(tname) is .Some(t) {
-                        // table-level checks, then column-level checks in ordinal order
+                        // implicit MariaDB JSON-alias checks first (named after
+                        // the column), then declared checks in ordinal order;
+                        // unnamed checks are numbered CONSTRAINT_N per table
+                        let cj: u64 = 0u64
+                        while cj < t.cols.len() {
+                            let (bt, _) = coltype_base_params(t.cols[cj].raw_type.clone())
+                            if bt == "json" {
+                                rows.push([
+                                    .Text("def"),
+                                    .Text(dname.clone()),
+                                    .Text(tname.clone()),
+                                    .Text(t.cols[cj].name.clone()),
+                                    .Text("json_valid(`${t.cols[cj].name}`)"),
+                                ])
+                            }
+                            cj = cj + 1u64
+                        }
                         let ki: u64 = 0u64
+                        let un_named: u64 = 0u64
                         while ki < t.checks.len() {
+                            if t.checks[ki].name.is_empty() { un_named = un_named + 1u64 }
                             rows.push([
                                 .Text("def"),
                                 .Text(dname.clone()),
                                 .Text(tname.clone()),
-                                .Text("${tname}_chk_${ki + 1u64}"),
-                                .Text(expr_to_sql(t.checks[ki].clone())),
+                                .Text(maria_check_name(t.checks[ki].clone(), un_named)),
+                                .Text(expr_to_sql(t.checks[ki].expr.clone())),
                             ])
                             ki = ki + 1u64
                         }
@@ -10116,9 +10522,19 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
                             rows.push([.Text("def"), .Text(dname.clone()), .Text(fkname), .Text(dname.clone()), .Text(tname.clone()), .Text("FOREIGN KEY")])
                             fi = fi + 1u64
                         }
+                        let cj2: u64 = 0u64
+                        while cj2 < t.cols.len() {
+                            let (bt2, _) = coltype_base_params(t.cols[cj2].raw_type.clone())
+                            if bt2 == "json" {
+                                rows.push([.Text("def"), .Text(dname.clone()), .Text(t.cols[cj2].name.clone()), .Text(dname.clone()), .Text(tname.clone()), .Text("CHECK")])
+                            }
+                            cj2 = cj2 + 1u64
+                        }
                         let ki: u64 = 0u64
+                        let un_named: u64 = 0u64
                         while ki < t.checks.len() {
-                            rows.push([.Text("def"), .Text(dname.clone()), .Text("${tname}_chk_${ki + 1u64}"), .Text(dname.clone()), .Text(tname.clone()), .Text("CHECK")])
+                            if t.checks[ki].name.is_empty() { un_named = un_named + 1u64 }
+                            rows.push([.Text("def"), .Text(dname.clone()), .Text(maria_check_name(t.checks[ki].clone(), un_named)), .Text(dname.clone()), .Text(tname.clone()), .Text("CHECK")])
                             ki = ki + 1u64
                         }
                     }
@@ -10420,7 +10836,7 @@ priv fn exec_insert(
     let tcols: Vec<ColDef> = []
     let t_auto_inc: i64 = 1
     let t_fks: Vec<ForeignKeyDef> = []
-    let t_checks: Vec<Expr> = []
+    let t_checks: Vec<CheckDef> = []
     if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
             tcols = t.cols.clone()
@@ -10815,7 +11231,7 @@ priv fn check_constraints_error(
     eng: Engine,
     sess: Session,
     tcols: [ColDef],
-    checks: [Expr],
+    checks: [CheckDef],
     vals: [Value],
     params: [Value],
 ) -> Option<(u16, str)> needs { std.sys.Clock } {
@@ -10834,7 +11250,7 @@ priv fn check_constraints_error(
     let er = EvalRow { col_names: cnames, qual_names: qnames, vals: move vvec }
     let ki: u64 = 0u64
     while ki < checks.len() {
-        let cv = eval_expr(eng, sess, checks[ki], er, params)
+        let cv = eval_expr(eng, sess, checks[ki].expr, er, params)
         // arithmetic overflow inside a CHECK must surface as error 1690 rather
         // than silently passing via the truthy overflow sentinel
         if cv is .Dec(cd) && Decimal.is_overflow(cd) {
@@ -11244,7 +11660,7 @@ priv fn exec_update(
         return .Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" }
     }
     let (tcols, lrows): (Vec<ColDef>, Vec<LiveRow>) = if scan_res is .Some(p) { p } else { ([], []) }
-    let upd_checks: Vec<Expr> = []
+    let upd_checks: Vec<CheckDef> = []
     if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
             upd_checks = t.checks.clone()

@@ -175,8 +175,15 @@ pub struct ColDef {
     pub default_expr: Option<Expr>,
     pub on_update_now: bool,
     pub generated_expr: Option<Expr>,
+    pub generated_stored: bool,
     pub enum_vals: Vec<str>,
     pub check_expr: Option<Expr>,
+    pub check_name: str,
+}
+
+pub struct CheckDef {
+    pub name: str,
+    pub expr: Expr,
 }
 
 @derive(Copy, Eq)
@@ -246,7 +253,7 @@ pub enum AlterOp {
     DropIndex(str),
     DropPrimaryKey,
     AddForeignKey(ForeignKeyDef),
-    AddCheck(Expr),
+    AddCheck(CheckDef),
     DropForeignKey(str),
     RenameTable(str),
     Noop,
@@ -272,7 +279,7 @@ pub enum Stmt {
         indexes: Vec<IndexDef>,
         foreign_keys: Vec<ForeignKeyDef>,
         select_as: Option<SelectStmt>,
-        checks: Vec<Expr>,
+        checks: Vec<CheckDef>,
     },
     CreateTableLike {
         db: str,
