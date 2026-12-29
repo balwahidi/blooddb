@@ -3711,6 +3711,10 @@ priv fn try_indexed_scan_eff(
                             // and lossy float-on-int bounds all decline to the
                             // exact scan path
                             if where_has_col_arith(w) { return .None }
+                            // constant arithmetic overflow in WHERE (even inside an
+                            // OR branch a scan would skip) must be decided by exact
+                            // per-row evaluation, not pre-empted by the index scan
+                            if const_overflow_scan(w, eng, sess, params) { return .None }
                             if range_scan_usable(t.cols[ci].ty, rb.lo.clone(), rb.hi.clone()) {
                                 let idx_pos: u64 = 18446744073709551615u64
                                 let ii: u64 = 0u64
@@ -12769,7 +12773,7 @@ priv fn is_fast_indexed_single_table_select(
             // itself applies, so a declined range never full-scans under the
             // engine mutex while this check believes otherwise
             if extract_range_bounds(w, tbl_k, tbl_k, eng, sess, params, false) is .Some(rb2) {
-                if !where_has_col_arith(w) && t.col_index(rb2.col.clone()) is .Some(ci2) {
+                if !where_has_col_arith(w) && !const_overflow_scan(w, eng, sess, params) && t.col_index(rb2.col.clone()) is .Some(ci2) {
                     if range_scan_usable(t.cols[ci2].ty, rb2.lo.clone(), rb2.hi.clone()) {
                         let ii: u64 = 0u64
                         while ii < t.indexes.len() {
