@@ -8,7 +8,7 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import { createAdminServer } from '../admin/server.mjs';
-import { buildCreateTableSql } from '../admin/lib/sql.mjs';
+import { buildCreateTableSql, hasExplicitTxControl } from '../admin/lib/sql.mjs';
 
 const BIN = process.env.BLOODDB_BIN || path.resolve(process.cwd(), 'blooddb');
 const DB_PORT = 23100 + Math.floor(Math.random() * 400);
@@ -446,6 +446,7 @@ try {
   let acImportUnfinishedBeginOk = false;
   let acImportCommitOk = false;
   let acImportContinueOnErrOk = false;
+  let acExtraOk = false;
   try {
     await req('POST', '/api/sql', { sql: 'SET GLOBAL autocommit = 0' });
     // Explicit ROLLBACK in console discards writes when global autocommit=0
@@ -501,13 +502,33 @@ try {
     const ids = new Set((afterCont.data.rows || []).map((r) => String(r.id)));
     acImportContinueOnErrOk = impCont.status === 200 && impCont.data.succeeded === 2 && impCont.data.failed === 1 &&
       ids.has('201') && ids.has('202') && !ids.has('44');
+
+    // User variable SET @label = 'autocommit' must NOT trigger tx-control mode (row persists)
+    const impUserVar = await req('POST', '/api/databases/admin_test_db/import', {
+      sql: "SET @label = 'autocommit'; INSERT INTO ac_test (id, label) VALUES (205, @label);",
+    });
+    // Indirect rollback via SET STATEMENT ... FOR ROLLBACK must discard row 45
+    const conSetStmtRb = await req('POST', '/api/sql', {
+      database: 'admin_test_db',
+      sql: "INSERT INTO ac_test (id, label) VALUES (45, 'indirect_rb'); SET STATEMENT max_statement_time = 5 FOR ROLLBACK;",
+      inTransaction: false,
+    });
+    const afterExtra = await req('GET', '/api/databases/admin_test_db/tables/ac_test/rows');
+    const extraIds = new Set((afterExtra.data.rows || []).map((r) => String(r.id)));
+    acExtraOk = impUserVar.status === 200 && impUserVar.data.ok && extraIds.has('205') &&
+      conSetStmtRb.status === 200 && conSetStmtRb.data.ok && !extraIds.has('45') &&
+      hasExplicitTxControl(['EXECUTE p']) === true &&
+      hasExplicitTxControl(['SET STATEMENT max_statement_time = 5 FOR ROLLBACK']) === true &&
+      hasExplicitTxControl(['SET STATEMENT max_statement_time = 5 FOR INSERT INTO t VALUES (1)']) === false &&
+      hasExplicitTxControl(["SET @label = 'autocommit'"]) === false &&
+      hasExplicitTxControl(['SET x = 1, @@SESSION.autocommit = 0']) === true;
   } finally {
     await req('POST', '/api/sql', { sql: 'SET GLOBAL autocommit = 1' });
     await req('DELETE', '/api/databases/admin_test_db/tables/ac_test');
   }
-  check('Global autocommit=0 & tx control: console write/ROLLBACK, unfinished BEGIN rollback, import commit & continue-on-error',
-    acConsoleOk && acConsoleWriteOk && acImportRollbackOk && acImportUnfinishedBeginOk && acImportCommitOk && acImportContinueOnErrOk,
-    `conRb=${acConsoleOk} conW=${acConsoleWriteOk} impRb=${acImportRollbackOk} unfin=${acImportUnfinishedBeginOk} impC=${acImportCommitOk} cont=${acImportContinueOnErrOk}`,
+  check('Global autocommit=0 & tx control: console/import write, ROLLBACK, SET STATEMENT, EXECUTE, user vars & continue-on-error',
+    acConsoleOk && acConsoleWriteOk && acImportRollbackOk && acImportUnfinishedBeginOk && acImportCommitOk && acImportContinueOnErrOk && acExtraOk,
+    `conRb=${acConsoleOk} conW=${acConsoleWriteOk} impRb=${acImportRollbackOk} unfin=${acImportUnfinishedBeginOk} impC=${acImportCommitOk} cont=${acImportContinueOnErrOk} extra=${acExtraOk}`,
   );
 
   // (#11) Malformed Host header does not crash the admin server

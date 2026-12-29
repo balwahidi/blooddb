@@ -320,7 +320,162 @@ const EXPLICIT_TX_KEYWORDS = new Set([
   'SAVEPOINT',
   'RELEASE',
   'XA',
+  'EXECUTE',
 ]);
+
+const AUTOCOMMIT_LHS_RE = /^(?:(?:SESSION|GLOBAL|LOCAL)\s+|@@(?:(?:SESSION|GLOBAL|LOCAL)\.)?)?`?autocommit`?$/i;
+
+/**
+ * Split a comma-separated SET assignment list at top-level commas (outside
+ * quotes, comments, and parentheses) and return true if any LHS targets the
+ * `autocommit` system variable (never `@user_var` or RHS literals).
+ */
+function assignmentsTouchAutocommit(assignText) {
+  const s = String(assignText || '');
+  const parts = [];
+  let cur = '';
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const next = s[i + 1] || '';
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\' && next) { i++; continue; }
+      if (ch === "'" && next === "'") { i++; continue; }
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\' && next) { i++; continue; }
+      if (ch === '"' && next === '"') { i++; continue; }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inBacktick) {
+      cur += ch;
+      if (ch === '`' && next === '`') { cur += next; i++; continue; }
+      if (ch === '`') inBacktick = false;
+      continue;
+    }
+    if (ch === '-' && next === '-' && (i + 2 >= s.length || /\s/.test(s[i + 2]))) {
+      inLineComment = true; i++; continue;
+    }
+    if (ch === '#') { inLineComment = true; continue; }
+    if (ch === '/' && next === '*') { inBlockComment = true; i++; continue; }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === '`') { inBacktick = true; cur += ch; continue; }
+    if (ch === '(') { depth++; cur += ch; continue; }
+    if (ch === ')') { depth = Math.max(0, depth - 1); cur += ch; continue; }
+    if (ch === ',' && depth === 0) {
+      parts.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur);
+
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const lhs = part.slice(0, eqIdx).replace(/:$/, '').trim();
+    if (AUTOCOMMIT_LHS_RE.test(lhs)) return true;
+  }
+  return false;
+}
+
+/**
+ * Locate the top-level `FOR` keyword in `SET STATEMENT <assignments> FOR <stmt>`,
+ * returning `{ assignments, inner }` or null if not found.
+ */
+function splitSetStatementFor(cleanStmt) {
+  const afterHeader = cleanStmt.replace(/^SET\s+STATEMENT\b/i, '');
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < afterHeader.length; i++) {
+    const ch = afterHeader[i];
+    const next = afterHeader[i + 1] || '';
+    if (inLineComment) { if (ch === '\n') inLineComment = false; continue; }
+    if (inBlockComment) { if (ch === '*' && next === '/') { inBlockComment = false; i++; } continue; }
+    if (inSingle) {
+      if (ch === '\\' && next) { i++; continue; }
+      if (ch === "'" && next === "'") { i++; continue; }
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\' && next) { i++; continue; }
+      if (ch === '"' && next === '"') { i++; continue; }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`' && next === '`') { i++; continue; }
+      if (ch === '`') inBacktick = false;
+      continue;
+    }
+    if (ch === '-' && next === '-' && (i + 2 >= afterHeader.length || /\s/.test(afterHeader[i + 2]))) {
+      inLineComment = true; i++; continue;
+    }
+    if (ch === '#') { inLineComment = true; continue; }
+    if (ch === '/' && next === '*') { inBlockComment = true; i++; continue; }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === '`') { inBacktick = true; continue; }
+    if (ch === '(') { depth++; continue; }
+    if (ch === ')') { depth = Math.max(0, depth - 1); continue; }
+    if (depth === 0 && /\bFOR\b/i.test(afterHeader.slice(i, i + 4))) {
+      const prev = i === 0 ? ' ' : afterHeader[i - 1];
+      const after = afterHeader[i + 3] || ' ';
+      if (/\s/.test(prev) && /\s/.test(after) && /^FOR$/i.test(afterHeader.slice(i, i + 3))) {
+        return {
+          assignments: afterHeader.slice(0, i),
+          inner: afterHeader.slice(i + 3).trim(),
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function stmtHasExplicitTxControl(stmt) {
+  const clean = stripLeadingSqlComments(stmt);
+  const { first, second } = leadingKeywords(clean);
+  if (EXPLICIT_TX_KEYWORDS.has(first)) return true;
+  if (first === 'START' && second === 'TRANSACTION') return true;
+  if (first === 'SET') {
+    if (second === 'STATEMENT') {
+      const split = splitSetStatementFor(clean);
+      if (!split) return true;
+      if (assignmentsTouchAutocommit(split.assignments)) return true;
+      return stmtHasExplicitTxControl(split.inner);
+    }
+    return assignmentsTouchAutocommit(clean.replace(/^SET\b/i, ''));
+  }
+  return false;
+}
 
 /**
  * Return true when any statement in the batch explicitly manages transactions
@@ -329,15 +484,7 @@ const EXPLICIT_TX_KEYWORDS = new Set([
  */
 export function hasExplicitTxControl(stmts) {
   for (let i = 0; i < stmts.length; i++) {
-    const clean = stripLeadingSqlComments(stmts[i]);
-    const { first, second } = leadingKeywords(clean);
-    if (
-      EXPLICIT_TX_KEYWORDS.has(first) ||
-      (first === 'START' && second === 'TRANSACTION') ||
-      (first === 'SET' && /\bautocommit\b/i.test(clean))
-    ) {
-      return true;
-    }
+    if (stmtHasExplicitTxControl(stmts[i])) return true;
   }
   return false;
 }
