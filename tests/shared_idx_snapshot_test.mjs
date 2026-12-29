@@ -177,6 +177,64 @@ try {
         await conn.end();
     }
 
+    // ── part 5: DROP DATABASE evicts cached index bundles (PR review thread) ──
+    {
+        const conn = await mysql.createConnection(cfg());
+        await conn.query('CREATE DATABASE dropdb_evict');
+        await conn.query('USE dropdb_evict');
+        await conn.query('CREATE TABLE evict_t (id INT PRIMARY KEY, grp INT, KEY k_grp (grp))');
+        await conn.query('INSERT INTO evict_t VALUES (1, 5), (2, 5), (3, 5)');
+        // pin a snapshot of the table inside the doomed database so its bundle caches
+        const [pre] = await conn.query('SELECT grp, COUNT(*) AS c FROM evict_t GROUP BY grp');
+        if (Number(pre[0].c) !== 3) fail('pre-drop pin count', pre);
+        await conn.query('USE wtest');
+        await conn.query('DROP DATABASE dropdb_evict');
+        await conn.query('CREATE DATABASE dropdb_evict');
+        await conn.query('USE dropdb_evict');
+        await conn.query('CREATE TABLE evict_t (id INT PRIMARY KEY, grp INT, KEY k_grp (grp))');
+        await conn.query('INSERT INTO evict_t VALUES (10, 9)');
+        const [post] = await conn.query('SELECT grp, COUNT(*) AS c FROM evict_t GROUP BY grp');
+        if (post.length !== 1 || Number(post[0].c) !== 1 || Number(post[0].grp) !== 9) {
+            fail('post-drop+create reads leaked a stale cached bundle', post);
+        }
+        ok('DROP DATABASE evicts cached bundles; recreated db reads only fresh data');
+        await conn.query('USE wtest');
+        await conn.query('DROP DATABASE dropdb_evict');
+        await conn.end();
+    }
+
+    // ── part 6: pinned reads probe narrow secondary-index ranges (PR review thread) ──
+    {
+        const conn = await mysql.createConnection(cfg());
+        await conn.query('DROP TABLE IF EXISTS rng_t');
+        await conn.query('CREATE TABLE rng_t (id INT PRIMARY KEY, grp INT, KEY k_grp (grp))');
+        const rrows = [];
+        for (let i = 1; i <= 2000; i++) rrows.push([i, i % 10]);
+        await conn.query('INSERT INTO rng_t VALUES ?', [rrows]);
+        // a narrow secondary-index range probe nested inside a pinning (GROUP BY)
+        // query exercises the snapshot range path: grp BETWEEN 2 AND 4 covers
+        // 3 groups x 200 rows = 600, constant for every outer group row.
+        const [r] = await conn.query(
+            'SELECT grp, COUNT(*) AS c, (SELECT COUNT(*) FROM rng_t x WHERE x.grp BETWEEN 2 AND 4) AS xtra FROM rng_t GROUP BY grp ORDER BY grp'
+        );
+        if (r.length !== 10) fail('group count', r.length);
+        for (const row of r) {
+            if (Number(row.xtra) !== 600) fail('pinned secondary range probe wrong count', row);
+        }
+        // same shape across a write-invalidation boundary
+        await conn.query("INSERT INTO rng_t VALUES (5001, 3)");
+        const [r2] = await conn.query(
+            'SELECT grp, COUNT(*) AS c, (SELECT COUNT(*) FROM rng_t x WHERE x.grp BETWEEN 2 AND 4) AS xtra FROM rng_t GROUP BY grp ORDER BY grp'
+        );
+        for (const row of r2) {
+            if (Number(row.xtra) !== 601) fail('post-write pinned secondary range probe stale', row);
+        }
+        await conn.query("DELETE FROM rng_t WHERE id = 5001");
+        await conn.query('DROP TABLE rng_t');
+        ok('pinned secondary-index range probes return correct, generation-consistent results');
+        await conn.end();
+    }
+
     console.log(`shared-index-snapshot wire test: ${passed} groups passed`);
 } catch (e) {
     console.error('FATAL', e);

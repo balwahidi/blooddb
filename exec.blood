@@ -386,6 +386,7 @@ pub fn execute_stmt(
                 let ki2: u64 = 0u64
                 while ki2 < tkeys.len() {
                     if d.tables.get_view(tkeys[ki2]) is .Some(t) {
+                        evict_pin_idx_cache(mut eng, t.page_table_id)
                         eng.page_store.drop_table_committed(t.page_table_id, now_ns)
                     }
                     ki2 = ki2 + 1u64
@@ -3162,6 +3163,39 @@ priv fn snap_lookup_by_col(eng: Engine, t: Table, col_idx: u64, val: Value) -> O
     t.lookup_by_col(col_idx, val)
 }
 
+priv fn snap_has_single_col_index(eng: Engine, t: Table, ci: u64) -> bool {
+    // Pinned shell tables carry no index maps: resolve single-column index
+    // presence through the shared frozen bundle when this table is a pinned
+    // snapshot, falling back to the live maps on the real engine.
+    let si: u64 = 0u64
+    while si < eng.snap_idx_shares.len_linear() {
+        if eng.snap_idx_shares.view_linear()[si].ptid == t.page_table_id {
+            let h = eng.snap_idx_shares.view_linear()[si].snap
+            return std.sync.Shared.with(h) { sn =>
+                let found = false
+                let ii: u64 = 0u64
+                while ii < sn.indexes.len() {
+                    if sn.indexes[ii].col_idxs.len() == 1u64 && sn.indexes[ii].col_idxs[0] == ci {
+                        found = true
+                        break
+                    }
+                    ii = ii + 1u64
+                }
+                found
+            }
+        }
+        si = si + 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < t.indexes.len() {
+        if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci {
+            return true
+        }
+        ii = ii + 1u64
+    }
+    false
+}
+
 priv fn try_indexed_scan(
     eng: Engine,
     sess: Session,
@@ -3259,14 +3293,7 @@ priv fn try_indexed_scan(
                                     if t.pk_int_col is .Some(pk_ci) { pk_ci == ci } else { false }
                                 } else { false }
                                 if is_int_col && !has_idx {
-                                    let ii: u64 = 0u64
-                                    while ii < t.indexes.len() {
-                                        if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci {
-                                            has_idx = true
-                                            break
-                                        }
-                                        ii = ii + 1u64
-                                    }
+                                    has_idx = snap_has_single_col_index(eng, t, ci)
                                 }
                                 if has_idx {
                                     let out: Vec<LiveRow> = []
