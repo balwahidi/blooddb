@@ -369,6 +369,25 @@ chk('default collation unchanged', ccx.plain_txt.COLLATION_NAME === 'utf8mb4_gen
 chk('collation not leaked into column_type', ccx.bin_txt.COLUMN_TYPE === 'longtext', ccx.bin_txt);
 chk('convert using preserved in generation expr', typeof ccx.conv_gen.ge === 'string' && ccx.conv_gen.ge.indexOf('convert(') === 0 && ccx.conv_gen.ge.indexOf('using utf8mb4') > 0, ccx.conv_gen);
 chk('cast-to-char normalizes to convert form', typeof ccx.cast_gen.ge === 'string' && ccx.cast_gen.ge.indexOf('convert(') === 0 && ccx.cast_gen.ge.indexOf('using utf8mb4') > 0, ccx.cast_gen);
+// convert-using charset preservation + binary semantics
+await conn.query('DROP TABLE IF EXISTS conv_t');
+await conn.query(`CREATE TABLE conv_t (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  txt VARCHAR(20),
+  bin_col BLOB,
+  lat_gen VARCHAR(20) GENERATED ALWAYS AS (CONVERT(txt USING latin1)) VIRTUAL,
+  bin_gen BLOB GENERATED ALWAYS AS (CONVERT(txt USING binary)) VIRTUAL
+)`);
+const [vc] = await conn.query("SELECT COLUMN_NAME, GENERATION_EXPRESSION ge, COLLATION_NAME FROM information_schema.columns WHERE TABLE_NAME='conv_t'");
+const vcmap = {}; for (const r of vc) vcmap[r.COLUMN_NAME] = r;
+chk('latin1 charset preserved in generation expr', typeof vcmap.lat_gen.ge === 'string' && vcmap.lat_gen.ge.indexOf('using latin1') > 0, vcmap.lat_gen);
+chk('binary charset preserved in generation expr', typeof vcmap.bin_gen.ge === 'string' && vcmap.bin_gen.ge.indexOf('using binary') > 0, vcmap.bin_gen);
+await conn.query("INSERT INTO conv_t (txt, bin_col) VALUES ('abc', x'0102')");
+const [cv] = await conn.query('SELECT lat_gen, bin_gen, LENGTH(bin_gen) AS bl FROM conv_t');
+chk('convert using binary evaluates to bytes', cv.length === 1 && cv[0].lat_gen === 'abc' && Number(cv[0].bl) === 3, cv);
+const [dc] = await conn.query("SELECT CONVERT(txt USING latin1) AS l, CONVERT(txt USING binary) IS NOT NULL AS b FROM conv_t");
+chk('direct convert using evaluates', dc.length === 1 && dc[0].l === 'abc', dc);
+
 const [crow] = await conn.query("INSERT INTO coll_t (bin_txt, plain_txt, code) VALUES ('a','b','xy9'), ('c','d','ab12')");
 const [gcheck] = await conn.query("SELECT conv_gen, cast_gen FROM coll_t ORDER BY id");
 chk('convert/cast generated columns evaluate', gcheck.length === 2 && gcheck[0].conv_gen === 'xy9' && gcheck[1].cast_gen === 'ab12', gcheck);

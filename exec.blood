@@ -9701,6 +9701,11 @@ priv fn expr_to_sql(e: Expr) -> str {
             "${expr_to_sql(expr)} ${if negated { "not " } else { "" }}in (${parts})"
         }
         .Func { name, args, .. } => {
+            if name == "__CONVERT_USING" && args.len() >= 2u64 {
+                if args[0] is .Lit(cs_lit) {
+                    return "convert(${expr_to_sql(args[1].clone())} using ${Value.to_text(cs_lit)})"
+                }
+            }
             let parts = ""
             let i: u64 = 0u64
             while i < args.len() {

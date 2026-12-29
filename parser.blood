@@ -1891,13 +1891,13 @@ priv fn Parser.parse_primary_expr(mut p: Parser) -> Expr fails { ParseError } {
                 p.expect_kind(.RParen, ")")?
                 return .Cast { expr, target: ct.0 }
             }
-            // CONVERT(expr USING charset): BloodDB stores text as utf8 internally,
-            // so the conversion is a semantic no-op, but the cast node is kept so
-            // generation expressions render the wrapper back faithfully.
+            // CONVERT(expr USING charset): preserved as an internal function so
+            // generation expressions render the exact charset back, and USING
+            // binary yields real binary bytes rather than char-family text.
             if p.eat_kw("USING") {
-                let _ = p.parse_ident()?
+                let conv_cs = ascii_to_lower(p.parse_ident()?)
                 p.expect_kind(.RParen, ")")?
-                return .Cast { expr, target: .Varchar }
+                return .Func { name: "__CONVERT_USING", args: [.Lit(.Text(conv_cs)), expr], distinct: false, over: .None }
             }
             p.expect_kind(.RParen, ")")?
             return expr

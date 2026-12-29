@@ -1457,6 +1457,29 @@ pub fn eval_scalar_func(
         if args.len >= 2u64 { return args[1].clone() }
         return .Null
     }
+    if name == "__CONVERT_USING" {
+        // CONVERT(expr USING charset): BloodDB stores text as utf8 internally,
+        // so charset conversions are textual no-ops — except USING binary,
+        // which yields the raw bytes as a binary string.
+        if args.len >= 2u64 {
+            if Value.is_null(args[1]) { return .Null }
+            {
+                if ascii_to_lower(Value.to_text(args[0])) == "binary" {
+                    if args[1] is .Blob(_) { return args[1].clone() }
+                    let tb: [u8] = Value.to_text(args[1])
+                    let outb: Vec<u8> = []
+                    let bi: u64 = 0u64
+                    while bi < tb.len {
+                        outb.push(tb[bi])
+                        bi = bi + 1u64
+                    }
+                    return .Blob(move outb)
+                }
+            }
+            return args[1].clone()
+        }
+        return .Null
+    }
     if name == "CONCAT" {
         let out = std.bytes.Bytes.with_capacity(32u64)
         let i: u64 = 0u64
