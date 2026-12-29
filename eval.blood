@@ -285,6 +285,13 @@ pub fn int_or_overflow(r: Option<i64>) -> Value {
     .Dec(Decimal.overflow())
 }
 
+// float arithmetic that overflows to non-finite must surface as overflow
+// (MySQL error 1690), not as a corrupt wire rendering of inf/NaN
+priv fn fin_float(r: f64) -> Value {
+    if r != r || r > 1.7976931348623157e308 || r < 0.0 - 1.7976931348623157e308 { return .Dec(Decimal.overflow()) }
+    .Float(r)
+}
+
 // Exact decimal parser for numeric text including scientific notation:
 // fractional leading zeros extend scale without consuming coefficient
 // precision, only trailing zeros are dropped, and significant nonzero
@@ -437,6 +444,15 @@ priv fn div_exact_i64(v: Value) -> Option<i64> {
 // Arithmetic helper preserving exact Decimal whenever either side is Decimal!
 pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
     if Value.is_null(lv) || Value.is_null(rv) { return .Null }
+    // propagate overflow unconditionally BEFORE any branch: a nested overflow
+    // sentinel (e.g. (1e308 + 1e308) + 0e0) must surface as 1690, never read
+    // as 0 by the float/decimal/int conversions below
+    if lv is .Dec(ld) {
+        if Decimal.is_overflow(ld) { return lv.clone() }
+    }
+    if rv is .Dec(rd) {
+        if Decimal.is_overflow(rd) { return rv.clone() }
+    }
     if (op == .Add || op == .Sub) && lv is .Text(_) && rv is .Int(_) {
         if parse_datetime_epoch(Value.to_text(lv)) is .Some(base) {
             let n = Value.as_i64(rv) ?? 0
@@ -529,11 +545,20 @@ pub fn eval_arith(op: BinOp, lv: Value, rv: Value) -> Value {
         let a = Value.as_f64(lv) ?? 0.0
         let b = Value.as_f64(rv) ?? 0.0
         return match op {
-            .Add => .Float(a + b),
-            .Sub => .Float(a - b),
-            .Mul => .Float(a * b),
-            .Div => if b == 0.0 { .Null } else { .Float(a / b) },
-            .Mod => if b == 0.0 { .Null } else { .Float(a - (a / b).to_i64().to_f64() * b) },
+            .Add => fin_float(a + b),
+            .Sub => fin_float(a - b),
+            .Mul => fin_float(a * b),
+            .Div => if b == 0.0 { .Null } else { fin_float(a / b) },
+            // exact float remainder at any quotient magnitude: rem_euclid is
+            // correct bit-for-bit where a/b is enormous, and SQL MOD is the
+            // truncated (sign-of-dividend) remainder — magnitude remainder
+            // re-signed by the dividend
+            .Mod => if b == 0.0 { .Null } else {
+                let ax = if a < 0.0 { 0.0 - a } else { a }
+                let bx = if b < 0.0 { 0.0 - b } else { b }
+                let rem = std.f64.rem_euclid(ax, bx)
+                .Float(if a < 0.0 { 0.0 - rem } else { rem })
+            },
             _ => .Null,
         }
     }
@@ -977,8 +1002,19 @@ pub fn eval_scalar_func(
     if name == "ABS" {
         if args.len >= 1u64 && !Value.is_null(args[0]) {
             match args[0] {
-                .Int(n) => return .Int(if n < 0 { 0 - n } else { n }),
-                .Dec(d) => return .Dec(Decimal { val: if d.val < 0 { 0 - d.val } else { d.val }, scale: d.scale }),
+                // ABS(i64::MIN) cannot negate in i64 — negation traps; MySQL
+                // raises error 1690 (BIGINT value out of range) instead
+                .Int(n) => return if n < 0 { int_or_overflow(checked_neg_int(n)) } else { .Int(n) },
+                .Dec(d) => {
+                    if Decimal.is_overflow(d) { return .Dec(d) }
+                    if d.val < 0 {
+                        // decimal coefficients stay within 18 digits so this
+                        // cannot overflow, but keep the checked form uniform
+                        let nv = checked_neg_int(d.val) ?? 0
+                        return .Dec(Decimal { val: nv, scale: d.scale })
+                    }
+                    return .Dec(d)
+                },
                 .Float(f) => return .Float(if f < 0.0 { 0.0 - f } else { f }),
                 _ => {}
             }
@@ -987,6 +1023,17 @@ pub fn eval_scalar_func(
     }
     if name == "FLOOR" {
         if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if args[0] is .Dec(din) {
+                if Decimal.is_overflow(din) { return .Dec(din) }
+            }
+            // float inputs stay .Float for every row: a prepared statement
+            // inferring LONGLONG from an early .Int row must never meet a
+            // huge .Float it cannot encode (to_i64 traps). trunc-adjust in
+            // f64 needs no integer conversion at any magnitude.
+            if args[0] is .Float(f0) {
+                let t = std.f64.trunc(f0)
+                return .Float(if f0 < t { t - 1.0 } else { t })
+            }
             let f = Value.as_f64(args[0]) ?? 0.0
             let i = f.to_i64()
             return .Int(if f < i.to_f64() { i - 1 } else { i })
@@ -995,6 +1042,13 @@ pub fn eval_scalar_func(
     }
     if name == "CEIL" || name == "CEILING" {
         if args.len >= 1u64 && !Value.is_null(args[0]) {
+            if args[0] is .Dec(din) {
+                if Decimal.is_overflow(din) { return .Dec(din) }
+            }
+            if args[0] is .Float(f0) {
+                let t = std.f64.trunc(f0)
+                return .Float(if f0 > t { t + 1.0 } else { t })
+            }
             let f = Value.as_f64(args[0]) ?? 0.0
             let i = f.to_i64()
             return .Int(if f > i.to_f64() { i + 1 } else { i })
