@@ -150,6 +150,44 @@ chk('json_set invalid-json string stays quoted', JSON.parse(r.s).b === '{hello')
 [r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '{"k":5}') s`);
 chk('json_set valid-json string stays raw', typeof JSON.parse(r.s).b === 'object' && JSON.parse(r.s).b.k === 5);
 
+// ── review round 4: erasure safety, pk drop semantics, kind-strict matching ──
+// rejection must not erase database state
+await conn.query('CREATE TABLE keepme (id INT PRIMARY KEY)');
+await conn.query('INSERT INTO keepme VALUES (1)');
+let rejected = false;
+try { await conn.query('CREATE TABLE pbad2 (id INT, FULLTEXT KEY `PRIMARY` (id))'); } catch (e) { rejected = e.errno === 1280; }
+chk('create bad PRIMARY still rejected', rejected);
+let [km] = await conn.query('SELECT COUNT(*) c FROM keepme');
+chk('database intact after create rejection', Number(km[0].c) === 1);
+rejected = false;
+try { await conn.query('ALTER TABLE keepme ADD INDEX `PRIMARY` (id)'); } catch (e) { rejected = e.errno === 1280; }
+chk('alter bad PRIMARY still rejected', rejected);
+[km] = await conn.query('SELECT COUNT(*) c FROM keepme');
+chk('table intact after alter rejection', Number(km[0].c) === 1);
+
+// dropping the primary key really drops enforcement (int fast path cleared)
+await conn.query('CREATE TABLE pkdrop (id INT PRIMARY KEY, v INT)');
+await conn.query('INSERT INTO pkdrop VALUES (1, 1)');
+await conn.query('ALTER TABLE pkdrop DROP PRIMARY KEY');
+let dupErr = false;
+try { await conn.query('INSERT INTO pkdrop VALUES (1, 2)'); dupErr = false; } catch (e) { dupErr = true; }
+chk('insert duplicate after pk drop allowed', !dupErr);
+let [pd] = await conn.query('SELECT COUNT(*) c FROM pkdrop');
+chk('both rows present', Number(pd[0].c) === 2);
+
+// a unique index on a column literally named `primary` survives DROP PRIMARY KEY
+await conn.query('CREATE TABLE pcol (`primary` INT UNIQUE, id INT PRIMARY KEY)');
+await conn.query('INSERT INTO pcol VALUES (1, 1)');
+await conn.query('ALTER TABLE pcol DROP PRIMARY KEY');
+let uniqAlive = false;
+try { await conn.query('INSERT INTO pcol VALUES (1, 2)'); } catch (e) { uniqAlive = true; }
+chk('unique index on col named primary survives pk drop', uniqAlive);
+
+// CAST renders INT not SIGNED in check clauses
+await conn.query('CREATE TABLE castchk (id INT, CONSTRAINT cc CHECK (CAST(id AS INT) > 0))');
+let [ccl] = await conn.query("SELECT CHECK_CLAUSE FROM information_schema.check_constraints WHERE TABLE_NAME='castchk'");
+chk('cast renders INT', ccl.length === 1 && ccl[0].CHECK_CLAUSE.includes('CAST(') && ccl[0].CHECK_CLAUSE.includes('INT') && !ccl[0].CHECK_CLAUSE.includes('SIGNED'));
+
 // ── review round 3: PRIMARY name rejection, fulltext drop, malformed contains ──
 let primaryRejected = false;
 try { await conn.query('CREATE TABLE pbad (id INT, FULLTEXT KEY `PRIMARY` (id))'); } catch (e) { primaryRejected = e.errno === 1280; }

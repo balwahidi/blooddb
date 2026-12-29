@@ -404,6 +404,15 @@ pub fn execute_stmt(
             if target_db.is_empty() {
                 return .Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" }
             }
+            // validate index names before any engine state is touched: an error
+            // returned after removal would erase the database/tables from memory
+            let bpi: u64 = 0u64
+            while bpi < indexes.len() {
+                if indexes[bpi].kind != .Primary && ascii_to_lower(indexes[bpi].name.clone()) == "primary" {
+                    return .Err { code: 1280u16, sqlstate: "42000", msg: "Incorrect index name 'PRIMARY'" }
+                }
+                bpi = bpi + 1u64
+            }
             let _ = eng.ensure_db(target_db)
             let tbl_k = ascii_to_lower(name)
             if eng.dbs.remove(target_db) is .Some(d) {
@@ -413,15 +422,6 @@ pub fn execute_stmt(
                         return .Ok { affected_rows: 0u64, last_insert_id: 0u64, info: "" }
                     }
                     return .Err { code: 1050u16, sqlstate: "42S01", msg: "Table '$name' already exists" }
-                }
-                let bad_primary = false
-                let bpi: u64 = 0u64
-                while bpi < indexes.len() {
-                    if indexes[bpi].kind != .Primary && ascii_to_lower(indexes[bpi].name.clone()) == "primary" { bad_primary = true; break }
-                    bpi = bpi + 1u64
-                }
-                if bad_primary {
-                    return .Err { code: 1280u16, sqlstate: "42000", msg: "Incorrect index name 'PRIMARY'" }
                 }
                 let t = Table.new(name.clone(), cols.clone(), indexes.clone(), foreign_keys.clone())
                 let cki: u64 = 0u64
@@ -797,24 +797,7 @@ pub fn execute_stmt(
             let found = false
             if eng.dbs.remove(target_db) is .Some(d) {
                 if d.tables.remove(tbl_k) is .Some(t) {
-                    let kept: Vec<TableIndex> = []
-                    let ki2: u64 = 0u64
-                    while ki2 < t.indexes.len() {
-                        if ascii_to_lower(t.indexes[ki2].def.name.clone()) != dk {
-                            kept.push(t.indexes[ki2].clone())
-                        }
-                        ki2 = ki2 + 1u64
-                    }
-                    t.indexes = move kept
-                    let keptft: Vec<FulltextIndex> = []
-                    let kf2: u64 = 0u64
-                    while kf2 < t.fulltext.len() {
-                        if ascii_to_lower(t.fulltext[kf2].name.clone()) != dk {
-                            keptft.push(t.fulltext[kf2].clone())
-                        }
-                        kf2 = kf2 + 1u64
-                    }
-                    t.fulltext = move keptft
+                    drop_index_from_table(mut t, dk.clone())
                     d.tables.insert(tbl_k, move t)
                     found = true
                 }
@@ -830,6 +813,17 @@ pub fn execute_stmt(
         .AlterTable { db, name, ops } => {
             let target_db = resolve_db(db, sess)
             let tbl_k = ascii_to_lower(name)
+            // validate index names before any engine state is touched: an error
+            // returned mid-loop after removal would erase tables from memory
+            let vpi: u64 = 0u64
+            while vpi < ops.len() {
+                if ops[vpi] is .AddIndex(videf) {
+                    if videf.kind != .Primary && ascii_to_lower(videf.name.clone()) == "primary" {
+                        return .Err { code: 1280u16, sqlstate: "42000", msg: "Incorrect index name 'PRIMARY'" }
+                    }
+                }
+                vpi = vpi + 1u64
+            }
             // MySQL treats DDL as an implicit commit: applying a rename while
             // the transaction still buffers writes under the old table name
             // would silently drop them at commit time.
@@ -1001,9 +995,6 @@ pub fn execute_stmt(
                                 }
                             }
                             .AddIndex(idef) => {
-                                if idef.kind != .Primary && ascii_to_lower(idef.name.clone()) == "primary" {
-                                    return .Err { code: 1280u16, sqlstate: "42000", msg: "Incorrect index name 'PRIMARY'" }
-                                }
                                 // MariaDB idempotent migration extension: skip when an
                                 // index of the same name is already present
                                 let dup_idx = false
@@ -1034,28 +1025,7 @@ pub fn execute_stmt(
                                 }
                             }
                             .DropIndex(di_name) => {
-                                // drop from both the secondary and full-text slots:
-                                // a full-text index dropped by name must actually go
-                                // away, not silently survive while reporting success
-                                let dk = ascii_to_lower(di_name.clone())
-                                let kept: Vec<TableIndex> = []
-                                let ki2: u64 = 0u64
-                                while ki2 < t.indexes.len() {
-                                    if ascii_to_lower(t.indexes[ki2].def.name.clone()) != dk {
-                                        kept.push(t.indexes[ki2].clone())
-                                    }
-                                    ki2 = ki2 + 1u64
-                                }
-                                t.indexes = move kept
-                                let keptft: Vec<FulltextIndex> = []
-                                let kf2: u64 = 0u64
-                                while kf2 < t.fulltext.len() {
-                                    if ascii_to_lower(t.fulltext[kf2].name.clone()) != dk {
-                                        keptft.push(t.fulltext[kf2].clone())
-                                    }
-                                    kf2 = kf2 + 1u64
-                                }
-                                t.fulltext = move keptft
+                                drop_index_from_table(mut t, ascii_to_lower(di_name.clone()))
                             }
                             .AddForeignKey(fk) => {
                                 let dup_fk = false
@@ -1763,6 +1733,61 @@ priv fn resolve_db(explicit: str, sess: Session) -> str {
     if !explicit.is_empty() { ascii_to_lower(explicit) } else { sess.current_db.clone() }
 }
 
+// Remove indexes matching `dk` (lowercased) from both the secondary and
+// full-text slots. The name PRIMARY is special: it can only ever mean the
+// primary-key index — a (legacy or inline-generated) non-primary index whose
+// name happens to fold to "primary" must never be caught by a PRIMARY drop,
+// since that would silently remove an unrelated uniqueness constraint.
+// Dropping the primary key also clears the integer fast path so duplicate
+// enforcement does not outlive the constraint.
+priv fn drop_index_from_table(mut t: Table, dk: str) {
+    let primary_drop = dk == "primary"
+    let dropped_pk_cols: Vec<u64> = []
+    let kept: Vec<TableIndex> = []
+    let ki2: u64 = 0u64
+    while ki2 < t.indexes.len() {
+        let idx = t.indexes[ki2]
+        let name_hit = ascii_to_lower(idx.def.name.clone()) == dk
+        // a PRIMARY drop matches only the real primary key; a named drop never
+        // matches the primary key unless it is literally named PRIMARY
+        let kind_ok = if primary_drop { idx.def.kind == .Primary } else { idx.def.kind != .Primary }
+        if name_hit && kind_ok {
+            if idx.def.kind == .Primary {
+                let pc: u64 = 0u64
+                while pc < idx.col_idxs.len() {
+                    dropped_pk_cols.push(idx.col_idxs[pc])
+                    pc = pc + 1u64
+                }
+            }
+        } else {
+            kept.push(t.indexes[ki2].clone())
+        }
+        ki2 = ki2 + 1u64
+    }
+    t.indexes = move kept
+    let keptft: Vec<FulltextIndex> = []
+    let kf2: u64 = 0u64
+    while kf2 < t.fulltext.len() {
+        if ascii_to_lower(t.fulltext[kf2].name.clone()) != dk || primary_drop {
+            keptft.push(t.fulltext[kf2].clone())
+        }
+        kf2 = kf2 + 1u64
+    }
+    t.fulltext = move keptft
+    // clear the integer-pk fast path when its column lost the primary key
+    if t.pk_int_col is .Some(pkc) {
+        let dc: u64 = 0u64
+        while dc < dropped_pk_cols.len() {
+            if dropped_pk_cols[dc] == pkc {
+                t.pk_int_col = .None
+                t.pk_int_idx = Map.new()
+                break
+            }
+            dc = dc + 1u64
+        }
+    }
+}
+
 priv fn add_index_to_table(mut t: Table, ps: PageStore, idef: IndexDef) {
     let col_idxs: Vec<u64> = []
     let i: u64 = 0u64
@@ -2406,6 +2431,15 @@ pub fn prepare_ddl_wal(
             if table_access_error(eng, sess, adb2, ascii_to_lower(name), true) is .Some((pc, pm)) {
                 return .Err(.Err { code: pc, sqlstate: "HY000", msg: pm })
             }
+            let ri5: u64 = 0u64
+            while ri5 < ops.len() {
+                if ops[ri5] is .AddIndex(aidef) {
+                    if aidef.kind != .Primary && ascii_to_lower(aidef.name.clone()) == "primary" {
+                        return .Err(.Err { code: 1280u16, sqlstate: "42000", msg: "Incorrect index name 'PRIMARY'" })
+                    }
+                }
+                ri5 = ri5 + 1u64
+            }
             let ri4: u64 = 0u64
             while ri4 < ops.len() {
                 if ops[ri4] is .RenameTable(rt2) {
@@ -2454,10 +2488,19 @@ pub fn prepare_ddl_wal(
             let frame = wal_encode_ddl_frame(db, raw_sql)
             .Ok(.Some(PreparedDdl { db, sql: raw_sql.clone(), frame: move frame }))
         }
-        .CreateTable { db, name, if_not_exists, .. } => {
+        .CreateTable { db, name, if_not_exists, indexes, .. } => {
             let target_db = resolve_db(db, sess)
             if target_db.is_empty() {
                 return .Err(.Err { code: 1046u16, sqlstate: "3D000", msg: "No database selected" })
+            }
+            // reject PRIMARY-named non-primary indexes before the DDL frame is
+            // logged: a statement the executor rejects must never reach the WAL
+            let bpi: u64 = 0u64
+            while bpi < indexes.len() {
+                if indexes[bpi].kind != .Primary && ascii_to_lower(indexes[bpi].name.clone()) == "primary" {
+                    return .Err(.Err { code: 1280u16, sqlstate: "42000", msg: "Incorrect index name 'PRIMARY'" })
+                }
+                bpi = bpi + 1u64
             }
             let tbl_k = ascii_to_lower(name)
             if eng.dbs.get_view(target_db) is .Some(d) {
@@ -2542,7 +2585,26 @@ pub fn prepare_ddl_wal(
             let frame = wal_encode_ddl_frame(target_db, raw_sql)
             .Ok(.Some(PreparedDdl { db: target_db, sql: raw_sql.clone(), frame: move frame }))
         }
-        .CreateIndex { db, table, .. } => {
+        .CreateIndex { db, table, def } => {
+            let target_db = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(table)
+            if def.kind != .Primary && ascii_to_lower(def.name.clone()) == "primary" {
+                return .Err(.Err { code: 1280u16, sqlstate: "42000", msg: "Incorrect index name 'PRIMARY'" })
+            }
+            let found = false
+            if eng.dbs.get_view(target_db) is .Some(d) {
+                if d.tables.contains(tbl_k) { found = true }
+            }
+            if !found {
+                return .Err(.Err { code: 1146u16, sqlstate: "42S02", msg: "Table '$table' doesn't exist" })
+            }
+            let frame = wal_encode_ddl_frame(target_db, raw_sql)
+            .Ok(.Some(PreparedDdl { db: target_db, sql: raw_sql.clone(), frame: move frame }))
+        }
+        .DropIndex { db, table, .. } => {
+            // routed through the ordered DDL path so the WAL frame is flushed
+            // BEFORE the table is mutated: a failed flush must never leave a
+            // constraint dropped in memory
             let target_db = resolve_db(db, sess)
             let tbl_k = ascii_to_lower(table)
             let found = false
@@ -9553,8 +9615,8 @@ priv fn coltype_sql(ct: ColType) -> str {
     match ct {
         .TinyInt => "TINYINT",
         .SmallInt => "SMALLINT",
-        .Int => "SIGNED",
-        .BigInt => "SIGNED",
+        .Int => "INT",
+        .BigInt => "BIGINT",
         .Decimal { prec, scale } => "DECIMAL(${prec},${scale})",
         .Float => "FLOAT",
         .Double => "DOUBLE",

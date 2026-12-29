@@ -1633,7 +1633,7 @@ priv fn exec_stmt_with_lock_retry(
     let is_ddl = match eff_stmt {
         .CreateDb { .. } | .DropDb { .. } | .CreateTable { .. } | .CreateTableLike { .. }
         | .DropTable { .. } | .TruncateTable { .. } | .AlterTable { .. } | .CreateIndex { .. }
-        | .CreateView { .. } | .DropView { .. } | .CreateTrigger { .. } | .DropTrigger { .. } => true,
+        | .CreateView { .. } | .DropView { .. } | .CreateTrigger { .. } | .DropTrigger { .. } | .DropIndex { .. } => true,
         _ => false,
     }
     if is_ddl {
