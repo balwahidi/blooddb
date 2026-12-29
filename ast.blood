@@ -322,6 +322,7 @@ pub enum Stmt {
     SetStatement { max_time_ms: u64, inner: Stmt },
     Show { kind: str, target: str, like_pat: str, global_scope: bool },
     Describe { db: str, table: str },
+    ExplainSelect { query: SelectStmt },
     DoExpr(Vec<Expr>),
     PrepareSql { name: str, expr: Expr },
     ExecuteSql { name: str, using: Vec<Expr> },

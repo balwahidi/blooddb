@@ -158,6 +158,17 @@ async function run() {
     assert.equal(Number(ckok[0].c), 2);
     ok('CHECK constraints enforced over the wire');
 
+    // 5c. EXPLAIN over the wire
+    const [exp] = await pool.query('EXPLAIN SELECT * FROM ckw WHERE id = 1');
+    assert.equal(exp.length, 1);
+    assert.equal(exp[0].type, 'const');
+    assert.equal(exp[0].key, 'PRIMARY');
+    const [expa] = await pool.query('EXPLAIN SELECT * FROM ckw WHERE price = 5');
+    assert.equal(expa[0].type, 'ALL');
+    const [desc] = await pool.query('EXPLAIN ckw');
+    assert.ok(desc.length >= 2);
+    ok('EXPLAIN select + EXPLAIN tbl over the wire');
+
     // 6. Rename survives checkpoint + restart under the new name
     await pool.query('CREATE TABLE rn_restart (id INT PRIMARY KEY, v INT)');
     await pool.query('INSERT INTO rn_restart VALUES (1, 42)');

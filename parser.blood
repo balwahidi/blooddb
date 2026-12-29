@@ -272,6 +272,18 @@ priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { ParseError } {
     }
     if kw == "DESCRIBE" || kw == "DESC" {
         p.advance()
+        if p.is_kw("SELECT") || p.is_kw("WITH") {
+            return .ExplainSelect { query: p.parse_select_stmt()? }
+        }
+        let dt = p.parse_db_table()?
+        return .Describe { db: dt.0, table: dt.1 }
+    }
+    if kw == "EXPLAIN" {
+        p.advance()
+        if p.is_kw("SELECT") || p.is_kw("WITH") {
+            return .ExplainSelect { query: p.parse_select_stmt()? }
+        }
+        // EXPLAIN tbl is synonymous with DESCRIBE tbl in MySQL
         let dt = p.parse_db_table()?
         return .Describe { db: dt.0, table: dt.1 }
     }

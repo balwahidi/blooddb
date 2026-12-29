@@ -1091,6 +1091,8 @@ pub fn execute_stmt(
 
         .Describe { table, .. } => exec_show(eng, sess, "COLUMNS", table, "", false),
 
+        .ExplainSelect { query } => exec_explain(eng, sess, query),
+
         .Select(sel) => {
             let _ = take_where_overflow(mut sess)
             let sr = exec_select(mut eng, mut sess, sel, params)
@@ -7391,6 +7393,100 @@ priv fn show_name_matches(name: str, like_pat: str) -> bool {
     like_pat.is_empty() || sql_like_match(ascii_to_lower(name), ascii_to_lower(like_pat))
 }
 
+// Best-effort EXPLAIN output: one row per table in join order with the
+// standard MySQL column layout. Access types are derived from whether the
+// WHERE clause equality-references primary/unique key columns (const/ref)
+// or falls back to a full scan (ALL). Row estimates use live row counts.
+priv fn explain_col_names() -> Vec<ResultCol> {
+    let cols: Vec<ResultCol> = []
+    let names = ["id", "select_type", "table", "type", "possible_keys", "key", "key_len", "ref", "rows", "Extra"]
+    let n = names.len
+    let i: u64 = 0u64
+    while i < n {
+        cols.push(ResultCol { name: names[i].clone(), table: "", col_type: .Text })
+        i = i + 1u64
+    }
+    cols
+}
+
+priv fn expr_refs_col_eq(e: Expr, col: str, const_arg: bool) -> bool {
+    // true when e is `col = const` (or const = col) on the target column
+    if e is .Binary { op, left, right } {
+        if op == .Eq {
+            let l_is_col = left is .Col { name, .. } && ascii_to_lower(name) == col
+            let r_is_col = right is .Col { name, .. } && ascii_to_lower(name) == col
+            let l_const = left is .Lit(_)
+            let r_const = right is .Lit(_)
+            return (l_is_col && r_const) || (r_is_col && l_const)
+        }
+        if op == .And {
+            return expr_refs_col_eq(left.clone(), col, const_arg) || expr_refs_col_eq(right.clone(), col, const_arg)
+        }
+    }
+    false
+}
+
+priv fn exec_explain(eng: Engine, sess: Session, query: SelectStmt) -> ExecResult needs { std.sys.Clock } {
+    let out_rows: Vec<Vec<Value>> = []
+    let table_names: Vec<str> = []
+    if query.from is .Some(.Base { db, name, .. }) {
+        let db_k = resolve_db(db, sess)
+        table_names.push("${db_k}.${name}")
+    }
+    let ji: u64 = 0u64
+    while ji < query.joins.len() {
+        if query.joins[ji].right is .Base { db, name, .. } {
+            let db_k = resolve_db(db, sess)
+            table_names.push("${db_k}.${name}")
+        }
+        ji = ji + 1u64
+    }
+    if table_names.len() == 0u64 {
+        // SELECT without FROM: a single row describing the constant result
+        out_rows.push([.Int(1), .Text("SIMPLE"), .Null, .Null, .Null, .Null, .Null, .Null, .Null, .Text("No tables used")])
+        return .Rows { cols: explain_col_names(), rows: move out_rows }
+    }
+    let ti: u64 = 0u64
+    while ti < table_names.len() {
+        let full = table_names[ti]
+        let dot = full.find(".") ?? 0u64
+        let db_k = full[0u64..dot].clone()
+        let tbl = full[dot + 1u64..full.len()].clone()
+        let tbl_k = ascii_to_lower(tbl)
+        let access = "ALL"
+        let poss = ""
+        let used_key: Value = .Null
+        let est_rows: Value = .Null
+        if eng.dbs.get_view(db_k) is .Some(d) {
+            if d.tables.get_view(tbl_k) is .Some(t) {
+                est_rows = .Int(t.live_count.to_i64())
+                // collect key candidates
+                let pk_hit = false
+                let ui: u64 = 0u64
+                while ui < t.indexes.len() {
+                    let idf = t.indexes[ui].def.clone()
+                    if poss.len() > 0u64 { poss = "${poss},${idf.name}" } else { poss = idf.name.clone() }
+                    if query.where_expr is .Some(w) {
+                        if (idf.kind == .Primary || idf.kind == .Unique) && idf.cols.len() == 1u64 {
+                            if expr_refs_col_eq(w.clone(), ascii_to_lower(idf.cols[0]), true) {
+                                access = if idf.kind == .Primary { "const" } else { "ref" }
+                                used_key = .Text(idf.name.clone())
+                                pk_hit = true
+                            }
+                        }
+                    }
+                    ui = ui + 1u64
+                }
+                if !pk_hit && query.where_expr is .Some(_) { access = "ALL" }
+            }
+        }
+        let poss_v: Value = if poss.is_empty() { .Null } else { .Text(poss) }
+        out_rows.push([.Int(1), .Text("SIMPLE"), .Text(tbl), .Text(access), poss_v, used_key, .Null, .Null, est_rows, .Text("")])
+        ti = ti + 1u64
+    }
+    .Rows { cols: explain_col_names(), rows: move out_rows }
+}
+
 priv fn exec_show(eng: Engine, sess: Session, what: str, target: str, like_pat: str, global_scope: bool) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
     if what == "STATUS" {
         let rows: Vec<Vec<Value>> = []
@@ -10890,5 +10986,38 @@ test "check constraints enforced on insert update and upsert" {
         assert bad5 is .Err { .. }
         let cnt = execute_sql(mut eng, mut sa, "SELECT COUNT(*) FROM ck WHERE id >= 10", [])
         if cnt is .Rows { rows, .. } { assert rows[0][0] == .Int(0) } else { assert false }
+    }
+}
+
+test "explain output shape and access types" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let eng = Engine.new("/memdb_explain", true)
+        defer eng.release()
+        let sa = Session.new(1u64, "default")
+        assert execute_sql(mut eng, mut sa, "CREATE TABLE ex (id INT PRIMARY KEY, v INT)", []) is .Ok { .. }
+        assert execute_sql(mut eng, mut sa, "INSERT INTO ex VALUES (1, 1), (2, 2)", []) is .Ok { .. }
+        // PK equality lookup shows const access with the PRIMARY key
+        let pk = execute_sql(mut eng, mut sa, "EXPLAIN SELECT * FROM ex WHERE id = 1", [])
+        if pk is .Rows { cols, rows } {
+            assert rows.len() == 1u64
+            assert cols.len() == 10u64
+            assert rows[0][3] == .Text("const")
+            assert rows[0][5] == .Text("PRIMARY")
+            assert rows[0][8] == .Int(2)
+        } else { assert false }
+        // no usable key shows ALL
+        let scan = execute_sql(mut eng, mut sa, "EXPLAIN SELECT * FROM ex WHERE v = 1", [])
+        if scan is .Rows { rows, .. } {
+            assert rows[0][3] == .Text("ALL")
+        } else { assert false }
+        // EXPLAIN tbl synonym for DESCRIBE
+        let desc = execute_sql(mut eng, mut sa, "EXPLAIN ex", [])
+        assert desc is .Rows { .. }
+        // no-FROM select
+        let nf = execute_sql(mut eng, mut sa, "EXPLAIN SELECT 1", [])
+        if nf is .Rows { rows, .. } {
+            assert rows.len() == 1u64
+            assert rows[0][9] == .Text("No tables used")
+        } else { assert false }
     }
 }
