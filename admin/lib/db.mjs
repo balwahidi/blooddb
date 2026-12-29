@@ -76,6 +76,7 @@ export class SessionManager {
       host: h,
       port: p,
       user: u,
+      password: pw,
       serverVersion,
       pool,
       createdAt: Date.now(),
@@ -101,6 +102,7 @@ export class SessionManager {
     const s = this.sessions.get(token);
     if (!s) return;
     this.sessions.delete(token);
+    s.password = '';
     await s.pool.end().catch(() => {});
   }
 
@@ -126,8 +128,39 @@ export class SessionManager {
         await conn.query(`USE ${quoteIdent(dbName)}`);
       }
       return await fn(conn);
+    } catch (err) {
+      await conn.query('ROLLBACK').catch(() => {});
+      throw err;
     } finally {
       conn.release();
+    }
+  }
+
+  /**
+   * Run arbitrary user SQL (SQL console, SQL import) on a fresh dedicated
+   * connection that is always rolled back (best-effort) and closed afterward,
+   * preventing leaked USE database or open transaction state across requests.
+   */
+  async withIsolatedConnection(session, dbName, fn) {
+    const conn = await mysql.createConnection({
+      host: session.host,
+      port: session.port,
+      user: session.user,
+      password: session.password,
+      connectTimeout: 5000,
+      supportBigNumbers: true,
+      bigNumberStrings: true,
+      dateStrings: true,
+      multipleStatements: false,
+    });
+    try {
+      if (dbName) {
+        await conn.query(`USE ${quoteIdent(dbName)}`);
+      }
+      return await fn(conn);
+    } finally {
+      await conn.query('ROLLBACK').catch(() => {});
+      await conn.end().catch(() => {});
     }
   }
 }

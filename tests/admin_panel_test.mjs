@@ -331,6 +331,126 @@ try {
     imp.status === 200 && imp.data.ok && impCheck.data.totalRows === 4,
   );
 
+  // 8b. Regression tests for Devin Review threads (#1, #2, #4, #6, #7, #8, #11)
+  // (#1) Transactional SQL console rejects DDL / explicit tx control before executing
+  const txDdl = await req('POST', '/api/sql', {
+    database: 'admin_test_db',
+    inTransaction: true,
+    sql: 'DROP TABLE accounts; SELECT 1 FROM missing_table;',
+  });
+  const accStillThere = await req('GET', '/api/databases/admin_test_db/tables/accounts/rows');
+  check('SQL console inTransaction rejects DDL before running (#1)',
+    txDdl.status === 400 && accStillThere.status === 200 && accStillThere.data.totalRows === 4,
+    `status=${txDdl.status}`,
+  );
+
+  // (#2) Keyless table rejects row PUT/DELETE and reports editableKeyColumns=null
+  await req('POST', '/api/sql', {
+    database: 'admin_test_db',
+    sql: "CREATE TABLE keyless_t (label VARCHAR(32)); INSERT INTO keyless_t VALUES ('ABC'), ('abc');",
+  });
+  const klBrowse = await req('GET', '/api/databases/admin_test_db/tables/keyless_t/rows');
+  const klDel = await req('DELETE', '/api/databases/admin_test_db/tables/keyless_t/rows', { key: { label: 'abc' } });
+  const klUpd = await req('PUT', '/api/databases/admin_test_db/tables/keyless_t/rows', {
+    key: { label: 'abc' },
+    values: { label: 'xyz' },
+  });
+  check('Keyless table disables row edit/delete and returns 400 (#2)',
+    klBrowse.status === 200 && klBrowse.data.editableKeyColumns === null && klDel.status === 400 && klUpd.status === 400,
+    `browse=${klBrowse.status} del=${klDel.status} upd=${klUpd.status}`,
+  );
+
+  // (#4) Binary BLOB preserved as hex without UTF-8 corruption in SQL/CSV export & browse JSON
+  const { formatTableSqlExport, formatCsv } = await import('../admin/lib/sql.mjs');
+  const rawBinBuf = Buffer.from([0xff, 0x00, 0xfe]);
+  const binUnitSql = formatTableSqlExport(
+    'bin_t',
+    [{ name: 'id', type: 'INT', nullable: false }, { name: 'payload', type: 'BLOB', nullable: true }],
+    [{ name: 'PRIMARY', unique: true, columns: ['id'] }],
+    [{ id: 1, payload: rawBinBuf }],
+  );
+  const binUnitCsv = formatCsv(['id', 'payload'], [{ id: 1, payload: rawBinBuf }]);
+  await req('POST', '/api/sql', {
+    database: 'admin_test_db',
+    sql: 'CREATE TABLE bin_t (id INT PRIMARY KEY, payload BLOB);',
+  });
+  const binIns = await req('POST', '/api/databases/admin_test_db/tables/bin_t/rows', {
+    values: { id: 1, payload: { __blooddb_binary: true, hex: 'deadbeef' } },
+  });
+  const binBrowse = await req('GET', '/api/databases/admin_test_db/tables/bin_t/rows');
+  const binSql = await req('GET', '/api/databases/admin_test_db/tables/bin_t/export?format=sql');
+  check('Binary BLOB preserved as hex in browse JSON & SQL/CSV export (#4)',
+    binUnitSql.includes("X'ff00fe'") &&
+    !binUnitSql.includes('\ufffd') &&
+    binUnitCsv.includes('0xff00fe') &&
+    binIns.status === 201 &&
+    binBrowse.data.rows[0].payload?.__blooddb_binary === true &&
+    typeof binBrowse.data.rows[0].payload?.hex === 'string' &&
+    binSql.status === 200 &&
+    binSql.data.includes(`X'${binBrowse.data.rows[0].payload.hex}'`),
+    JSON.stringify(binBrowse.data.rows[0]),
+  );
+
+  // (#6) MODIFY COLUMN preserves AUTO_INCREMENT when omitted
+  const modId = await req('PUT', '/api/databases/admin_test_db/tables/accounts/columns/id', {
+    type: 'BIGINT',
+    nullable: false,
+  });
+  const afterModStruct = await req('GET', '/api/databases/admin_test_db/tables/accounts/structure');
+  const idCol = afterModStruct.data.columns.find((c) => c.name === 'id');
+  check('MODIFY COLUMN preserves AUTO_INCREMENT when not overridden (#6)',
+    modId.status === 200 && idCol && idCol.extra.toLowerCase().includes('auto_increment'),
+    JSON.stringify(idCol),
+  );
+
+  // (#7) Unscoped server SQL console does not inherit prior USE db
+  const unscopedSql = await req('POST', '/api/sql', {
+    database: null,
+    sql: 'SELECT * FROM accounts;',
+  });
+  check('Unscoped server SQL console does not inherit prior USE db (#7)',
+    unscopedSql.status === 200 && unscopedSql.data.ok === false,
+    JSON.stringify(unscopedSql.data),
+  );
+
+  // (#8) Portable full DB export imports into a different DB & rejects USE redirects
+  const fullDump = await req('GET', '/api/databases/admin_test_db/export');
+  await req('POST', '/api/databases', { name: 'admin_clone_db' });
+  const cloneImp = await req('POST', '/api/databases/admin_clone_db/import', { sql: fullDump.data });
+  const cloneRows = await req('GET', '/api/databases/admin_clone_db/tables/accounts/rows');
+  const badUseImp = await req('POST', '/api/databases/admin_clone_db/import', {
+    sql: 'USE admin_test_db; DROP TABLE accounts;',
+  });
+  check('Portable DB dump imports into target DB & scoped import rejects USE (#8)',
+    fullDump.status === 200 &&
+    !fullDump.data.includes('USE `admin_test_db`') &&
+    cloneImp.status === 200 &&
+    cloneImp.data.ok &&
+    cloneRows.data.totalRows === 4 &&
+    badUseImp.status === 400,
+    `clone=${cloneImp.status}/${cloneImp.data.ok} rows=${cloneRows.data?.totalRows} badUse=${badUseImp.status}`,
+  );
+  await req('DELETE', '/api/databases/admin_clone_db');
+
+  // (#11) Malformed Host header does not crash the admin server
+  const badHostStatus = await new Promise((resolve, reject) => {
+    const sock = net.connect(adminPort, '127.0.0.1', () => {
+      sock.write('GET /api/config HTTP/1.1\r\nHost: bad host:99999\r\nConnection: close\r\n\r\n');
+    });
+    let raw = '';
+    sock.on('data', (d) => { raw += d.toString('utf8'); });
+    sock.on('end', () => {
+      const m = raw.match(/^HTTP\/1\.[01] (\d{3})/);
+      resolve(m ? Number(m[1]) : 0);
+    });
+    sock.on('error', reject);
+  });
+  const aliveCheck = await req('GET', '/api/config');
+  check('Malformed Host header does not crash panel (#11)',
+    (badHostStatus === 200 || badHostStatus === 400) && aliveCheck.status === 200,
+    `badHostStatus=${badHostStatus} alive=${aliveCheck.status}`,
+  );
+
   // 9. Operations: Checkpoint & Online Backup (+ path traversal rejection)
   const ck = await req('POST', '/api/ops/checkpoint', {});
   check('POST /api/ops/checkpoint succeeds', ck.status === 200 && ck.data.ok && Number(ck.data.status.Checkpoints_total) >= 1);

@@ -139,6 +139,16 @@ function confirmAction(title, message, confirmLabel, onConfirm) {
 function showLogin() {
   stopAutoRefresh();
   state.me = null;
+  state.db = null;
+  state.table = null;
+  state.databases = [];
+  state.tablesByDb.clear();
+  state.expandedDbs.clear();
+  state.sqlHistory = [];
+  state.browse.lastData = null;
+  state.browse.selected.clear();
+  $('workspace').innerHTML = '';
+  $('db-tree').innerHTML = '';
   $('app-view').classList.add('hidden');
   $('login-view').classList.remove('hidden');
 }
@@ -878,10 +888,22 @@ function viewDatabaseExportImport(ws) {
 // TABLE VIEWS
 // ═══════════════════════════════════════════════════════════════════
 
-function extractRowKey(row, primaryKey, columns) {
-  const cols = primaryKey.length > 0 ? primaryKey : columns.map((c) => c.name);
+function isBinaryCell(val) {
+  return Boolean(val && typeof val === 'object' && val.__blooddb_binary === true);
+}
+
+function formatCellPreview(val) {
+  if (isBinaryCell(val)) {
+    const preview = val.hex.length > 32 ? val.hex.slice(0, 32) + '...' : val.hex;
+    return `0x${preview} (${val.length} B)`;
+  }
+  return String(val);
+}
+
+function extractRowKey(row, editableKeyColumns) {
+  if (!Array.isArray(editableKeyColumns) || editableKeyColumns.length === 0) return null;
   const key = {};
-  for (const c of cols) key[c] = row[c] === undefined ? null : row[c];
+  for (const c of editableKeyColumns) key[c] = row[c] === undefined ? null : row[c];
   return key;
 }
 
@@ -903,6 +925,8 @@ async function viewTableBrowse(ws) {
   b.lastData = data;
   b.selected.clear();
 
+  const hasStableKey = Array.isArray(data.editableKeyColumns) && data.editableKeyColumns.length > 0;
+  const noKeyTip = 'Row editing/deletion requires a PRIMARY KEY or non-null UNIQUE key; use SQL Console';
   const totalPages = Math.max(1, Math.ceil(data.totalRows / data.pageSize));
   const colOpts = data.columns
     .map((c) => `<option value="${escHtml(c.name)}" ${b.searchCol === c.name ? 'selected' : ''}>${escHtml(c.name)}</option>`)
@@ -924,15 +948,16 @@ async function viewTableBrowse(ws) {
           if (val === null || val === undefined) {
             return `<td><span class="pill pill-null">NULL</span></td>`;
           }
-          return `<td class="mono" title="${escHtml(val)}">${escHtml(val)}</td>`;
+          const text = formatCellPreview(val);
+          return `<td class="mono" title="${escHtml(text)}">${escHtml(text)}</td>`;
         })
         .join('');
       return `<tr>
-        <td><input type="checkbox" class="row-sel" data-row-idx="${idx}" /></td>
+        <td><input type="checkbox" class="row-sel" data-row-idx="${idx}" ${hasStableKey ? '' : `disabled title="${noKeyTip}"`} /></td>
         <td>
           <div class="toolbar">
-            <button class="btn btn-sm" data-edit-row="${idx}">Edit</button>
-            <button class="btn btn-danger btn-sm" data-del-row="${idx}">Del</button>
+            <button class="btn btn-sm" data-edit-row="${idx}" ${hasStableKey ? '' : `disabled title="${noKeyTip}"`}>Edit</button>
+            <button class="btn btn-danger btn-sm" data-del-row="${idx}" ${hasStableKey ? '' : `disabled title="${noKeyTip}"`}>Del</button>
           </div>
         </td>
         ${cells}
@@ -942,6 +967,7 @@ async function viewTableBrowse(ws) {
 
   ws.innerHTML = `
     <div class="panel">
+      ${hasStableKey ? '' : `<div class="alert" style="margin:10px 12px 0">This table has no PRIMARY KEY or non-null UNIQUE key. Row Edit/Delete buttons are disabled to prevent modifying ambiguous rows; use the SQL Console instead.</div>`}
       <div class="panel-head">
         <form id="browse-filter-form" class="toolbar">
           <select id="bf-col"><option value="">-- Filter column --</option>${colOpts}</select>
@@ -965,7 +991,7 @@ async function viewTableBrowse(ws) {
         <table class="grid">
           <thead>
             <tr>
-              <th style="width:32px"><input type="checkbox" id="sel-all-rows" /></th>
+              <th style="width:32px"><input type="checkbox" id="sel-all-rows" ${hasStableKey ? '' : `disabled title="${noKeyTip}"`} /></th>
               <th style="width:110px">Actions</th>
               ${headCols}
             </tr>
@@ -1076,7 +1102,8 @@ async function viewTableBrowse(ws) {
   });
 
   $('btn-bulk-del').addEventListener('click', () => {
-    const keys = [...b.selected].map((idx) => extractRowKey(data.rows[idx], data.primaryKey, data.columns));
+    const keys = [...b.selected].map((idx) => extractRowKey(data.rows[idx], data.editableKeyColumns)).filter(Boolean);
+    if (keys.length === 0) return toast('Table has no PRIMARY KEY or non-null UNIQUE key', 'err');
     confirmAction('Delete Rows', `Delete ${keys.length} selected row(s) from "${state.table}"?`, 'Delete', async () => {
       await api('DELETE', `/api/databases/${encodeURIComponent(state.db)}/tables/${encodeURIComponent(state.table)}/rows`, {
         keys,
@@ -1091,7 +1118,8 @@ async function viewTableBrowse(ws) {
   ws.querySelectorAll('[data-del-row]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const row = data.rows[Number(btn.dataset.delRow)];
-      const key = extractRowKey(row, data.primaryKey, data.columns);
+      const key = extractRowKey(row, data.editableKeyColumns);
+      if (!key) return toast('Table has no PRIMARY KEY or non-null UNIQUE key', 'err');
       confirmAction('Delete Row', `Delete this row from "${state.table}"?`, 'Delete', async () => {
         await api('DELETE', `/api/databases/${encodeURIComponent(state.db)}/tables/${encodeURIComponent(state.table)}/rows`, {
           key,
@@ -1113,17 +1141,31 @@ async function viewTableBrowse(ws) {
 }
 
 function openEditRowModal(ws, data, row) {
-  const key = extractRowKey(row, data.primaryKey, data.columns);
+  const key = extractRowKey(row, data.editableKeyColumns);
+  if (!key) return toast('Table has no PRIMARY KEY or non-null UNIQUE key', 'err');
+
+  const originals = new Map();
   const fieldsHtml = data.columns
     .map((c) => {
       const val = row[c.name];
       const isNull = val === null || val === undefined;
+      const isBin = isBinaryCell(val);
+      const origStr = isNull ? '' : isBin ? val.hex : String(val);
+      originals.set(c.name, { isNull, isBin, origStr });
+
+      const useTextarea =
+        !isBin &&
+        (/(text|char|json)/i.test(c.type) || origStr.includes('\n') || origStr.includes('\r'));
+      const inputHtml = useTextarea
+        ? `<textarea rows="3" class="er-val mono" data-col="${escHtml(c.name)}" ${isNull ? 'disabled' : ''}>${escHtml(origStr)}</textarea>`
+        : `<input type="text" class="er-val mono" data-col="${escHtml(c.name)}" value="${escHtml(origStr)}" ${isBin ? 'placeholder="Hex bytes (e.g. ff00ab)"' : ''} ${isNull ? 'disabled' : ''} />`;
+
       return `<div class="field">
         <div class="toolbar" style="justify-content:space-between">
-          <span>${escHtml(c.name)} <span class="mono muted">(${escHtml(c.type)})</span></span>
+          <span>${escHtml(c.name)} <span class="mono muted">(${escHtml(c.type)}${isBin ? ', hex' : ''})</span></span>
           ${c.nullable ? `<label class="check-inline"><input type="checkbox" class="er-null" data-col="${escHtml(c.name)}" ${isNull ? 'checked' : ''} />NULL</label>` : ''}
         </div>
-        <input type="text" class="er-val mono" data-col="${escHtml(c.name)}" value="${isNull ? '' : escHtml(val)}" ${isNull ? 'disabled' : ''} />
+        ${inputHtml}
       </div>`;
     })
     .join('');
@@ -1139,9 +1181,29 @@ function openEditRowModal(ws, data, row) {
         onClick: async (btn) => {
           const values = {};
           for (const c of data.columns) {
+            const orig = originals.get(c.name);
             const nullCb = $('modal-body').querySelector(`.er-null[data-col="${CSS.escape(c.name)}"]`);
             const inp = $('modal-body').querySelector(`.er-val[data-col="${CSS.escape(c.name)}"]`);
-            values[c.name] = nullCb && nullCb.checked ? null : inp.value;
+            const nowNull = Boolean(nullCb && nullCb.checked);
+            if (nowNull) {
+              if (!orig.isNull) values[c.name] = null;
+              continue;
+            }
+            const curVal = inp.value;
+            if (!orig.isNull && curVal === orig.origStr) {
+              continue; // unchanged — preserve exact DB value (multiline, binary, etc.)
+            }
+            if (orig.isBin || /blob|binary/i.test(c.type)) {
+              const cleaned = curVal.trim().replace(/^0x/i, '');
+              values[c.name] = { __blooddb_binary: true, hex: cleaned };
+            } else {
+              values[c.name] = curVal;
+            }
+          }
+          if (Object.keys(values).length === 0) {
+            toast('No changes to save');
+            closeModal();
+            return;
           }
           btn.disabled = true;
           try {
@@ -1281,11 +1343,17 @@ async function viewTableStructure(ws) {
   ws.querySelectorAll('[data-mod-col]').forEach((b) => {
     b.addEventListener('click', () => {
       const col = struct.columns.find((c) => c.name === b.dataset.modCol);
+      const isAutoInc = Boolean(col.extra && col.extra.toLowerCase().includes('auto_increment'));
+      const curDef = col.defaultValue === null || col.defaultValue === undefined ? '' : String(col.defaultValue);
       openModal(
         `Modify Column ${col.name}`,
         `<div class="form-stack">
           <label class="field"><span>Type</span><input id="mc-type" type="text" value="${escHtml(col.type)}" required /></label>
-          <label class="check-inline"><input id="mc-null" type="checkbox" ${col.nullable ? 'checked' : ''} />Nullable</label>
+          <label class="field"><span>Default (optional)</span><input id="mc-def" type="text" value="${escHtml(curDef)}" placeholder="Leave blank for none" /></label>
+          <div class="toolbar">
+            <label class="check-inline"><input id="mc-null" type="checkbox" ${col.nullable ? 'checked' : ''} />Nullable</label>
+            <label class="check-inline"><input id="mc-ai" type="checkbox" ${isAutoInc ? 'checked' : ''} />AUTO_INCREMENT</label>
+          </div>
         </div>`,
         [
           { label: 'Cancel', className: 'btn', onClick: closeModal },
@@ -1296,7 +1364,12 @@ async function viewTableStructure(ws) {
               await api(
                 'PUT',
                 `/api/databases/${encodeURIComponent(state.db)}/tables/${encodeURIComponent(state.table)}/columns/${encodeURIComponent(col.name)}`,
-                { type: $('mc-type').value.trim(), nullable: $('mc-null').checked },
+                {
+                  type: $('mc-type').value.trim(),
+                  nullable: $('mc-null').checked,
+                  autoIncrement: $('mc-ai').checked,
+                  defaultValue: $('mc-def').value.trim(),
+                },
               );
               toast(`Column "${col.name}" modified`);
               closeModal();

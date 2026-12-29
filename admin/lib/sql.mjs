@@ -228,6 +228,8 @@ export function buildCreateTableSql(tableName, cols, indexes) {
 export function formatCsv(columns, rows) {
   const escape = (v) => {
     if (v === null || v === undefined) return '';
+    if (Buffer.isBuffer(v)) return `0x${v.toString('hex')}`;
+    if (typeof v === 'object' && v.__blooddb_binary) return `0x${v.hex}`;
     const s = String(v);
     if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
       return '"' + s.replace(/"/g, '""') + '"';
@@ -241,14 +243,110 @@ export function formatCsv(columns, rows) {
   return lines.join('\r\n') + '\r\n';
 }
 
-export function formatTableSqlExport(tableName, cols, indexes, rows) {
+export function stripLeadingSqlComments(stmt) {
+  let s = String(stmt || '');
+  while (true) {
+    s = s.trimStart();
+    if (s.startsWith('--')) {
+      const nl = s.indexOf('\n');
+      s = nl === -1 ? '' : s.slice(nl + 1);
+    } else if (s.startsWith('#')) {
+      const nl = s.indexOf('\n');
+      s = nl === -1 ? '' : s.slice(nl + 1);
+    } else if (s.startsWith('/*')) {
+      const end = s.indexOf('*/');
+      s = end === -1 ? '' : s.slice(end + 2);
+    } else {
+      break;
+    }
+  }
+  return s;
+}
+
+function leadingKeywords(stmt) {
+  const clean = stripLeadingSqlComments(stmt);
+  const m = clean.match(/^([A-Za-z_]+)(?:\s+([A-Za-z_]+))?/);
+  if (!m) return { first: '', second: '' };
+  return { first: m[1].toUpperCase(), second: (m[2] || '').toUpperCase() };
+}
+
+const NON_TX_KEYWORDS = new Set([
+  'CREATE',
+  'DROP',
+  'ALTER',
+  'TRUNCATE',
+  'RENAME',
+  'BACKUP',
+  'CHECKPOINT',
+  'USE',
+  'FLUSH',
+  'LOCK',
+  'UNLOCK',
+  'BEGIN',
+  'COMMIT',
+  'ROLLBACK',
+  'SAVEPOINT',
+  'RELEASE',
+  'XA',
+]);
+
+/**
+ * Preflight check for transactional SQL console batches.
+ * BloodDB applies DDL outside transactions, and explicit transaction control
+ * statements can end or replace the wrapper transaction.
+ */
+export function assertTransactionalBatchSafe(stmts) {
+  for (let i = 0; i < stmts.length; i++) {
+    const { first, second } = leadingKeywords(stmts[i]);
+    if (
+      NON_TX_KEYWORDS.has(first) ||
+      (first === 'START' && second === 'TRANSACTION') ||
+      (first === 'SET' && second === 'GLOBAL')
+    ) {
+      throw Object.assign(
+        new Error(
+          `Statement #${i + 1} (${first}${second ? ' ' + second : ''}) cannot be wrapped in a rollback transaction; uncheck "Wrap in transaction" to run DDL or explicit transaction control.`,
+        ),
+        { statusCode: 400 },
+      );
+    }
+  }
+}
+
+/**
+ * Preflight check for database-scoped SQL imports so a dump cannot silently
+ * switch to another database (e.g., its original source database).
+ */
+export function assertScopedImportSafe(stmts) {
+  for (let i = 0; i < stmts.length; i++) {
+    const { first, second } = leadingKeywords(stmts[i]);
+    if (
+      first === 'USE' ||
+      ((first === 'CREATE' || first === 'DROP' || first === 'ALTER') &&
+        (second === 'DATABASE' || second === 'SCHEMA'))
+    ) {
+      throw Object.assign(
+        new Error(
+          `Statement #${i + 1} (${first}${second ? ' ' + second : ''}) changes or targets a database outside the selected destination. Remove database-level statements or re-export as a portable dump.`,
+        ),
+        { statusCode: 400 },
+      );
+    }
+  }
+}
+
+export function formatTableSqlExport(tableName, cols, indexes, rows, opts = {}) {
+  const ddl = opts.createTableSql || buildCreateTableSql(tableName, cols, indexes);
   const lines = [
     `-- BloodDB SQL Dump for table ${tableName}`,
     `-- Generated ${new Date().toISOString()}`,
-    '',
-    buildCreateTableSql(tableName, cols, indexes),
-    '',
   ];
+  if (!opts.createTableSql) {
+    lines.push(
+      '-- Note: Schema reconstructed from information_schema (defaults, generated expressions, foreign keys, and FULLTEXT index kinds may not be represented if the server omits them).',
+    );
+  }
+  lines.push('', ddl, '');
   const colNames = cols.map((c) => c.name);
   const colList = colNames.map(quoteIdent).join(', ');
   for (const row of rows) {

@@ -7,6 +7,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { SessionManager } from './lib/db.mjs';
 import {
+  assertScopedImportSafe,
+  assertTransactionalBatchSafe,
   assertValidBackupName,
   assertValidColType,
   assertValidIdent,
@@ -52,13 +54,20 @@ function parseCookies(header) {
   return out;
 }
 
-function isSecureRequest(req) {
-  return Boolean(req.socket?.encrypted) || String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
+function isLoopbackHost(host) {
+  const h = String(host || '').trim().toLowerCase();
+  return h === '127.0.0.1' || h === '::1' || h === 'localhost';
 }
 
-function buildSessionCookie(req, value, maxAge = null) {
+function isSecureRequest(req, trustProxy = false) {
+  if (req.socket?.encrypted) return true;
+  if (trustProxy && String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https') return true;
+  return false;
+}
+
+function buildSessionCookie(req, value, maxAge = null, trustProxy = false) {
   const parts = [`${COOKIE_NAME}=${encodeURIComponent(value)}`, 'HttpOnly', 'SameSite=Strict', 'Path=/'];
-  if (isSecureRequest(req)) parts.push('Secure');
+  if (isSecureRequest(req, trustProxy)) parts.push('Secure');
   if (maxAge !== null) parts.push(`Max-Age=${maxAge}`);
   return parts.join('; ');
 }
@@ -212,9 +221,38 @@ async function fetchTableStructure(conn, dbName, tableName) {
   return { columns, indexes, primaryKey };
 }
 
+async function tryFetchShowCreateTable(conn, tableName) {
+  try {
+    const [rows] = await conn.query(`SHOW CREATE TABLE ${quoteIdent(tableName)}`);
+    if (Array.isArray(rows) && rows[0]) {
+      const ddl = rows[0]['Create Table'] || rows[0]['CREATE TABLE'];
+      if (typeof ddl === 'string' && ddl.trim().length > 0) {
+        return ddl.trim().endsWith(';') ? ddl.trim() : `${ddl.trim()};`;
+      }
+    }
+  } catch {
+    // Older BloodDB builds without SHOW CREATE TABLE fall back to information_schema
+  }
+  return null;
+}
+
 function normalizeRowValue(v) {
   if (v === null || v === undefined) return null;
-  if (Buffer.isBuffer(v)) return v.toString('utf8');
+  if (Buffer.isBuffer(v)) {
+    return { __blooddb_binary: true, hex: v.toString('hex'), length: v.length };
+  }
+  return v;
+}
+
+function decodeApiValue(v) {
+  if (v === undefined || v === null) return null;
+  if (typeof v === 'object' && v.__blooddb_binary === true) {
+    const hex = String(v.hex ?? '').trim();
+    if (!/^[0-9a-fA-F]*$/.test(hex) || hex.length % 2 !== 0) {
+      throw Object.assign(new Error('Invalid binary hex value'), { statusCode: 400 });
+    }
+    return Buffer.from(hex, 'hex');
+  }
   return v;
 }
 
@@ -239,26 +277,48 @@ function parseManifest(text) {
   return out;
 }
 
-function buildWhereFromKey(keyObj, validCols) {
+function getStableKeyColumns(struct) {
+  if (struct.primaryKey && struct.primaryKey.length > 0) {
+    return struct.primaryKey;
+  }
+  const colMap = new Map(struct.columns.map((c) => [c.name, c]));
+  for (const idx of struct.indexes || []) {
+    if (idx.unique && idx.columns.length > 0 && idx.columns.every((cn) => colMap.get(cn) && !colMap.get(cn).nullable)) {
+      return idx.columns;
+    }
+  }
+  return null;
+}
+
+function buildWhereFromKey(keyObj, struct) {
+  const stableCols = getStableKeyColumns(struct);
+  if (!stableCols) {
+    throw Object.assign(
+      new Error(
+        'Row editing and deletion require a PRIMARY KEY or non-null UNIQUE key on this table; use the SQL Console for keyless tables.',
+      ),
+      { statusCode: 400 },
+    );
+  }
   if (!keyObj || typeof keyObj !== 'object') {
     throw Object.assign(new Error('Row key is required'), { statusCode: 400 });
   }
-  const entries = Object.entries(keyObj);
-  if (entries.length === 0) {
-    throw Object.assign(new Error('Row key cannot be empty'), { statusCode: 400 });
+  const keyNames = Object.keys(keyObj);
+  if (keyNames.length !== stableCols.length || !stableCols.every((c) => Object.prototype.hasOwnProperty.call(keyObj, c))) {
+    throw Object.assign(
+      new Error(`Row key must specify exact key columns: ${stableCols.join(', ')}`),
+      { statusCode: 400 },
+    );
   }
   const clauses = [];
   const params = [];
-  for (const [k, v] of entries) {
-    if (!validCols.has(k)) {
-      throw Object.assign(new Error(`Unknown key column: "${k}"`), { statusCode: 400 });
+  for (const col of stableCols) {
+    const val = decodeApiValue(keyObj[col]);
+    if (val === null || val === undefined) {
+      throw Object.assign(new Error(`Key column "${col}" cannot be NULL`), { statusCode: 400 });
     }
-    if (v === null || v === undefined) {
-      clauses.push(`${quoteIdent(k)} IS NULL`);
-    } else {
-      clauses.push(`${quoteIdent(k)} = ?`);
-      params.push(v);
-    }
+    clauses.push(`${quoteIdent(col)} = ?`);
+    params.push(val);
   }
   return { sql: clauses.join(' AND '), params };
 }
@@ -271,6 +331,10 @@ export function createAdminServer(options = {}) {
     options.allowCustomHost !== undefined
       ? Boolean(options.allowCustomHost)
       : process.env.ADMIN_ALLOW_CUSTOM_HOST === '1';
+  const trustProxy =
+    options.trustProxy !== undefined
+      ? Boolean(options.trustProxy)
+      : process.env.ADMIN_TRUST_PROXY === '1';
   const loginMaxFailures = Number(options.loginMaxFailures ?? 15);
   const loginWindowMs = Number(options.loginWindowMs ?? 60_000);
   const backupRoot = path.resolve(
@@ -367,7 +431,7 @@ export function createAdminServer(options = {}) {
         throw err;
       }
       loginFailures.delete(clientIp);
-      const cookie = buildSessionCookie(req, session.token);
+      const cookie = buildSessionCookie(req, session.token, null, trustProxy);
       return sendJson(
         res,
         200,
@@ -391,7 +455,7 @@ export function createAdminServer(options = {}) {
         res,
         200,
         { ok: true },
-        { 'Set-Cookie': buildSessionCookie(req, '', 0) },
+        { 'Set-Cookie': buildSessionCookie(req, '', 0, trustProxy) },
       );
     }
 
@@ -457,6 +521,9 @@ export function createAdminServer(options = {}) {
     }
 
     if (method === 'GET' && pathname === '/api/ops/backups') {
+      if (session.host !== defaultDbHost || session.port !== defaultDbPort) {
+        return sendJson(res, 403, { error: 'Local backup directory is only accessible for the configured BloodDB target' });
+      }
       const backups = [];
       if (fs.existsSync(backupRoot)) {
         const entries = fs.readdirSync(backupRoot, { withFileTypes: true });
@@ -482,6 +549,9 @@ export function createAdminServer(options = {}) {
     }
 
     if (method === 'POST' && pathname === '/api/ops/backup') {
+      if (session.host !== defaultDbHost || session.port !== defaultDbPort) {
+        return sendJson(res, 403, { error: 'Local backup creation is only accessible for the configured BloodDB target' });
+      }
       const body = await readJsonBody(req, 64 * 1024);
       const rawName = body.name || `backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
       const name = assertValidBackupName(rawName);
@@ -554,22 +624,25 @@ export function createAdminServer(options = {}) {
     const dbExportMatch = pathname.match(/^\/api\/databases\/([^/]+)\/export$/);
     if (dbExportMatch && method === 'GET') {
       const dbName = assertValidIdent(decodeSeg(dbExportMatch[1]), 'database name');
+      const includeUse = url.searchParams.get('includeUse') === '1';
       return await sessions.withConnection(session, dbName, async (conn) => {
         const [trows] = await conn.query('SHOW TABLES');
         const tblKey = trows.length > 0 ? Object.keys(trows[0])[0] : null;
         const chunks = [
-          `-- BloodDB Database Dump: ${dbName}`,
+          `-- BloodDB Portable Database Dump: ${dbName}`,
           `-- Generated ${new Date().toISOString()}`,
-          `CREATE DATABASE IF NOT EXISTS ${quoteIdent(dbName)};`,
-          `USE ${quoteIdent(dbName)};`,
-          '',
         ];
+        if (includeUse) {
+          chunks.push(`CREATE DATABASE IF NOT EXISTS ${quoteIdent(dbName)};`, `USE ${quoteIdent(dbName)};`);
+        }
+        chunks.push('');
         if (tblKey) {
           for (const tr of trows) {
             const tname = String(tr[tblKey]);
             const struct = await fetchTableStructure(conn, dbName, tname);
-            const [rows] = await conn.query(`SELECT * FROM ${quoteIdent(tname)}`);
-            chunks.push(formatTableSqlExport(tname, struct.columns, struct.indexes, serializeRows(rows)));
+            const createTableSql = await tryFetchShowCreateTable(conn, tname);
+            const [rawRows] = await conn.query(`SELECT * FROM ${quoteIdent(tname)}`);
+            chunks.push(formatTableSqlExport(tname, struct.columns, struct.indexes, rawRows, { createTableSql }));
           }
         }
         return sendTextDownload(res, `${dbName}.sql`, 'application/sql; charset=utf-8', chunks.join('\n'));
@@ -586,7 +659,10 @@ export function createAdminServer(options = {}) {
       if (stmts.length === 0) {
         return sendJson(res, 400, { error: 'No SQL statements found in import script' });
       }
-      return await sessions.withConnection(session, dbName, async (conn) => {
+      if (!body.allowDbSwitch) {
+        assertScopedImportSafe(stmts);
+      }
+      return await sessions.withIsolatedConnection(session, dbName, async (conn) => {
         const results = [];
         let succeeded = 0;
         let failed = 0;
@@ -732,9 +808,24 @@ export function createAdminServer(options = {}) {
       const tableName = assertValidIdent(decodeSeg(tblColItemMatch[2]), 'table name');
       const colName = assertValidIdent(decodeSeg(tblColItemMatch[3]), 'column name');
       const body = await readJsonBody(req, 64 * 1024);
-      const colDef = buildColDefSql({ ...body, name: colName });
-      const sql = `ALTER TABLE ${quoteIdent(tableName)} MODIFY COLUMN ${colDef}`;
       return await sessions.withConnection(session, dbName, async (conn) => {
+        const struct = await fetchTableStructure(conn, dbName, tableName);
+        const existing = struct.columns.find((c) => c.name === colName);
+        if (!existing) {
+          return sendJson(res, 404, { error: `Column "${colName}" not found on "${tableName}"` });
+        }
+        const merged = {
+          name: colName,
+          type: body.type !== undefined ? body.type : existing.type,
+          nullable: body.nullable !== undefined ? Boolean(body.nullable) : existing.nullable,
+          autoIncrement:
+            body.autoIncrement !== undefined
+              ? Boolean(body.autoIncrement)
+              : existing.extra.toLowerCase().includes('auto_increment'),
+          defaultValue: body.defaultValue !== undefined ? body.defaultValue : existing.defaultValue,
+        };
+        const colDef = buildColDefSql(merged);
+        const sql = `ALTER TABLE ${quoteIdent(tableName)} MODIFY COLUMN ${colDef}`;
         await conn.query(sql);
         return sendJson(res, 200, { ok: true, sql });
       });
@@ -834,25 +925,25 @@ export function createAdminServer(options = {}) {
       return await sessions.withConnection(session, dbName, async (conn) => {
         const struct = await fetchTableStructure(conn, dbName, tableName);
         const [rawRows] = await conn.query(`SELECT * FROM ${quoteIdent(tableName)}`);
-        const rows = serializeRows(rawRows);
         const colNames = struct.columns.map((c) => c.name);
         if (fmt === 'csv') {
-          return sendTextDownload(res, `${tableName}.csv`, 'text/csv; charset=utf-8', formatCsv(colNames, rows));
+          return sendTextDownload(res, `${tableName}.csv`, 'text/csv; charset=utf-8', formatCsv(colNames, rawRows));
         }
         if (fmt === 'json') {
           return sendTextDownload(
             res,
             `${tableName}.json`,
             'application/json; charset=utf-8',
-            JSON.stringify(rows, null, 2) + '\n',
+            JSON.stringify(serializeRows(rawRows), null, 2) + '\n',
           );
         }
         if (fmt === 'sql') {
+          const createTableSql = await tryFetchShowCreateTable(conn, tableName);
           return sendTextDownload(
             res,
             `${tableName}.sql`,
             'application/sql; charset=utf-8',
-            formatTableSqlExport(tableName, struct.columns, struct.indexes, rows),
+            formatTableSqlExport(tableName, struct.columns, struct.indexes, rawRows, { createTableSql }),
           );
         }
         return sendJson(res, 400, { error: `Unsupported export format: "${fmt}"` });
@@ -926,6 +1017,7 @@ export function createAdminServer(options = {}) {
             durationMs,
             columns: struct.columns,
             primaryKey: struct.primaryKey,
+            editableKeyColumns: getStableKeyColumns(struct),
             rows: serializeRows(rawRows),
           });
         });
@@ -949,7 +1041,7 @@ export function createAdminServer(options = {}) {
             }
             cols.push(quoteIdent(k));
             placeholders.push('?');
-            params.push(v === undefined ? null : v);
+            params.push(decodeApiValue(v));
           }
           if (cols.length === 0) {
             return sendJson(res, 400, { error: 'At least one column value is required' });
@@ -975,7 +1067,7 @@ export function createAdminServer(options = {}) {
         return await sessions.withConnection(session, dbName, async (conn) => {
           const struct = await fetchTableStructure(conn, dbName, tableName);
           const validCols = new Set(struct.columns.map((c) => c.name));
-          const where = buildWhereFromKey(key, validCols);
+          const where = buildWhereFromKey(key, struct);
           const setClauses = [];
           const setParams = [];
           for (const [k, v] of Object.entries(values)) {
@@ -983,11 +1075,10 @@ export function createAdminServer(options = {}) {
               return sendJson(res, 400, { error: `Unknown column: "${k}"` });
             }
             setClauses.push(`${quoteIdent(k)} = ?`);
-            setParams.push(v === undefined ? null : v);
+            setParams.push(decodeApiValue(v));
           }
-          const limitSql = struct.primaryKey.length === 0 ? ' LIMIT 1' : '';
           const [resInfo] = await conn.query(
-            `UPDATE ${quoteIdent(tableName)} SET ${setClauses.join(', ')} WHERE ${where.sql}${limitSql}`,
+            `UPDATE ${quoteIdent(tableName)} SET ${setClauses.join(', ')} WHERE ${where.sql}`,
             [...setParams, ...where.params],
           );
           return sendJson(res, 200, { ok: true, affectedRows: resInfo.affectedRows ?? 0 });
@@ -1002,15 +1093,13 @@ export function createAdminServer(options = {}) {
         }
         return await sessions.withConnection(session, dbName, async (conn) => {
           const struct = await fetchTableStructure(conn, dbName, tableName);
-          const validCols = new Set(struct.columns.map((c) => c.name));
-          const limitSql = struct.primaryKey.length === 0 ? ' LIMIT 1' : '';
           let totalDeleted = 0;
           await conn.query('BEGIN');
           try {
             for (const k of keys) {
-              const where = buildWhereFromKey(k, validCols);
+              const where = buildWhereFromKey(k, struct);
               const [resInfo] = await conn.query(
-                `DELETE FROM ${quoteIdent(tableName)} WHERE ${where.sql}${limitSql}`,
+                `DELETE FROM ${quoteIdent(tableName)} WHERE ${where.sql}`,
                 where.params,
               );
               totalDeleted += resInfo.affectedRows ?? 0;
@@ -1035,7 +1124,10 @@ export function createAdminServer(options = {}) {
       if (stmts.length === 0) {
         return sendJson(res, 400, { error: 'SQL query is empty' });
       }
-      return await sessions.withConnection(session, dbName, async (conn) => {
+      if (wrapTx) {
+        assertTransactionalBatchSafe(stmts);
+      }
+      return await sessions.withIsolatedConnection(session, dbName, async (conn) => {
         const results = [];
         const tTotal = performance.now();
         if (wrapTx) await conn.query('BEGIN');
@@ -1142,8 +1234,13 @@ export function createAdminServer(options = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     try {
+      let url;
+      try {
+        url = new URL(req.url || '/', 'http://localhost');
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid request URL' });
+      }
       if (url.pathname.startsWith('/api/')) {
         await handleApi(req, res, url);
       } else {
@@ -1174,7 +1271,17 @@ export function createAdminServer(options = {}) {
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const host = process.env.ADMIN_HOST || '127.0.0.1';
   const port = Number(process.env.ADMIN_PORT || 8088);
-  const server = createAdminServer();
+  const allowInsecureHttp = process.env.ADMIN_ALLOW_INSECURE_HTTP === '1';
+  const trustProxy = process.env.ADMIN_TRUST_PROXY === '1';
+  if (!isLoopbackHost(host) && !allowInsecureHttp && !trustProxy) {
+    console.error(
+      `Refusing to bind plaintext HTTP admin panel on non-loopback host "${host}". ` +
+        'Expose BloodDB Admin behind an HTTPS reverse proxy (ADMIN_TRUST_PROXY=1), SSH tunnel on 127.0.0.1, ' +
+        'or explicitly opt in with ADMIN_ALLOW_INSECURE_HTTP=1.',
+    );
+    process.exit(1);
+  }
+  const server = createAdminServer({ trustProxy });
   server.listen(port, host, () => {
     console.log(`BloodDB Admin Panel listening on http://${host}:${port}`);
   });
