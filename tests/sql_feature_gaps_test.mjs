@@ -345,6 +345,44 @@ async function run() {
       srv2.proc.kill('SIGKILL');
     }
 
+    // 9. cross-session rename + commit: WAL encodes the live table name, so
+    // crash recovery without a checkpoint preserves the committed row
+    fs.rmSync(DATA_DIR, { recursive: true, force: true });
+    const srvW = await startServer();
+    const poolW = mysql.createPool({
+      host: '127.0.0.1', port: PORT, user: TEST_USER, password: TEST_PASSWORD,
+      database: 'feat', connectionLimit: 2,
+    });
+    await poolW.query('CREATE TABLE wr (id INT PRIMARY KEY, v INT)');
+    const wa = await poolW.getConnection();
+    const wb = await poolW.getConnection();
+    await wa.query('BEGIN');
+    await wa.query('INSERT INTO wr VALUES (1, 11)');
+    await wb.query('RENAME TABLE wr TO wr2');
+    await wa.query('COMMIT');
+    // a second insert under the new name must not collide with the buffered one
+    await wb.query('INSERT INTO wr2 VALUES (2, 22)');
+    wa.release();
+    wb.release();
+    await poolW.end();
+    srvW.proc.kill('SIGKILL');
+    await new Promise((r) => setTimeout(r, 300));
+    const srvW2 = await startServer();
+    const poolW2 = mysql.createPool({
+      host: '127.0.0.1', port: PORT, user: TEST_USER, password: TEST_PASSWORD,
+      database: 'feat', connectionLimit: 2,
+    });
+    try {
+      const [wrows] = await poolW2.query('SELECT COUNT(*) c, SUM(v) s FROM wr2');
+      assert.equal(Number(wrows[0].c), 2);
+      assert.equal(Number(wrows[0].s), 33);
+      ok('cross-session rename commit survives crash recovery (WAL live names)');
+    } finally {
+      await poolW2.end();
+      srvW2.proc.kill('SIGKILL');
+    }
+    srvW.proc.kill('SIGKILL');
+
     console.log(`ALL PASS (${passed} groups)`);
   } finally {
     srv.proc.kill('SIGKILL');
