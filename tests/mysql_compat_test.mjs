@@ -387,6 +387,17 @@ const [cv] = await conn.query('SELECT lat_gen, bin_gen, LENGTH(bin_gen) AS bl FR
 chk('convert using binary evaluates to bytes', cv.length === 1 && cv[0].lat_gen === 'abc' && Number(cv[0].bl) === 3, cv);
 const [dc] = await conn.query("SELECT CONVERT(txt USING latin1) AS l, CONVERT(txt USING binary) IS NOT NULL AS b FROM conv_t");
 chk('direct convert using evaluates', dc.length === 1 && dc[0].l === 'abc', dc);
+// nonbinary conversion of bytes yields text; overflow propagates
+// a blob converted USING a nonbinary charset becomes character data: it must
+// compare equal to the same text (blob values never compare equal to text)
+const [nb] = await conn.query("SELECT CONVERT(CONVERT('997' USING binary) USING utf8mb4) = '997' AS eq, CONVERT('997' USING binary) = '997' AS beq");
+chk('nonbinary convert of bytes yields comparable text', nb.length === 1 && Number(nb[0].eq) === 1, nb);
+let oerr = null;
+try {
+  await conn.query('SELECT CONVERT(9000000000000000.00 * 9000000000000000.00 USING binary) AS b');
+} catch (e) { oerr = e; }
+chk('convert using propagates arithmetic overflow 1690', oerr !== null && oerr.errno === 1690, oerr);
+
 
 const [crow] = await conn.query("INSERT INTO coll_t (bin_txt, plain_txt, code) VALUES ('a','b','xy9'), ('c','d','ab12')");
 const [gcheck] = await conn.query("SELECT conv_gen, cast_gen FROM coll_t ORDER BY id");
