@@ -218,7 +218,7 @@ chk('guarded create with bad index name still rejected for new table', badNew);
 // CAST renders INT not SIGNED in check clauses
 await conn.query('CREATE TABLE castchk (id INT, CONSTRAINT cc CHECK (CAST(id AS INT) > 0))');
 let [ccl] = await conn.query("SELECT CHECK_CLAUSE FROM information_schema.check_constraints WHERE TABLE_NAME='castchk'");
-chk('cast renders INT', ccl.length === 1 && ccl[0].CHECK_CLAUSE.includes('CAST(') && ccl[0].CHECK_CLAUSE.includes('INT') && !ccl[0].CHECK_CLAUSE.includes('SIGNED'));
+chk('cast renders int', ccl.length === 1 && ccl[0].CHECK_CLAUSE.includes('cast(') && ccl[0].CHECK_CLAUSE.includes(' int') && !ccl[0].CHECK_CLAUSE.toLowerCase().includes('signed'));
 
 // ── review round 3: PRIMARY name rejection, fulltext drop, malformed contains ──
 let primaryRejected = false;
@@ -258,12 +258,12 @@ chk('refcons unique target named', fkc && fkc.UNIQUE_CONSTRAINT_NAME === 'uq_cod
 chk('refcons delete rule', fkp && fkp.DELETE_RULE === 'CASCADE');
 await conn.query('CREATE TABLE chk2_t (id INT, v DECIMAL, w ENUM(\'a\',\'b\'), CONSTRAINT chk_pos CHECK (CASE WHEN v > 0 THEN CAST(v AS DECIMAL(10,2)) > 0 ELSE 1=1 END))');
 let [cc2] = await conn.query("SELECT CHECK_CLAUSE FROM information_schema.check_constraints WHERE TABLE_NAME='chk2_t'");
-chk('check clause renders case+cast', cc2.length === 1 && cc2[0].CHECK_CLAUSE.includes('CASE') && cc2[0].CHECK_CLAUSE.includes('CAST(') && cc2[0].CHECK_CLAUSE.includes('END'));
+chk('check clause renders case+cast', cc2.length === 1 && cc2[0].CHECK_CLAUSE.includes('case') && cc2[0].CHECK_CLAUSE.includes('cast(') && cc2[0].CHECK_CLAUSE.includes('end'));
 let [colmeta] = await conn.query("SELECT DATA_TYPE, COLUMN_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE FROM information_schema.columns WHERE TABLE_NAME='chk2_t' AND COLUMN_NAME='v'");
 chk('bare decimal defaults', colmeta.length === 1 && String(colmeta[0].NUMERIC_PRECISION) === '10' && String(colmeta[0].NUMERIC_SCALE) === '0');
 await conn.query("CREATE TABLE enumq_t (id INT, st ENUM('don''t','it\\'s','UP'))");
 let [eq] = await conn.query("SELECT COLUMN_TYPE FROM information_schema.columns WHERE TABLE_NAME='enumq_t' AND COLUMN_NAME='st'");
-chk('enum quoted values survive lowercase', eq.length === 1 && eq[0].COLUMN_TYPE.includes("'don't'") && eq[0].COLUMN_TYPE.includes("'UP'") && eq[0].COLUMN_TYPE.startsWith('enum('));
+chk('enum quoted values survive lowercase', eq.length === 1 && eq[0].COLUMN_TYPE.includes("'don''t'") && eq[0].COLUMN_TYPE.includes("'it''s'") && eq[0].COLUMN_TYPE.includes("'UP'") && eq[0].COLUMN_TYPE.startsWith('enum('));
 
 // ── json robustness review round ──
 [r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '{draft}') s`);
@@ -297,6 +297,89 @@ chk('show tables like exact', likeExact.length === 1);
 chk('show tables like wildcard', likeWild.length === 2);
 const names = likeWild.map(row => Object.values(row)[0]).sort();
 chk('show tables wildcard names', names[0] === 'alpha_one' && names[1] === 'alpha_two');
+
+
+// ── information_schema MariaDB 10.6 formatting parity ──
+await conn.query(`CREATE TABLE fmt_t (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  bi BIGINT NOT NULL DEFAULT 0,
+  bu BIGINT UNSIGNED NULL,
+  ti TINYINT NULL,
+  si SMALLINT NULL,
+  vc VARCHAR(40) NOT NULL DEFAULT 'xy',
+  qty DECIMAL(10,6) NOT NULL DEFAULT 0.000000,
+  price DECIMAL(10,2) NOT NULL DEFAULT '5.5',
+  txt TEXT NULL,
+  js JSON NULL,
+  en ENUM('a','x''y') NOT NULL DEFAULT 'a',
+  st SET('p','qr') NULL,
+  ca DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  ua DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  gen_v VARCHAR(40) GENERATED ALWAYS AS (UPPER(vc)) VIRTUAL,
+  gen_s INT GENERATED ALWAYS AS (CHAR_LENGTH(vc)) STORED,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_fmt_vc (vc),
+  KEY ix_fmt_bi (bi)
+)`);
+const [fmtcols] = await conn.query("SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, COLUMN_DEFAULT, EXTRA, COLLATION_NAME, CHARACTER_MAXIMUM_LENGTH cml, NUMERIC_PRECISION np, NUMERIC_SCALE ns, GENERATION_EXPRESSION ge, COLUMN_KEY ck FROM information_schema.columns WHERE TABLE_NAME='fmt_t'");
+const fc = {}; for (const r of fmtcols) fc[r.COLUMN_NAME] = r;
+chk('fmt int unsigned width', fc.id.COLUMN_TYPE === 'int(10) unsigned' && fc.id.DATA_TYPE === 'int');
+chk('fmt bigint width signed', fc.bi.COLUMN_TYPE === 'bigint(20)' && String(fc.bi.np) === '19' && String(fc.bi.ns) === '0');
+chk('fmt bigint unsigned precision 20', String(fc.bu.np) === '20' && fc.bu.COLUMN_TYPE === 'bigint(20) unsigned');
+chk('fmt tinyint default width', fc.ti.COLUMN_TYPE === 'tinyint(4)');
+chk('fmt smallint width', fc.si.COLUMN_TYPE === 'smallint(6)');
+chk('fmt varchar width', fc.vc.COLUMN_TYPE === 'varchar(40)' && String(fc.vc.cml) === '40');
+chk('fmt numeric default bare', fc.qty.COLUMN_DEFAULT === '0.000000');
+chk('fmt decimal scale-applied default', fc.price.COLUMN_DEFAULT === '5.50');
+chk('fmt int default bare', fc.bi.COLUMN_DEFAULT === '0');
+chk('fmt string default quoted', fc.vc.COLUMN_DEFAULT === "'xy'");
+chk('fmt nullable implicit default NULL string', fc.txt.COLUMN_DEFAULT === 'NULL' && fc.ti.COLUMN_DEFAULT === 'NULL');
+chk('fmt not-null no default is sql null', fc.vc.COLUMN_DEFAULT !== null);
+chk('fmt auto_increment extra', fc.id.EXTRA === 'auto_increment');
+chk('fmt on update extra', fc.ua.EXTRA === 'on update current_timestamp()' && fc.ca.EXTRA === '');
+chk('fmt current_timestamp default', fc.ca.COLUMN_DEFAULT === 'current_timestamp()');
+chk('fmt virtual generated extra', fc.gen_v.EXTRA === 'VIRTUAL GENERATED');
+chk('fmt stored generated extra', fc.gen_s.EXTRA === 'STORED GENERATED');
+chk('fmt generation expr lowercase fn', fc.gen_v.ge === 'ucase(`vc`)');
+chk('fmt generation expr null for plain', fc.vc.ge === null);
+chk('fmt json as longtext', fc.js.DATA_TYPE === 'longtext' && fc.js.COLUMN_TYPE === 'longtext' && String(fc.js.cml) === '4294967295' && fc.js.COLLATION_NAME === 'utf8mb4_bin');
+chk('fmt text collation+len', fc.txt.COLLATION_NAME === 'utf8mb4_general_ci' && String(fc.txt.cml) === '65535');
+chk('fmt numeric no collation', fc.qty.COLLATION_NAME === null && fc.id.COLLATION_NAME === null);
+chk('fmt enum len+quotes', String(fc.en.cml) === '3' && fc.en.COLUMN_TYPE === "enum('a','x''y')");
+chk('fmt enum default quoted', fc.en.COLUMN_DEFAULT === "'a'");
+chk('fmt set len', String(fc.st.cml) === '4');
+chk('fmt column key pri', fc.id.ck === 'PRI');
+chk('fmt column key uni', fc.vc.ck === 'UNI');
+chk('fmt column key mul', fc.bi.ck === 'MUL');
+chk('fmt column key empty', fc.qty.ck === '');
+const [fmttabs] = await conn.query("SELECT TABLE_COLLATION FROM information_schema.tables WHERE TABLE_NAME='fmt_t'");
+chk('fmt table collation', fmttabs.length === 1 && fmttabs[0].TABLE_COLLATION === 'utf8mb4_general_ci');
+// json implicit checks + constraint naming
+const [fmtcc] = await conn.query("SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.check_constraints WHERE TABLE_NAME='fmt_t'");
+chk('json implicit check', fmtcc.length === 1 && fmtcc[0].CONSTRAINT_NAME === 'js' && fmtcc[0].CHECK_CLAUSE === 'json_valid(`js`)');
+const [fmttc] = await conn.query("SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM information_schema.table_constraints WHERE TABLE_NAME='fmt_t' AND CONSTRAINT_TYPE='CHECK'");
+chk('json implicit table constraint', fmttc.length === 1 && fmttc[0].CONSTRAINT_NAME === 'js');
+// named vs unnamed check numbering
+await conn.query('CREATE TABLE fmck_t (x INT, y INT, CONSTRAINT ckx CHECK (x > 0), CHECK (y > 0), CHECK (x < 99))');
+const [cc3] = await conn.query("SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.check_constraints WHERE TABLE_NAME='fmck_t' ORDER BY CONSTRAINT_NAME");
+const ccn = cc3.map(r => r.CONSTRAINT_NAME).sort();
+chk('check names declared+numbered', ccn.includes('ckx') && ccn.includes('CONSTRAINT_1') && ccn.includes('CONSTRAINT_2') && cc3.length === 3);
+const ccl3 = cc3.find(r => r.CONSTRAINT_NAME === 'CONSTRAINT_1');
+chk('check clause lowercase render', ccl3 && ccl3.CHECK_CLAUSE === '`y` > 0');
+// fk backing index auto-created, named after constraint
+await conn.query('CREATE TABLE fpar_t (id INT PRIMARY KEY)');
+await conn.query('CREATE TABLE fchi_t (id INT PRIMARY KEY, pid INT, CONSTRAINT fk_chi_par FOREIGN KEY (pid) REFERENCES fpar_t (id))');
+const [bst] = await conn.query("SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE FROM information_schema.statistics WHERE TABLE_NAME='fchi_t' AND INDEX_NAME='fk_chi_par'");
+chk('fk backing index auto-created', bst.length === 1 && bst[0].COLUMN_NAME === 'pid' && Number(bst[0].NON_UNIQUE) === 1);
+// backing index not duplicated when a covering index exists
+await conn.query('CREATE TABLE fchi2_t (id INT PRIMARY KEY, pid INT, KEY ix_cov (pid, id), CONSTRAINT fk_c2 FOREIGN KEY (pid) REFERENCES fpar_t (id))');
+const [bst2] = await conn.query("SELECT COUNT(*) c FROM information_schema.statistics WHERE TABLE_NAME='fchi2_t' AND INDEX_NAME='fk_c2'");
+chk('no duplicate backing index', Number(bst2[0].c) === 0);
+// alter add fk backing index
+await conn.query('CREATE TABLE fchi3_t (id INT PRIMARY KEY, pid INT)');
+await conn.query('ALTER TABLE fchi3_t ADD CONSTRAINT fk_c3 FOREIGN KEY (pid) REFERENCES fpar_t (id)');
+const [bst3] = await conn.query("SELECT COUNT(*) c FROM information_schema.statistics WHERE TABLE_NAME='fchi3_t' AND INDEX_NAME='fk_c3'");
+chk('alter add fk backing index', Number(bst3[0].c) === 1);
 
 console.log(`mysql-compat: ${pass} pass ${fail} fail`);
 await conn.end();
