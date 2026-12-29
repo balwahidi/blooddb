@@ -118,6 +118,36 @@ function assertEq(actual, expected, label) {
       await cA.query("COMMIT");
     });
 
+    // TRUNCATE after the snapshot must not hide pre-truncate rows in the pinned tx
+    await check("TRUNCATE after snapshot leaves pinned rows visible", async () => {
+      await cA.query("BEGIN");
+      const [[r0]] = await cA.query("SELECT qty FROM items WHERE sku = 'a1'");
+      const beforeQty = Number(r0.qty);
+      await cB.query("TRUNCATE TABLE items");
+      const [[r1]] = await cA.query("SELECT qty FROM items WHERE sku = 'a1'");
+      assertEq(Number(r1.qty), beforeQty, "pinned row survives concurrent TRUNCATE");
+      const [cntPre] = await cA.query("SELECT COUNT(*) AS c FROM items");
+      await cB.query("INSERT INTO items VALUES (9, 'z9', 90)");
+      const [cnt] = await cA.query("SELECT COUNT(*) AS c FROM items");
+      assertEq(Number(cnt[0].c), Number(cntPre[0].c), "pinned count stable across TRUNCATE+insert");
+      await cB.query("DELETE FROM items WHERE id = 9");
+      await cA.query("COMMIT");
+      const [post] = await cA.query("SELECT COUNT(*) AS c FROM items");
+      assertEq(Number(post[0].c), 0, "truncate real after tx ends");
+      await cB.query("INSERT INTO items VALUES (1, 'a1', 10), (2, 'b2', 20), (3, 'c3', 30)");
+    });
+
+    // ALTER TABLE after the snapshot must not corrupt pinned reads
+    await check("ALTER TABLE after snapshot leaves pinned reads intact", async () => {
+      await cA.query("BEGIN");
+      const [[r0]] = await cA.query("SELECT qty FROM items WHERE sku = 'b2'");
+      const preAlterQty = Number(r0.qty);
+      await cB.query("ALTER TABLE items ADD INDEX ix_q2 (qty)");
+      const [[r1]] = await cA.query("SELECT qty FROM items WHERE sku = 'b2'");
+      assertEq(Number(r1.qty), preAlterQty, "pinned row survives concurrent ALTER");
+      await cA.query("COMMIT");
+    });
+
     // Perf regression guard: in-tx indexed selects over a 1000-row table must not
     // clone-scan the table per statement (the pre-fix path was >300us/statement).
     await check("in-tx indexed point selects stay fast on 1000-row table", async () => {

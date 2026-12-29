@@ -792,7 +792,9 @@ pub fn execute_stmt(
                             return .Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot retention limit exceeded during TRUNCATE TABLE" }
                         }
                     }
+                    let trunc_ptid = t.page_table_id
                     t.truncate(mut eng.page_store)
+                    bump_idx_epoch(mut eng, trunc_ptid)
                     d.tables.insert(tbl_k, move t)
                     found = true
                 }
@@ -811,7 +813,9 @@ pub fn execute_stmt(
             let found = false
             if eng.dbs.remove(target_db) is .Some(d) {
                 if d.tables.remove(tbl_k) is .Some(t) {
+                    let cidx_ptid = t.page_table_id
                     add_index_to_table(mut t, eng.page_store, def.clone())
+                    bump_idx_epoch(mut eng, cidx_ptid)
                     d.tables.insert(tbl_k, move t)
                     found = true
                 }
@@ -1022,7 +1026,11 @@ pub fn execute_stmt(
                     if did_rename {
                         t.name = rename_raw.clone()
                     }
+                    let alter_ptid = t.page_table_id
                     d.tables.insert(rename_to.clone(), move t)
+                    // any ALTER invalidates live-index candidacy for snapshots pinned
+                    // before it (schema/index mutation), forcing the exact scan path
+                    bump_idx_epoch(mut eng, alter_ptid)
                     // keep foreign key references consistent: child tables pointing
                     // at the old parent name must follow the rename, otherwise their
                     // parent lookups silently skip and accept orphan rows
@@ -3218,7 +3226,7 @@ priv fn try_indexed_scan(
                                                     // is unchanged. Otherwise decline to the scan.
                                                     let pin_ep = vv[vi].metas[mi].idx_epoch
                                                     let live_ep = if eng.idx_epochs.lookup(t.page_table_id) is .Some(ep2) { ep2 } else { 0u64 }
-                                                    if pin_ep == live_ep && vv[vi].metas[mi].cols.len() == t.cols.len() {
+                                                    if pin_ep == live_ep && vv[vi].metas[mi].cols.len() == t.cols.len() && vv[vi].metas[mi].table_id == t.page_table_id {
                                                         pin_ok = true
                                                     }
                                                     break
