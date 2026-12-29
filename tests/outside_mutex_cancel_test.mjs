@@ -366,6 +366,40 @@ try {
     await lka.end();
     await cr.end();
 
+    // ── part 7: review round 3 regressions ──
+
+    // float equality against BIGINT must use row-comparison semantics: above
+    // 2^53 distinct integers round to the same double, so both rows match
+    const f7 = await mysql.createConnection(cfg());
+    await f7.query('CREATE TABLE bigf (id BIGINT PRIMARY KEY, v INT)');
+    await f7.query('INSERT INTO bigf VALUES (9007199254740992, 1), (9007199254740993, 2)');
+    // a decimal literal compares exactly — exactly one row matches
+    const [bf] = await f7.query('SELECT id FROM bigf WHERE id = 9007199254740992.0 ORDER BY v');
+    assert.equal(bf.length, 1);
+    // a genuine DOUBLE probe (binary protocol param) uses float semantics:
+    // both BIGINTs round to the same double, so BOTH rows must match — a
+    // lossy index probe would silently omit one
+    const [bff] = await f7.execute('SELECT id FROM bigf WHERE id = ? ORDER BY v', [9007199254740992.0]);
+    assert.ok(bff.length === 2, `float equality must match both BIGINT rows, got ${bff.length}`);
+    ok('float equality probe does not omit BIGINT matches');
+
+    // mixed-case alias point lookup stays correct through the classifier
+    const [mc] = await f7.query('SELECT id FROM bigf AS BF WHERE BF.id = 9007199254740992');
+    assert.equal(mc.length, 1);
+    ok('mixed-case aliased exact lookup correct');
+
+    // UNION with a fast first branch: correct results (and routed outside mutex)
+    const [unrows] = await f7.query('SELECT id FROM dim2 AS d WHERE d.id = 7 UNION ALL SELECT id FROM fact WHERE id <= 3 ORDER BY id LIMIT 4');
+    assert.ok(unrows.length >= 2, 'union results present');
+    ok('UNION with fast first branch executes correctly');
+
+    // small ORDER BY LIMIT correct through bounded top-k
+    const [tk] = await f7.query('SELECT id FROM dim2 AS d WHERE d.id > 100 ORDER BY d.id ASC LIMIT 3');
+    assert.equal(tk.length, 3);
+    assert.equal(Number(tk[0].id), 101);
+    ok('bounded top-k correct with aliased ordering');
+    await f7.end();
+
     await sh.end();
     await hw.end();
 

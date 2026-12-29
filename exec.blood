@@ -3110,6 +3110,17 @@ priv fn try_indexed_scan(
                             .Int(_) | .Float(_) | .Dec(_) => true,
                             _ => false,
                         }
+                        // A float probe against an integer column is lossy in the
+                        // opposite direction from Value.cmp: the probe coerces the
+                        // float to one exact integer key, while row comparison
+                        // rounds each stored BIGINT to float — above 2^53 several
+                        // distinct integers compare equal to the same float, and
+                        // the probe would silently omit every match but one.
+                        let is_int_col_ty = match t.cols[ci].ty {
+                            .Int | .BigInt | .TinyInt | .SmallInt => true,
+                            _ => false,
+                        }
+                        if val is .Float(_) && is_int_col_ty { return .None }
                         if !(is_text_col && is_num_val) {
                             let lookup_val = coerce_value(val, t.cols[ci].ty)
                             // an overflow sentinel must never become an index probe key:
@@ -4880,8 +4891,24 @@ priv fn try_fast_topk_select(
             }
             // A highly selective indexed lookup must keep the cheap index
             // probe instead of degenerating into a full-table scan here.
-            if sel.where_expr is .Some(_) {
-                if try_indexed_scan(eng, sess, db_k, tbl_k, sel.where_expr, params, alias) is .Some(_) { return .None }
+            // Classify only — never materialize: running try_indexed_scan
+            // would clone every matching row just to discard them before the
+            // general path repeats the same read under the same mutex.
+            if sel.where_expr is .Some(wtop) {
+                if extract_eq_pred(wtop, tbl_k, alias, eng, sess, params) is .Some((col_tk, _)) {
+                    if t.col_index(ascii_to_lower(col_tk)) is .Some(ci_tk) {
+                        let pk_hit = t.pk_int_col is .Some(pk_c) && pk_c == ci_tk
+                        let mut_hit = false
+                        if !pk_hit {
+                            let xi: u64 = 0u64
+                            while xi < t.indexes.len() {
+                                if t.indexes[xi].col_idxs.len() == 1u64 && t.indexes[xi].col_idxs[0] == ci_tk { mut_hit = true; break }
+                                xi = xi + 1u64
+                            }
+                        }
+                        if pk_hit || mut_hit { return .None }
+                    }
+                }
             }
 
             let rc_fast = eng.page_store.row_count(t.page_table_id)
@@ -11097,18 +11124,43 @@ priv fn is_fast_indexed_single_table_select(
         .Some(we) => we,
         .None => return false,
     }
+    // A UNION chain or CTE body is never a fast single-table lookup: the first
+    // branch's point predicate must not exempt the whole statement from the
+    // outside-mutex pinned snapshot, or a heavy sibling branch scans under the
+    // global mutex.
+    if sel.union_next is .Some(_) || sel.ctes.len() > 0u64 { return false }
     // alias-qualified predicates (orders AS o WHERE o.id = 42) must keep the
     // fast in-mutex probe too — missing them pins the table and clones its
     // indexes under the global mutex for no reason
     let scan_alias = if sel.from is .Some(.Base { alias, .. }) { ascii_to_lower(alias) } else { "" }
     let t_opt: Option<bool> = if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
-            if extract_eq_pred(w, tbl_k, scan_alias, eng, sess, params) is .Some((col_eq, _)) {
+            if extract_eq_pred(w, tbl_k, scan_alias, eng, sess, params) is .Some((col_eq, eq_val)) {
                 if t.col_index(ascii_to_lower(col_eq)) is .Some(ci) {
+                    // honesty check: the classifier must only exempt lookups
+                    // try_indexed_scan can actually serve — a text column
+                    // compared against a number falls back to full evaluation,
+                    // a float probe against an integer column is declined as
+                    // lossy, and lookup_by_col only serves integer primary keys
+                    // and single-column secondary indexes (no composite prefix).
+                    let eq_text_col = match t.cols[ci].ty {
+                        .Varchar | .Text | .Enum => true,
+                        _ => false,
+                    }
+                    let eq_num_val = match eq_val {
+                        .Int(_) | .Float(_) | .Dec(_) => true,
+                        _ => false,
+                    }
+                    if eq_text_col && eq_num_val { return false }
+                    let eq_int_col = match t.cols[ci].ty {
+                        .Int | .BigInt | .TinyInt | .SmallInt => true,
+                        _ => false,
+                    }
+                    if eq_val is .Float(_) && eq_int_col { return false }
                     if t.pk_int_col is .Some(pk_ci) && pk_ci == ci { return true }
                     let ii: u64 = 0u64
                     while ii < t.indexes.len() {
-                        if t.indexes[ii].col_idxs.len() >= 1u64 && t.indexes[ii].col_idxs[0] == ci {
+                        if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci {
                             return true
                         }
                         ii = ii + 1u64
