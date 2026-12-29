@@ -442,6 +442,12 @@ await conn.query('CREATE TABLE hs_t (d DECIMAL(15,2))');
 await conn.query("INSERT INTO hs_t VALUES (CONVERT('922337203.6854775808' USING binary)), ('922337203.6854775808')");
 const [hsr2] = await conn.query('SELECT d FROM hs_t');
 chk('large magnitude rounds at target scale', hsr2.length === 2 && hsr2[0].d === '922337203.69' && hsr2[1].d === '922337203.69', hsr2);
+// unquoted high-precision literals are not rejected before column rounding
+await conn.query('DROP TABLE IF EXISTS hs_t');
+await conn.query('CREATE TABLE hs_t (d DECIMAL(18,8))');
+await conn.query('INSERT INTO hs_t VALUES (922337203.6854775808)');
+const [hsr3] = await conn.query('SELECT d FROM hs_t');
+chk('high-precision literal rounds at column scale', hsr3.length === 1 && hsr3[0].d === '922337203.68547758', hsr3);
 
 
 
