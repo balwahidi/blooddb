@@ -2231,6 +2231,11 @@ pub fn apply_single_set_var(
     } else if low == "max_statement_time" {
         let s = Value.as_f64(v) ?? 0.0
         sess.max_statement_time_ms = (if s < 0.0 { 0.0 } else { s * 1000.0 }).to_u64()
+    } else if low == "max_execution_time" {
+        // MySQL's milliseconds-unit counterpart of MariaDB's seconds-unit
+        // max_statement_time; both share the same enforcement machinery
+        let ms = Value.as_f64(v) ?? 0.0
+        sess.max_statement_time_ms = (if ms < 0.0 { 0.0 } else { ms }).to_u64()
     } else if low == "transaction_isolation" || low == "tx_isolation" {
         let is_def = it.expr is .Col { name: kw, .. } && ascii_to_upper(kw) == "DEFAULT"
         if is_def {
@@ -10858,6 +10863,182 @@ priv fn expr_has_subquery_or_ft(e: Expr) -> bool {
     }
 }
 
+// Recursive table collector for outside-mutex snapshot pinning: walks every
+// SelectStmt/TableFactor/Expr reachable from a read-only query — CTE bodies
+// (CTE names themselves are virtual, never physical tables), derived tables,
+// UNION/INTERSECT/EXCEPT chains, and subqueries in any expression position —
+// collecting each referenced real base table exactly once. Returns false when
+// the query touches anything the snapshot cannot serve (information_schema,
+// FULLTEXT MATCH, user-variable assignment, advisory lock functions) so the
+// caller falls back to in-mutex execution.
+priv fn expr_pin_collect(e: Expr, sess: Session, mut out: Vec<(str, str)>, mut cte_scope: Vec<str>) -> bool {
+    match e {
+        .MatchAgainst { .. } | .AssignVar { .. } => false,
+        .Subquery(q) => select_pin_collect(q, sess, mut out, mut cte_scope),
+        .Exists { query, .. } => select_pin_collect(query, sess, mut out, mut cte_scope),
+        .InSubquery { expr, query, .. } => {
+            if !expr_pin_collect(expr, sess, mut out, mut cte_scope) { return false }
+            select_pin_collect(query, sess, mut out, mut cte_scope)
+        }
+        .Unary { expr, .. } | .IsNull { expr, .. } | .Cast { expr, .. } | .Interval { expr, .. } => expr_pin_collect(expr, sess, mut out, mut cte_scope),
+        .Binary { left, right, .. } => {
+            if !expr_pin_collect(left, sess, mut out, mut cte_scope) { return false }
+            expr_pin_collect(right, sess, mut out, mut cte_scope)
+        }
+        .Between { expr, lo, hi, .. } => {
+            if !expr_pin_collect(expr, sess, mut out, mut cte_scope) { return false }
+            if !expr_pin_collect(lo, sess, mut out, mut cte_scope) { return false }
+            expr_pin_collect(hi, sess, mut out, mut cte_scope)
+        }
+        .InList { expr, list, .. } => {
+            if !expr_pin_collect(expr, sess, mut out, mut cte_scope) { return false }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if !expr_pin_collect(list[i], sess, mut out, mut cte_scope) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        .Like { expr, pattern, .. } => {
+            if !expr_pin_collect(expr, sess, mut out, mut cte_scope) { return false }
+            expr_pin_collect(pattern, sess, mut out, mut cte_scope)
+        }
+        .Func { name, args, over, .. } => {
+            // Advisory lock functions are session/engine state, not snapshot reads
+            if name == "GET_LOCK" || name == "RELEASE_LOCK" || name == "IS_FREE_LOCK" || name == "IS_USED_LOCK" {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < args.len() {
+                if !expr_pin_collect(args[i], sess, mut out, mut cte_scope) { return false }
+                i = i + 1u64
+            }
+            if over is .Some(ws) {
+                let pi: u64 = 0u64
+                while pi < ws.partition_by.len() {
+                    if !expr_pin_collect(ws.partition_by[pi], sess, mut out, mut cte_scope) { return false }
+                    pi = pi + 1u64
+                }
+                let oi: u64 = 0u64
+                while oi < ws.order_by.len() {
+                    if !expr_pin_collect(ws.order_by[oi].expr, sess, mut out, mut cte_scope) { return false }
+                    oi = oi + 1u64
+                }
+            }
+            true
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(op) && !expr_pin_collect(op, sess, mut out, mut cte_scope) { return false }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if !expr_pin_collect(branches[i].cond, sess, mut out, mut cte_scope) { return false }
+                if !expr_pin_collect(branches[i].then_expr, sess, mut out, mut cte_scope) { return false }
+                i = i + 1u64
+            }
+            if else_expr is .Some(el) && !expr_pin_collect(el, sess, mut out, mut cte_scope) { return false }
+            true
+        }
+        _ => true,
+    }
+}
+
+priv fn factor_pin_collect(tf: TableFactor, sess: Session, mut out: Vec<(str, str)>, mut cte_scope: Vec<str>) -> bool {
+    match tf {
+        .Base { db, name, .. } => {
+            // An unqualified reference to an in-scope CTE name is virtual, not a table
+            if db.is_empty() {
+                let nm = ascii_to_lower(name)
+                let ci: u64 = 0u64
+                while ci < cte_scope.len() {
+                    if cte_scope[ci] == nm { return true }
+                    ci = ci + 1u64
+                }
+            }
+            let db_k = resolve_db(db, sess)
+            let tbl_k = ascii_to_lower(name)
+            if db_k.is_empty() || db_k == "information_schema" {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < out.len() {
+                if out[i].0 == db_k && out[i].1 == tbl_k {
+                    return true
+                }
+                i = i + 1u64
+            }
+            out.push((db_k, tbl_k))
+            true
+        }
+        .Subquery { query, .. } => select_pin_collect(query, sess, mut out, mut cte_scope),
+        .Grouped { left, joins } => {
+            if !factor_pin_collect(left, sess, mut out, mut cte_scope) { return false }
+            let ji: u64 = 0u64
+            while ji < joins.len() {
+                if joins[ji].on_expr is .Some(oe) && !expr_pin_collect(oe, sess, mut out, mut cte_scope) { return false }
+                if !factor_pin_collect(joins[ji].right, sess, mut out, mut cte_scope) { return false }
+                ji = ji + 1u64
+            }
+            true
+        }
+    }
+}
+
+priv fn select_pin_collect(sel: SelectStmt, sess: Session, mut out: Vec<(str, str)>, mut cte_scope: Vec<str>) -> bool {
+    // CTE names become visible in order; walk each body with the growing scope
+    let base_scope_len = cte_scope.len()
+    let ci: u64 = 0u64
+    while ci < sel.ctes.len() {
+        cte_scope.push(ascii_to_lower(sel.ctes[ci].name))
+        ci = ci + 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < sel.ctes.len() {
+        if !select_pin_collect(sel.ctes[bi].query, sess, mut out, mut cte_scope) { return false }
+        bi = bi + 1u64
+    }
+    if sel.from is .Some(tf) {
+        if !factor_pin_collect(tf, sess, mut out, mut cte_scope) { return false }
+    }
+    let ji: u64 = 0u64
+    while ji < sel.joins.len() {
+        if sel.joins[ji].on_expr is .Some(oe) && !expr_pin_collect(oe, sess, mut out, mut cte_scope) { return false }
+        if !factor_pin_collect(sel.joins[ji].right, sess, mut out, mut cte_scope) { return false }
+        ji = ji + 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < sel.items.len() {
+        if !expr_pin_collect(sel.items[ii].expr, sess, mut out, mut cte_scope) { return false }
+        ii = ii + 1u64
+    }
+    if sel.where_expr is .Some(we) && !expr_pin_collect(we, sess, mut out, mut cte_scope) { return false }
+    if sel.having is .Some(hv) && !expr_pin_collect(hv, sess, mut out, mut cte_scope) { return false }
+    let gi: u64 = 0u64
+    while gi < sel.group_by.len() {
+        if !expr_pin_collect(sel.group_by[gi], sess, mut out, mut cte_scope) { return false }
+        gi = gi + 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < sel.order_by.len() {
+        if !expr_pin_collect(sel.order_by[oi].expr, sess, mut out, mut cte_scope) { return false }
+        oi = oi + 1u64
+    }
+    if sel.limit is .Some(lm) && !expr_pin_collect(lm, sess, mut out, mut cte_scope) { return false }
+    if sel.offset is .Some(of) && !expr_pin_collect(of, sess, mut out, mut cte_scope) { return false }
+    // The UNION/INTERSECT/EXCEPT chain shares this statement's WITH scope, so
+    // the CTE names stay visible while walking branches. Only after the whole
+    // chain is collected are they restored out — a sibling subquery elsewhere
+    // in the enclosing query must not treat same-named physical tables as
+    // virtual. (Early false exits skip the restore, but failure bails the
+    // whole pin anyway, so nothing is ever collected half-scoped.)
+    if sel.union_next is .Some(un) {
+        if !select_pin_collect(un, sess, mut out, mut cte_scope) { return false }
+    }
+    while cte_scope.len() > base_scope_len {
+        let _drop_scope = cte_scope.pop() ?? ""
+    }
+    true
+}
+
 priv fn collect_factor_tables(
     tf: TableFactor,
     sess: Session,
@@ -10961,41 +11142,22 @@ pub fn try_pin_select_snapshot(
     params: [Value],
     now_ns: u64,
 ) -> Result<Option<PinnedSelectSnapshot>, ExecResult> needs { std.sys.Clock } {
-    if sess.tx.active || !sess.autocommit || sel.lock_mode != .None || sel.ctes.len() > 0u64 || sel.union_next is .Some(_) || eng.page_store.pin_gate_count > 0u64 {
+    if sess.tx.active || !sess.autocommit || sel.lock_mode != .None || eng.page_store.pin_gate_count > 0u64 {
         return .Ok(.None)
     }
-    let from_tf = match sel.from {
-        .Some(tf) => tf,
-        .None => return .Ok(.None),
-    }
-    let ii: u64 = 0u64
-    while ii < sel.items.len() {
-        if expr_has_subquery_or_ft(sel.items[ii].expr) { return .Ok(.None) }
-        ii = ii + 1u64
-    }
-    if sel.where_expr is .Some(we) && expr_has_subquery_or_ft(we) { return .Ok(.None) }
-    if sel.having is .Some(hv) && expr_has_subquery_or_ft(hv) { return .Ok(.None) }
-    let gi: u64 = 0u64
-    while gi < sel.group_by.len() {
-        if expr_has_subquery_or_ft(sel.group_by[gi]) { return .Ok(.None) }
-        gi = gi + 1u64
-    }
-    let oi: u64 = 0u64
-    while oi < sel.order_by.len() {
-        if expr_has_subquery_or_ft(sel.order_by[oi].expr) { return .Ok(.None) }
-        oi = oi + 1u64
-    }
-    if sel.limit is .Some(lm) && expr_has_subquery_or_ft(lm) { return .Ok(.None) }
-    if sel.offset is .Some(of) && expr_has_subquery_or_ft(of) { return .Ok(.None) }
+    // (no early structural bail: even a FROM-less SELECT can reach base tables
+    // through scalar subqueries in its items — the collector decides, and a
+    // truly table-less query simply collects nothing and falls back)
 
+    // Recursively collect every real base table reachable from the query —
+    // CTE bodies, derived tables, subqueries in any expression position, and
+    // UNION/INTERSECT/EXCEPT branches — declining to the in-mutex path for
+    // information_schema, FULLTEXT, user-variable assignment, or advisory
+    // lock functions. (db, tbl) pairs deduplicate inside the walker, so a
+    // self-joined or multi-referenced table pins exactly once.
     let tbls: Vec<(str, str)> = []
-    if !collect_factor_tables(from_tf, sess, mut tbls) { return .Ok(.None) }
-    let ji: u64 = 0u64
-    while ji < sel.joins.len() {
-        if sel.joins[ji].on_expr is .Some(oe) && expr_has_subquery_or_ft(oe) { return .Ok(.None) }
-        if !collect_factor_tables(sel.joins[ji].right, sess, mut tbls) { return .Ok(.None) }
-        ji = ji + 1u64
-    }
+    let cte_scope: Vec<str> = []
+    if !select_pin_collect(sel, sess, mut tbls, mut cte_scope) { return .Ok(.None) }
     if tbls.len() == 0u64 { return .Ok(.None) }
 
     // Keep fast indexed point/small-range lookups on the live index inside Mutex<Engine>
@@ -12298,7 +12460,7 @@ test "idle bulk writes and DDL exceeding max_retained_bytes succeed with pin gat
     }
 }
 
-test "snapshot routing excludes subqueries in ORDER BY, GROUP BY, LIMIT, window, and grouped JOIN ON" {
+test "snapshot routing pins subqueries in ORDER BY, GROUP BY, LIMIT, and window expressions" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let eng = Engine.new("/memdb_snap_subq", true)
         defer eng.release()
@@ -12315,14 +12477,22 @@ test "snapshot routing excludes subqueries in ORDER BY, GROUP BY, LIMIT, window,
             "SELECT id FROM a LIMIT (SELECT COUNT(*) FROM b)",
             "SELECT id, ROW_NUMBER() OVER (ORDER BY (SELECT w FROM b WHERE b.id = a.id)) FROM a",
         ]
+        // Wave 2B: expression subqueries no longer exclude pinning — the walker
+        // collects base tables from every subquery and pins them all, so every
+        // one of these shapes now pins AND executes correctly on the snapshot.
         let qi: u64 = 0u64
         while qi < queries.len() {
             let st = parse_sql(queries[qi]) catch { _ => Stmt.Noop }
             let sel = match st { .Select(s) => s, _ => { assert false; return } }
             let pr = try_pin_select_snapshot(mut eng, sr, sel, [], std.sys.Clock.now())
             match move pr {
-                .Ok(.None) => {}
-                .Ok(.Some(sp)) => { let _ = release_select_snapshot_checked(mut eng, move sp, std.sys.Clock.now()); assert false }
+                .Ok(.None) => { assert false }
+                .Ok(.Some(sp)) => {
+                    let snap = sp
+                    let snap_r = exec_select_on_snapshot(mut snap, mut sr, sel, [])
+                    assert snap_r is .Rows { .. }
+                    let _ = release_select_snapshot_checked(mut eng, move snap, std.sys.Clock.now())
+                }
                 .Err(_) => { assert false }
             }
             qi = qi + 1u64

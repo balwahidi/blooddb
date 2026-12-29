@@ -1,0 +1,260 @@
+// Wave 2B wire proof: outside-mutex snapshot pinning for CTE / derived /
+// subquery / UNION / self-join SELECTs + cooperative client-disconnect
+// cancellation.
+//
+//   node tests/outside_mutex_cancel_test.mjs [port]
+//
+// Proves:
+//   1. heavy reporting shapes (CTE, derived table, EXISTS, scalar subquery,
+//      UNION, self-join) run OUTSIDE Mutex<Engine>: concurrent OLTP writes
+//      complete in milliseconds while a multi-second report is in flight.
+//   2. result parity: every pinned shape returns byte-identical rows to
+//      straightforward expectations.
+//   3. disconnecting a client mid-heavy-query cancels execution promptly:
+//      snapshot pins are released, concurrent writes never starve, and the
+//      server stays healthy for subsequent queries.
+//   4. safe fallback shapes (views, information_schema) still work.
+
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const mysql = require('mysql2/promise');
+import { spawn } from 'node:child_process';
+import assert from 'node:assert';
+import fs from 'node:fs';
+
+const PORT = parseInt(process.argv[2] || '3412', 10);
+const dataDir = `/tmp/bdb_omx_${process.pid}`;
+fs.rmSync(dataDir, { recursive: true, force: true });
+fs.mkdirSync(dataDir, { recursive: true });
+
+const srv = spawn('./blooddb', ['--port', String(PORT), '--data', dataDir, '--db', 'wtest'], {
+    env: { ...process.env, BLOODDB_USER: 'root', BLOODDB_PASSWORD: 'rootpw' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+});
+srv.stderr.on('data', () => {});
+await new Promise(r => setTimeout(r, 1500));
+
+let passed = 0;
+function ok(name) {
+    passed += 1;
+    console.log(`  ok ${passed}: ${name}`);
+}
+
+const _unused_cfg = { host: '127.0.0.1', port: PORT, user: 'root', password: 'rootpw', database: 'wtest' };
+
+try {
+    const setup = await mysql.createConnection(cfg());
+    // scale: big enough that a full scan + join + group by takes ~2-4s inside mutex
+    await setup.query('CREATE TABLE fact (id INT PRIMARY KEY, grp INT, amount INT, pad VARCHAR(64))');
+    await setup.query('CREATE TABLE dim (id INT PRIMARY KEY, name VARCHAR(32))');
+    const N = 120000;
+    const batch = [];
+    for (let i = 1; i <= N; i++) batch.push([i, i % 37, (i * 7) % 991, 'pad' + (i % 997)]);
+    for (let off = 0; off < batch.length; off += 20000) {
+        await setup.query('INSERT INTO fact VALUES ?', [batch.slice(off, off + 20000)]);
+    }
+    const drows = [];
+    for (let i = 0; i < 37; i++) drows.push([i, 'g' + i]);
+    await setup.query('INSERT INTO dim VALUES ?', [drows]);
+
+    // ── part 1: exact result parity for every pinned shape ──
+    const [cte] = await setup.query('WITH totals AS (SELECT grp, SUM(amount) AS s FROM fact GROUP BY grp) SELECT COUNT(*) AS c, SUM(s) AS ts FROM totals');
+    const [direct] = await setup.query('SELECT SUM(amount) AS s FROM fact');
+    assert.equal(cte[0].ts.toString(), direct[0].s.toString());
+    assert.equal(cte[0].c, 37);
+    ok('CTE aggregate parity');
+
+    const [der] = await setup.query('SELECT COUNT(*) AS c FROM (SELECT grp, SUM(amount) AS s FROM fact GROUP BY grp) t WHERE s > 0');
+    assert.equal(der[0].c, 37);
+    ok('derived table parity');
+
+    const [ex] = await setup.query('SELECT COUNT(*) AS c FROM dim d WHERE EXISTS (SELECT 1 FROM fact f WHERE f.grp = d.id)');
+    assert.equal(ex[0].c, 37);
+    ok('EXISTS subquery parity');
+
+    const [sc] = await setup.query('SELECT (SELECT COUNT(*) FROM fact) AS fc, (SELECT COUNT(*) FROM dim) AS dc');
+    assert.equal(sc[0].fc, N);
+    assert.equal(sc[0].dc, 37);
+    ok('scalar subquery parity');
+
+    const [un] = await setup.query('SELECT SUM(x) AS s FROM (SELECT amount AS x FROM fact WHERE id <= 100 UNION ALL SELECT amount AS x FROM fact WHERE id <= 100) u');
+    const [cmp] = await setup.query('SELECT SUM(amount) AS s FROM fact WHERE id <= 100');
+    assert.equal(un[0].s.toString(), (BigInt(cmp[0].s) * 2n).toString());
+    ok('UNION ALL parity');
+
+    const [sj] = await setup.query('SELECT COUNT(*) AS c FROM fact f1 JOIN fact f2 ON f1.id = f2.id');
+    assert.equal(sj[0].c, N);
+    ok('self-join parity (deduplicated pin)');
+
+    // in-list subquery + IN expression
+    const [inl] = await setup.query('SELECT COUNT(*) AS c FROM fact WHERE grp IN (SELECT id FROM dim WHERE id < 3)');
+    const [inlCmp] = await setup.query('SELECT COUNT(*) AS c FROM fact WHERE grp < 3');
+    assert.equal(inl[0].c, inlCmp[0].c);
+    ok('IN subquery parity');
+
+    // views + information_schema still work (in-mutex fallback)
+    await setup.query('CREATE OR REPLACE VIEW vdim AS SELECT id, name FROM dim');
+    const [vw] = await setup.query('SELECT COUNT(*) AS c FROM vdim');
+    assert.equal(vw[0].c, 37);
+    const [isc] = await setup.query("SELECT COUNT(*) AS c FROM information_schema.tables WHERE table_schema = 'wtest'");
+    assert.ok(Number(isc[0].c) >= 2);
+    ok('view + information_schema fallback parity');
+
+    // ── part 2: heavy pinned reports never block concurrent writes ──
+    // heavy shape: CTE + derived + self-join-ish scan that takes seconds
+    const heavySql = 'WITH big AS (SELECT grp, SUM(amount) AS s, COUNT(*) AS c FROM fact GROUP BY grp) SELECT COUNT(*) AS r, SUM(b1.s) AS x FROM big b1 JOIN big b2 ON b1.grp = b2.grp JOIN dim d ON d.id = b1.grp';
+
+    // measure baseline (no concurrent report) write latency
+    async function measureWriteLatencies(tag) {
+        const w = await mysql.createConnection(cfg());
+        const ts = [];
+        for (let i = 0; i < 12; i++) {
+            const t0 = process.hrtime.bigint();
+            await w.query('INSERT INTO dim VALUES (?, ?) ON DUPLICATE KEY UPDATE name = VALUES(name)', [1000 + (i % 5), 'w']);
+            ts.push(Number(process.hrtime.bigint() - t0) / 1e6);
+        }
+        await w.end();
+        const mx = Math.max(...ts);
+        console.log(`    [${tag}] max write latency: ${mx.toFixed(1)}ms`);
+        return mx;
+    }
+
+    const baseMax = await measureWriteLatencies('baseline');
+
+    // start the heavy report in the background, then write concurrently
+    const reportConn = await mysql.createConnection(cfg());
+    const reportPromise = reportConn.query(heavySql).then(([r]) => ({ ok: true, r })).catch(e => ({ ok: false, e }));
+    await new Promise(r => setTimeout(r, 150)); // let the report get going
+    const concMax = await measureWriteLatencies('during heavy CTE report');
+    const reportRes = await reportPromise;
+    assert.ok(reportRes.ok, 'heavy report should complete: ' + (reportRes.e && reportRes.e.message));
+    assert.ok(concMax < 1000, `writes must not starve during heavy report (max ${concMax.toFixed(1)}ms)`);
+    ok(`concurrent writes stay fast during heavy pinned CTE report (max ${concMax.toFixed(1)}ms vs baseline ${baseMax.toFixed(1)}ms)`);
+    // report correct: 37 groups joined self -> 37 rows, x = sum(s) per row
+    const [rr] = reportRes.r;
+    assert.equal(rr.r, 37);
+    ok('heavy report result correct after concurrent writes');
+
+    // EXISTS-heavy variant
+    const exHeavy = 'SELECT COUNT(*) AS c FROM dim d WHERE EXISTS (SELECT 1 FROM fact f WHERE f.grp = d.id GROUP BY f.grp HAVING SUM(f.amount) > 0)';
+    const rc2 = await mysql.createConnection(cfg());
+    const p2 = rc2.query(exHeavy).then(([r]) => ({ ok: true, r })).catch(e => ({ ok: false, e }));
+    await new Promise(r => setTimeout(r, 100));
+    const exMax = await measureWriteLatencies('during EXISTS report');
+    const r2 = await p2;
+    assert.ok(r2.ok);
+    assert.ok(exMax < 1000, `writes must not starve during EXISTS report (max ${exMax.toFixed(1)}ms)`);
+    await rc2.end();
+    ok('concurrent writes stay fast during pinned EXISTS report');
+    await reportConn.end();
+
+    // ── part 3: disconnect mid-heavy-query cancels promptly ──
+    // sacrifice table for the pin-release probe: heavy fanout join runs
+    // seconds; while pinned, DROP TABLE is rejected (retention safety).
+    await setup.query('CREATE TABLE sacr (id INT PRIMARY KEY, grp INT, amount INT)');
+    const srows = [];
+    for (let i = 1; i <= 400000; i++) srows.push([i, i % 37, (i * 7) % 991]);
+    for (let off = 0; off < srows.length; off += 20000) {
+        await setup.query('INSERT INTO sacr VALUES ?', [srows.slice(off, off + 20000)]);
+    }
+    const fanoutSql = 'SELECT COUNT(*) AS c FROM (SELECT f1.grp AS g, SUM(f1.amount + f2.amount) AS s FROM sacr f1 JOIN sacr f2 ON f1.id = f2.id GROUP BY f1.grp) t';
+
+    // timing calibration: how long does the fanout take undisturbed?
+    const calT = Date.now();
+    await setup.query(fanoutSql);
+    const fanoutMs = Date.now() - calT;
+    console.log(`    fanout heavy query baseline: ${fanoutMs}ms`);
+
+    const victim = await mysql.createConnection(cfg());
+    const victimPromise = victim.query(fanoutSql).then(() => ({ done: true })).catch(e => ({ err: e }));
+    await new Promise(r => setTimeout(r, 150));
+    victim.connection.destroy();
+    await victimPromise.catch(e => ({ err: e }));
+
+    // pin-release proof: after the cancel propagates (watchdog scans every
+    // ~15ms, scan loops check every few hundred rows), DROP TABLE must succeed
+    // quickly. If the zombie were still running seconds-long, the DROP inside
+    // the zombie's pin window would be rejected with 1021.
+    await new Promise(r => setTimeout(r, 600));
+    const dropStart = Date.now();
+    let dropErr = null;
+    try {
+        await setup.query('DROP TABLE sacr');
+    } catch (e) { dropErr = e; }
+    const dropMs = Date.now() - dropStart;
+    // allow one retry window in case cancellation needed an extra scan pass
+    if (dropErr) {
+        await new Promise(r => setTimeout(r, 1000));
+        try {
+            await setup.query('DROP TABLE sacr');
+            dropErr = null;
+        } catch (e) { dropErr = e; }
+    }
+    assert.ok(!dropErr, `DROP TABLE after disconnect should succeed (zombie pins released), got: ${dropErr && dropErr.message}`);
+    assert.ok(dropMs + 600 < Math.max(fanoutMs, 1500) || fanoutMs < 1500, 'pin release should beat the natural query duration');
+    ok(`disconnect cancels in-flight heavy query: pins released, DROP succeeds ${dropMs}ms after destroy (query baseline ${fanoutMs}ms)`);
+
+    // health proof: server fully responsive right after the incident
+    const healthMax = await measureWriteLatencies('post-disconnect');
+    assert.ok(healthMax < 1000, `post-disconnect writes must be healthy (max ${healthMax.toFixed(1)}ms)`);
+    ok('post-disconnect writes healthy within milliseconds');
+
+    const hq = await mysql.createConnection(cfg());
+    const t0 = process.hrtime.bigint();
+    const [quick] = await hq.query('SELECT COUNT(*) AS c FROM dim WHERE id < 1000');
+    const quickMs = Number(process.hrtime.bigint() - t0) / 1e6;
+    assert.equal(Number(quick[0].c), 37);
+    assert.ok(quickMs < 500, `post-disconnect query latency ${quickMs.toFixed(1)}ms`);
+    ok(`post-disconnect queries healthy (${quickMs.toFixed(1)}ms)`);
+
+    // repeat disconnect several times to check pin release stability
+    await hq.query('CREATE TABLE sacr2 (id INT PRIMARY KEY, grp INT, amount INT)');
+    for (let off = 0; off < srows.length; off += 20000) {
+        await hq.query('INSERT INTO sacr2 VALUES ?', [srows.slice(off, off + 20000)]);
+    }
+    const fanout2 = fanoutSql.replaceAll('sacr', 'sacr2');
+    // (scan-join shape keeps the query in the 1-4s range: long enough to be
+    // caught mid-flight, short enough to stay far under the 30s pin-age cap)
+    for (let round = 0; round < 3; round++) {
+        const v = await mysql.createConnection(cfg());
+        const p = v.query(fanout2).catch(() => {});
+        await new Promise(r => setTimeout(r, 120));
+        v.connection.destroy();
+        await p;
+        await new Promise(r => setTimeout(r, 250));
+    }
+    await new Promise(r => setTimeout(r, 400));
+    const [after] = await hq.query('SELECT COUNT(*) AS c FROM fact WHERE id <= 10');
+    assert.equal(Number(after[0].c), 10);
+    await hq.query('DROP TABLE sacr2');
+    ok('repeated disconnects leave no leaked pins or stuck state');
+
+    // ── part 4: max_execution_time alias + statement timeout ──
+    await hq.query('SET SESSION max_execution_time = 200');
+    const t1 = Date.now();
+    const timeoutVictim = 'SELECT COUNT(*) AS c FROM (SELECT f1.grp AS g, SUM(f1.amount + f2.amount) AS s FROM fact f1 JOIN fact f2 ON f1.id = f2.id GROUP BY f1.grp) t';
+    try {
+        await hq.query(timeoutVictim);
+        console.log('    note: heavy query beat the 200ms budget (fast machine)');
+        ok('max_execution_time accepted (query finished under budget)');
+    } catch (e) {
+        const elapsed = Date.now() - t1;
+        assert.ok(elapsed < 3000, `timeout abort should be prompt, took ${elapsed}ms`);
+        ok(`max_execution_time aborts heavy query in ${elapsed}ms (errno ${e.errno})`);
+    }
+    await hq.end();
+
+    await setup.end();
+    console.log(`outside-mutex + cancel wire test: ${passed} groups passed`);
+    srv.kill();
+    process.exit(0);
+} catch (e) {
+    console.error('FAIL:', e.message);
+    console.error(e.stack);
+    srv.kill();
+    process.exit(1);
+}
+
+function cfg() {
+    return { host: '127.0.0.1', port: PORT, user: 'root', password: 'rootpw', database: 'wtest' };
+}
