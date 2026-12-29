@@ -342,33 +342,45 @@ export function createAdminServer(options = {}) {
   );
 
   const sessions = new SessionManager();
-  const loginFailures = new Map(); // ip -> { count, resetAt }
+  const loginFailures = new Map(); // ip -> { count, inFlight, resetAt }
 
   function getClientIp(req) {
-    return req.socket?.remoteAddress || 'unknown';
+    const peer = req.socket?.remoteAddress || 'unknown';
+    if (trustProxy) {
+      const xff = req.headers['x-forwarded-for'];
+      if (typeof xff === 'string' && xff.trim()) {
+        const first = xff.split(',')[0].trim();
+        if (first) return first;
+      }
+    }
+    return peer;
   }
 
-  function checkLoginRateLimit(ip) {
+  function acquireLoginSlot(ip) {
     const now = Date.now();
-    const entry = loginFailures.get(ip);
-    if (!entry) return null;
-    if (now >= entry.resetAt) {
-      loginFailures.delete(ip);
-      return null;
+    let entry = loginFailures.get(ip);
+    if (!entry || now >= entry.resetAt) {
+      entry = { count: 0, inFlight: 0, resetAt: now + loginWindowMs };
+      loginFailures.set(ip, entry);
     }
-    if (entry.count >= loginMaxFailures) {
+    if (entry.count + entry.inFlight >= loginMaxFailures) {
       return Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
     }
+    entry.inFlight++;
     return null;
   }
 
-  function recordLoginFailure(ip) {
-    const now = Date.now();
+  function releaseLoginSlot(ip, outcome) {
     const entry = loginFailures.get(ip);
-    if (!entry || now >= entry.resetAt) {
-      loginFailures.set(ip, { count: 1, resetAt: now + loginWindowMs });
-    } else {
+    if (!entry) return;
+    entry.inFlight = Math.max(0, entry.inFlight - 1);
+    if (outcome === 'failed') {
       entry.count++;
+    } else if (outcome === 'success') {
+      if (entry.inFlight === 0) loginFailures.delete(ip);
+      else entry.count = 0;
+    } else if (entry.count === 0 && entry.inFlight === 0) {
+      loginFailures.delete(ip);
     }
   }
 
@@ -396,7 +408,7 @@ export function createAdminServer(options = {}) {
 
     if (method === 'POST' && pathname === '/api/login') {
       const clientIp = getClientIp(req);
-      const retryAfter = checkLoginRateLimit(clientIp);
+      const retryAfter = acquireLoginSlot(clientIp);
       if (retryAfter !== null) {
         return sendJson(
           res,
@@ -405,32 +417,35 @@ export function createAdminServer(options = {}) {
           { 'Retry-After': String(retryAfter) },
         );
       }
-      const body = await readJsonBody(req, 64 * 1024);
-      let targetHost = defaultDbHost;
-      let targetPort = defaultDbPort;
-      if (allowCustomHost) {
-        targetHost = body.host ? String(body.host).trim() : defaultDbHost;
-        targetPort = body.port !== undefined && body.port !== '' ? Number(body.port) : defaultDbPort;
-      } else {
-        const reqHost = body.host !== undefined && body.host !== '' ? String(body.host).trim() : defaultDbHost;
-        const reqPort = body.port !== undefined && body.port !== '' ? Number(body.port) : defaultDbPort;
-        if (reqHost !== defaultDbHost || reqPort !== defaultDbPort) {
-          return sendJson(res, 403, { error: 'Custom database host/port is disabled by server policy' });
-        }
-      }
+      let slotOutcome = 'other';
       let session;
       try {
+        const body = await readJsonBody(req, 64 * 1024);
+        let targetHost = defaultDbHost;
+        let targetPort = defaultDbPort;
+        if (allowCustomHost) {
+          targetHost = body.host ? String(body.host).trim() : defaultDbHost;
+          targetPort = body.port !== undefined && body.port !== '' ? Number(body.port) : defaultDbPort;
+        } else {
+          const reqHost = body.host !== undefined && body.host !== '' ? String(body.host).trim() : defaultDbHost;
+          const reqPort = body.port !== undefined && body.port !== '' ? Number(body.port) : defaultDbPort;
+          if (reqHost !== defaultDbHost || reqPort !== defaultDbPort) {
+            return sendJson(res, 403, { error: 'Custom database host/port is disabled by server policy' });
+          }
+        }
         session = await sessions.createSession({
           host: targetHost,
           port: targetPort,
           user: body.user || defaultDbUser,
           password: body.password,
         });
+        slotOutcome = 'success';
       } catch (err) {
-        if (err.statusCode === 401) recordLoginFailure(clientIp);
+        if (err.statusCode === 401) slotOutcome = 'failed';
         throw err;
+      } finally {
+        releaseLoginSlot(clientIp, slotOutcome);
       }
-      loginFailures.delete(clientIp);
       const cookie = buildSessionCookie(req, session.token, null, trustProxy);
       return sendJson(
         res,

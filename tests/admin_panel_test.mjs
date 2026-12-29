@@ -497,11 +497,12 @@ try {
   const afterLo = await req('GET', '/api/me');
   check('Logout invalidates session token', lo.status === 200 && afterLo.status === 401);
 
-  // Login brute-force throttling (429 after threshold)
+  // Login brute-force throttling (429 after threshold + trusted-proxy per-IP isolation + concurrent in-flight cap)
   const throttleServer = createAdminServer({
     defaultDbHost: '127.0.0.1',
     defaultDbPort: DB_PORT,
     defaultDbUser: DB_USER,
+    trustProxy: true,
     loginMaxFailures: 3,
     loginWindowMs: 30_000,
   });
@@ -512,14 +513,42 @@ try {
     for (let i = 0; i < 4; i++) {
       const r = await fetch(`http://127.0.0.1:${tPort}/api/login`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-BloodDB-Admin': '1' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-BloodDB-Admin': '1',
+          'X-Forwarded-For': '203.0.113.10',
+        },
         body: JSON.stringify({ user: DB_USER, password: 'bad' }),
       });
       statuses.push(r.status);
     }
-    check('Login brute-force throttling returns 429 after limit',
-      statuses[0] === 401 && statuses[1] === 401 && statuses[2] === 401 && statuses[3] === 429,
-      JSON.stringify(statuses),
+    const otherClient = await fetch(`http://127.0.0.1:${tPort}/api/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-BloodDB-Admin': '1',
+        'X-Forwarded-For': '203.0.113.20',
+      },
+      body: JSON.stringify({ user: DB_USER, password: DB_PASS }),
+    });
+    const burst = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        fetch(`http://127.0.0.1:${tPort}/api/login`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-BloodDB-Admin': '1',
+            'X-Forwarded-For': '203.0.113.30',
+          },
+          body: JSON.stringify({ user: DB_USER, password: 'bad' }),
+        }).then((r) => r.status),
+      ),
+    );
+    const burst429 = burst.filter((s) => s === 429).length;
+    check('Login throttling: 429 after limit, separate trusted-proxy IPs, and in-flight cap',
+      statuses[0] === 401 && statuses[1] === 401 && statuses[2] === 401 && statuses[3] === 429 &&
+      otherClient.status === 200 && burst429 >= 2,
+      `seq=${JSON.stringify(statuses)} other=${otherClient.status} burst=${JSON.stringify(burst)}`,
     );
   } finally {
     await throttleServer.closeAll();
