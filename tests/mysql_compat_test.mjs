@@ -106,6 +106,22 @@ chk('check_constraints table_name col', cc.length >= 1 && cc[0].TABLE_NAME === '
 chk('check_constraints clause rendered', cc.length >= 1 && typeof cc[0].CHECK_CLAUSE === 'string' && cc[0].CHECK_CLAUSE.length > 0);
 chk('check_constraints schema col', cc.length >= 1 && cc[0].CONSTRAINT_SCHEMA === 'c1');
 
+// ── review-fix regression coverage ──
+[r] = await q1(`SELECT JSON_TYPE('null') t`);
+chk('json_type null literal is text NULL', r.t === 'NULL');
+[r] = await q1(`SELECT JSON_TYPE(NULL) t`);
+chk('json_type sql null is null', r.t === null);
+[r] = await q1(`SELECT JSON_CONTAINS('{"a":1}', '1', NULL) c`);
+chk('json_contains null path is null', r.c === null);
+const [ccRows] = await conn.query("SELECT COUNT(*) c FROM information_schema.check_constraints WHERE TABLE_NAME='chk_t'");
+chk('check_constraints no double count', String(ccRows[0].c) === '1');
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$', '{"z":2}') s`);
+chk('json_set root path replaces doc', JSON.parse(r.s).z === 2 && JSON.parse(r.s).a === undefined);
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '{hello') s`);
+chk('json_set invalid-json string stays quoted', JSON.parse(r.s).b === '{hello');
+[r] = await q1(`SELECT JSON_SET('{"a":1}', '$.b', '{"k":5}') s`);
+chk('json_set valid-json string stays raw', typeof JSON.parse(r.s).b === 'object' && JSON.parse(r.s).b.k === 5);
+
 // ── 4. SHOW TABLES LIKE ──
 await conn.query('CREATE TABLE alpha_one (id INT)');
 await conn.query('CREATE TABLE alpha_two (id INT)');

@@ -365,7 +365,7 @@ priv fn json_type_name(raw: str) -> Value {
     if k == "array" { return .Text("ARRAY") }
     if k == "string" { return .Text("STRING") }
     if k == "boolean" { return .Text("BOOLEAN") }
-    if k == "null" { return .Null }
+    if k == "null" { return .Text("NULL") }
     // number: integer when no fraction/exponent marker, else double
     let t = raw.trim()
     if t.contains(".") || t.contains("e") || t.contains("E") { return .Text("DOUBLE") }
@@ -405,7 +405,7 @@ priv fn json_parse_path_segs(path: str) -> Option<Vec<(bool, str, u64)>> {
 }
 
 priv fn json_escape_str(s: str) -> str {
-    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
 }
 
 // re-serialize an object/array from edited entries/elements, compact form
@@ -490,7 +490,16 @@ priv fn json_set_operand(v: Value) -> str {
             let tt = t.trim()
             let k = json_kind(tt)
             if (tt.starts_with("{") && k == "object") || (tt.starts_with("[") && k == "array") {
-                return tt
+                // only keep the text raw when it is one complete JSON value:
+                // a plain string merely starting with '{' or '[' must be quoted,
+                // not spliced into the document as broken JSON
+                let tb: [u8] = tt
+                // must consume the whole string AND close its container: an
+                // unterminated '{hello' scan also ends at len
+                let close_ok = if k == "object" { tb[tb.len - 1u64] == 125u8 } else { tb[tb.len - 1u64] == 93u8 }
+                if close_ok && json_skip_val(tb, 0u64) == tb.len {
+                    return tt
+                }
             }
             "\"${json_escape_str(t)}\""
         }
@@ -1657,6 +1666,7 @@ pub fn eval_scalar_func(
     if name == "JSON_CONTAINS" {
         if args.len >= 2u64 {
             if Value.is_null(args[0]) || Value.is_null(args[1]) { return .Null }
+            if args.len >= 3u64 && Value.is_null(args[2]) { return .Null }
             let target = Value.to_text(args[0])
             if args.len >= 3u64 && !Value.is_null(args[2]) {
                 let pathed = json_extract_path(target, Value.to_text(args[2]), false)
@@ -1677,7 +1687,10 @@ pub fn eval_scalar_func(
             while pi + 1u64 < args.len {
                 if Value.is_null(args[pi]) { return .Null }
                 if json_parse_path_segs(Value.to_text(args[pi])) is .Some(segs) {
-                    if !segs.is_empty() {
+                    if segs.is_empty() {
+                        // root path '$' replaces the whole document
+                        doc = json_set_operand(args[pi + 1u64].clone())
+                    } else {
                         doc = json_set_rec(doc, segs.clone(), 0u64, json_set_operand(args[pi + 1u64].clone())).clone()
                     }
                 } else {

@@ -9573,21 +9573,7 @@ priv fn query_information_schema(eng: Engine, tbl_k: str, eff_alias: str) -> (Ve
                             ])
                             ki = ki + 1u64
                         }
-                        let ci: u64 = 0u64
-                        let ccount = t.checks.len()
-                        while ci < t.cols.len() {
-                            if t.cols[ci].check_expr is .Some(ce) {
-                                ccount = ccount + 1u64
-                                rows.push([
-                                    .Text("def"),
-                                    .Text(dname.clone()),
-                                    .Text(tname.clone()),
-                                    .Text("${tname}_chk_${ccount}"),
-                                    .Text(expr_to_sql(ce.clone())),
-                                ])
-                            }
-                            ci = ci + 1u64
-                        }
+
                     }
                     ti = ti + 1u64
                 }
