@@ -199,6 +199,25 @@ function check(label, cond, extra) {
       check("overflow USING keys raise error, never match silently", threw, "no error raised");
     }
 
+    // 6k. unknown USING col errors through INSERT ... SELECT and EXISTS subqueries
+    {
+      let threw = false;
+      try {
+        await c.query("CREATE TABLE insdst (id INT)");
+        await c.query("INSERT INTO insdst SELECT uu1.id FROM uu1 JOIN uu2 USING (rate, typo_col)");
+      } catch (e) { threw = /using clause|Unknown column/i.test(e.message); }
+      check("INSERT ... SELECT surfaces unknown USING column", threw, "no error");
+      const [[cnt]] = await c.query("SELECT COUNT(*) c FROM insdst");
+      check("failed INSERT ... SELECT inserted nothing", cnt.c === 0, String(cnt.c));
+    }
+    {
+      let threw = false;
+      try {
+        await c.query("SELECT 1 FROM uu1 WHERE EXISTS (SELECT 1 FROM uu2 JOIN uu1 x USING (rate, typo_col))");
+      } catch (e) { threw = /using clause|Unknown column/i.test(e.message); }
+      check("EXISTS subquery surfaces unknown USING column", threw, "no error");
+    }
+
     // 7. residual non-equi ON conjunct still applied on hash path
     const [r7] = await c.query(
       `SELECT p.id, COALESCE(agg.s,0) AS s FROM p LEFT JOIN (SELECT pid, SUM(q*pr) AS s FROM ch GROUP BY pid) agg ON p.id = agg.pid AND agg.s > 10.5 ORDER BY p.id`

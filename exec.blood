@@ -326,10 +326,196 @@ priv fn execute_sql_internal(
     let stmt = parse_sql(trimmed) catch {
         e => return .Err { code: 1064u16, sqlstate: "42000", msg: "SQL parse error at ${e.pos}: ${e.msg}" }
     }
-    execute_stmt(mut eng, mut sess, stmt, trimmed, params, log_wal)
+    let res = execute_stmt(mut eng, mut sess, stmt, trimmed, params, log_wal)
+    // USING validation happens deep inside join execution (including
+    // subqueries, EXISTS and INSERT ... SELECT source selects) where no error
+    // channel exists — surface it centrally here for every statement shape.
+    if !sess.using_error.is_empty() {
+        let uemsg = sess.using_error.clone()
+        sess.using_error = ""
+        if res is .Ok { .. } {
+            return .Err { code: 1054u16, sqlstate: "42S22", msg: uemsg }
+        }
+    }
+    res
+}
+
+// Static USING-column validation: unknown columns must error (1054) even when
+// the join runs inside a subquery on a cloned session, where the runtime
+// validation marker cannot propagate out. Walks every select reachable from
+// the statement — from/join factors, WHERE/item/ON expression subqueries —
+// and checks base-table factors against their schemas. Derived-table output
+// columns are validated at runtime by exec_join when both sides are non-empty.
+priv fn validate_expr_using(eng: Engine, sess: Session, e: Expr) -> Option<str> needs { std.sys.Clock } {
+    match e {
+        .InSubquery { query, .. } => validate_select_using(eng, sess, query),
+        .Exists { query, .. } => validate_select_using(eng, sess, query),
+        .Subquery(sub) => validate_select_using(eng, sess, sub),
+        .Binary { left, right, .. } => {
+            if validate_expr_using(eng, sess, left) is .Some(m) { return .Some(m) }
+            validate_expr_using(eng, sess, right)
+        }
+        .Unary { expr, .. } => validate_expr_using(eng, sess, expr),
+        .Func { args, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                if validate_expr_using(eng, sess, args[i]) is .Some(m) { return .Some(m) }
+                i = i + 1u64
+            }
+            .None
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(o) {
+                if validate_expr_using(eng, sess, o) is .Some(m) { return .Some(m) }
+            }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if validate_expr_using(eng, sess, branches[i].cond) is .Some(m) { return .Some(m) }
+                if validate_expr_using(eng, sess, branches[i].then_expr) is .Some(m) { return .Some(m) }
+                i = i + 1u64
+            }
+            if else_expr is .Some(ee) { return validate_expr_using(eng, sess, ee) }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn validate_factor_using(eng: Engine, sess: Session, tf: TableFactor) -> Option<str> needs { std.sys.Clock } {
+    if tf is .Subquery { query, .. } {
+        return validate_select_using(eng, sess, query)
+    }
+    .None
+}
+
+// check one join's using columns against base-table schemas (side-independent):
+// every using column must exist on BOTH inputs when both are base tables.
+priv fn validate_join_using(eng: Engine, sess: Session, jc: JoinClause) -> Option<str> needs { std.sys.Clock } {
+    if jc.using_cols.len() == 0u64 { return .None }
+    // validate nested subqueries regardless
+    if jc.right is .Subquery { query, .. } {
+        if validate_select_using(eng, sess, query) is .Some(m) { return .Some(m) }
+    }
+    if jc.on_expr is .Some(oe) {
+        if validate_expr_using(eng, sess, oe) is .Some(m) { return .Some(m) }
+    }
+    if jc.right is .Base { db, name, .. } {
+        let db_k = resolve_db(db, sess)
+        let tbl_k = ascii_to_lower(name)
+        if eng.dbs.get_view(db_k) is .Some(d) {
+            if d.tables.get_view(tbl_k) is .Some(t) {
+                let ui: u64 = 0u64
+                while ui < jc.using_cols.len() {
+                    if t.col_index(ascii_to_lower(jc.using_cols[ui])) is .None {
+                        return .Some("Unknown column '${jc.using_cols[ui]}' in 'using clause'")
+                    }
+                    ui = ui + 1u64
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn validate_select_using(eng: Engine, sess: Session, sel: SelectStmt) -> Option<str> needs { std.sys.Clock } {
+    // Accumulate left-input base tables across the join chain: each using
+    // column must exist on its own join's right input AND somewhere in the
+    // accumulated left input. Un-checkable factors (derived/CTE) pass — the
+    // exec_join runtime validation covers them when rows are present.
+    let left_bases: Vec<(str, str)> = []
+    let left_has_derived = false
+    if sel.from is .Some(ftf) {
+        if validate_factor_using(eng, sess, ftf) is .Some(m) { return .Some(m) }
+        if ftf is .Base { db, name, .. } {
+            left_bases.push((resolve_db(db, sess), ascii_to_lower(name)))
+        } else {
+            left_has_derived = true
+        }
+    }
+    let ji: u64 = 0u64
+    while ji < sel.joins.len() {
+        let jc = sel.joins[ji]
+        if validate_join_using(eng, sess, jc) is .Some(m) { return .Some(m) }
+        if jc.using_cols.len() > 0u64 && !left_has_derived && left_bases.len() > 0u64 {
+            let ui: u64 = 0u64
+            while ui < jc.using_cols.len() {
+                let ulow = ascii_to_lower(jc.using_cols[ui])
+                let found_left = false
+                let all_real = true
+                let bi: u64 = 0u64
+                while bi < left_bases.len() {
+                    let resolved = false
+                    if eng.dbs.get_view(left_bases[bi].0) is .Some(d) {
+                        if d.tables.get_view(left_bases[bi].1) is .Some(t) {
+                            resolved = true
+                            if t.col_index(ulow.clone()) is .Some(_) { found_left = true }
+                        }
+                    }
+                    if !resolved { all_real = false }
+                    bi = bi + 1u64
+                }
+                if found_left { all_real = all_real }
+                if all_real && !found_left {
+                    return .Some("Unknown column '${jc.using_cols[ui]}' in 'using clause'")
+                }
+                ui = ui + 1u64
+            }
+        }
+        if jc.right is .Base { db, name, .. } {
+            left_bases.push((resolve_db(db, sess), ascii_to_lower(name)))
+        } else {
+            left_has_derived = true
+        }
+        ji = ji + 1u64
+    }
+    if sel.where_expr is .Some(w) {
+        if validate_expr_using(eng, sess, w) is .Some(m) { return .Some(m) }
+    }
+    let ii: u64 = 0u64
+    while ii < sel.items.len() {
+        if validate_expr_using(eng, sess, sel.items[ii].expr) is .Some(m) { return .Some(m) }
+        ii = ii + 1u64
+    }
+    .None
 }
 
 pub fn execute_stmt(
+    mut eng: Engine,
+    mut sess: Session,
+    stmt: Stmt,
+    raw_sql: str,
+    params: [Value],
+    log_wal: bool,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock } {
+    // Static pre-validation of USING columns, covering subqueries whose joins
+    // execute on cloned sessions where the runtime marker cannot propagate.
+    if stmt is .Select(s0) {
+        if validate_select_using(eng, sess, s0) is .Some(um) {
+            return .Err { code: 1054u16, sqlstate: "42S22", msg: um }
+        }
+    }
+    if stmt is .Insert { select_src, .. } {
+        if select_src is .Some(s1) {
+            if validate_select_using(eng, sess, s1) is .Some(um) {
+                return .Err { code: 1054u16, sqlstate: "42S22", msg: um }
+            }
+        }
+    }
+    let res = execute_stmt_core(mut eng, mut sess, stmt, raw_sql, params, log_wal)
+    // USING validation happens deep inside join execution (including
+    // subqueries, EXISTS and INSERT ... SELECT source selects) where no error
+    // channel exists — surface it centrally here for every statement shape.
+    if !sess.using_error.is_empty() {
+        let uemsg = sess.using_error.clone()
+        sess.using_error = ""
+        if res is .Ok { .. } {
+            return .Err { code: 1054u16, sqlstate: "42S22", msg: uemsg }
+        }
+    }
+    res
+}
+
+priv fn execute_stmt_core(
     mut eng: Engine,
     mut sess: Session,
     stmt: Stmt,
