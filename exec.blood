@@ -3207,7 +3207,10 @@ priv fn try_indexed_scan(
                 }
             }
         }
-        if extract_range_pred(w, tbl_k, tbl_k, eng, sess, params) is .Some((col_name, lo_val, hi_val)) {
+        // range and full-text probes do not merge the transaction overlay, so
+        // they are only safe before this transaction has written the table —
+        // otherwise committed-only candidates would overwrite uncommitted work
+        if !tx_touches_table(sess.tx, db_k, tbl_k) && extract_range_pred(w, tbl_k, tbl_k, eng, sess, params) is .Some((col_name, lo_val, hi_val)) {
             if Value.as_i64(lo_val) is .Some(lo_i) && Value.as_i64(hi_val) is .Some(hi_i) {
                 let width_u: u64 = if hi_i >= lo_i { hi_i.to_u64() - lo_i.to_u64() } else { 9999u64 }
                 if hi_i >= lo_i && width_u <= 4096u64 {
@@ -3262,7 +3265,7 @@ priv fn try_indexed_scan(
                 }
             }
         }
-        if extract_match_query(w, eng, sess, params) is .Some(q_text) {
+        if !tx_touches_table(sess.tx, db_k, tbl_k) && extract_match_query(w, eng, sess, params) is .Some(q_text) {
             if eng.dbs.get_view(db_k) is .Some(d) {
                 if d.tables.get_view(tbl_k) is .Some(t) {
                     if t.fulltext.len() > 0u64 {

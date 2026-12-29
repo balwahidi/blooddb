@@ -130,6 +130,34 @@ await conn.query("INSERT INTO fl1 VALUES (1, 1.50)");
 const [fr1] = await conn.query('SELECT id FROM fl1 WHERE dc = CAST(1.5 AS DOUBLE)');
 chk('float probe on decimal column correct', fr1.length === 1);
 
+
+// range scans inside a tx that touched the table must still see overlay rows
+await conn.query('CREATE TABLE rg1 (id INT PRIMARY KEY, g INT, KEY ix_g1 (g))');
+await conn.query('INSERT INTO rg1 VALUES (1, 5), (2, 10)');
+await conn.query('BEGIN');
+await conn.query('INSERT INTO rg1 VALUES (3, 7)');
+const [rr1] = await conn.query('SELECT id FROM rg1 WHERE g >= 5 AND g <= 8 ORDER BY id');
+chk('range scan sees tx-inserted row', rr1.length === 2 && Number(rr1[0].id) === 1 && Number(rr1[1].id) === 3);
+// and a range update must not overwrite uncommitted changes with stale rows
+await conn.query('UPDATE rg1 SET g = g + 100 WHERE id = 3');
+await conn.query('UPDATE rg1 SET g = g + 1 WHERE g >= 5 AND g <= 200');
+const [rr2] = await conn.query('SELECT g FROM rg1 WHERE id = 3');
+chk('range update preserves overlay state', Number(rr2[0].g) === 108);
+await conn.query('ROLLBACK');
+
+// huge decimals whose scale-6 normalization overflows: stored/probe keys consistent
+await conn.query('CREATE TABLE hd1 (id INT PRIMARY KEY, dc DECIMAL(20,2), KEY ix_hd1 (dc))');
+await conn.query('CREATE TABLE hd2 (id INT PRIMARY KEY, ref DECIMAL(20,2), KEY ix_hd2 (ref), CONSTRAINT fk_hd2 FOREIGN KEY (ref) REFERENCES hd1 (dc))');
+await conn.query("INSERT INTO hd1 VALUES (1, 999999999999999.99)");
+let eh1 = null;
+try { await conn.query("INSERT INTO hd2 VALUES (1, 999999999999999.99)") } catch (e) { eh1 = e.errno }
+chk('huge decimal exact fk accepted', eh1 === null);
+let eh2 = null;
+try { await conn.query("INSERT INTO hd2 VALUES (2, 999999999999999.98)") } catch (e) { eh2 = e.errno }
+chk('huge decimal mismatch enforced', eh2 === 1452);
+const [hr1] = await conn.query("SELECT id FROM hd1 WHERE dc = 999999999999999.99");
+chk('huge decimal point lookup hit', hr1.length === 1);
+
 console.log(`oltp-fk: ${pass} pass ${fail} fail`);
 await conn.end();
 await conn2.end();
