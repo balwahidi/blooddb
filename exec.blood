@@ -4541,6 +4541,82 @@ priv fn jg_sort_perm(rows: [JoinedRow], ocols: [u64], odesc: [bool]) -> Vec<u64>
     idx
 }
 
+// Strict WHERE-column validation for joined grouping: every column must
+// unambiguously belong to the probe side. A qualified reference is valid only
+// when its qualifier is the probe side's exposed name AND that name is not
+// also the build side's exposed name; a bare column must exist in the probe
+// table and must not exist in the build table at all.
+priv fn jg_col_in_table(bt: Table, name_l: str) -> bool {
+    let i: u64 = 0u64
+    while i < bt.cols.len() {
+        if ascii_to_lower(bt.cols[i].name) == name_l { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn jg_where_cols_probe_only(e: Expr, pt: Table, bt: Table, probe_exposed: str, build_exposed: str) -> bool {
+    match e {
+        .Lit(_) | .Placeholder(_) => true,
+        .Col { table, name } => {
+            let nl = ascii_to_lower(name)
+            if table.is_empty() {
+                if !jg_col_in_table(pt, nl) { return false }
+                return !jg_col_in_table(bt, nl)
+            }
+            let tl = ascii_to_lower(table)
+            if tl != probe_exposed { return false }
+            if tl == build_exposed { return false }
+            jg_col_in_table(pt, nl)
+        }
+        .Unary { expr, .. } => jg_where_cols_probe_only(expr, pt, bt, probe_exposed, build_exposed),
+        .Binary { left, right, .. } => {
+            jg_where_cols_probe_only(left, pt, bt, probe_exposed, build_exposed) && jg_where_cols_probe_only(right, pt, bt, probe_exposed, build_exposed)
+        }
+        .IsNull { expr, .. } => jg_where_cols_probe_only(expr, pt, bt, probe_exposed, build_exposed),
+        .Between { expr, lo, hi, .. } => {
+            jg_where_cols_probe_only(expr, pt, bt, probe_exposed, build_exposed) && jg_where_cols_probe_only(lo, pt, bt, probe_exposed, build_exposed) && jg_where_cols_probe_only(hi, pt, bt, probe_exposed, build_exposed)
+        }
+        .InList { expr, list, .. } => {
+            if !jg_where_cols_probe_only(expr, pt, bt, probe_exposed, build_exposed) { return false }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if !jg_where_cols_probe_only(list[i], pt, bt, probe_exposed, build_exposed) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        .Like { expr, pattern, .. } => {
+            jg_where_cols_probe_only(expr, pt, bt, probe_exposed, build_exposed) && jg_where_cols_probe_only(pattern, pt, bt, probe_exposed, build_exposed)
+        }
+        .Func { args, .. } => {
+            let i: u64 = 0u64
+            while i < args.len() {
+                if !jg_where_cols_probe_only(args[i], pt, bt, probe_exposed, build_exposed) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(oe) {
+                if !jg_where_cols_probe_only(oe, pt, bt, probe_exposed, build_exposed) { return false }
+            }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if !jg_where_cols_probe_only(branches[i].cond, pt, bt, probe_exposed, build_exposed) { return false }
+                if !jg_where_cols_probe_only(branches[i].then_expr, pt, bt, probe_exposed, build_exposed) { return false }
+                i = i + 1u64
+            }
+            if else_expr is .Some(ee) {
+                if !jg_where_cols_probe_only(ee, pt, bt, probe_exposed, build_exposed) { return false }
+            }
+            true
+        }
+        .Cast { expr, .. } => jg_where_cols_probe_only(expr, pt, bt, probe_exposed, build_exposed),
+        _ => false,
+    }
+}
+
 // Streaming grouped aggregation over a single inner equi-join where the GROUP
 // BY columns live on the probe side (not the join key). The build side only
 // contributes join-key multiplicity, so memory is build-keys plus per-group
@@ -4638,6 +4714,11 @@ priv fn try_fast_join_group_probe(
     // deterministic simple subset — anything else declines to the generic path
     if sel.where_expr is .Some(w0) {
         if !fast_expr_is_simple(w0, pt, ptbl_k, palias) { return .None }
+        let probe_exposed = if !palias.is_empty() { palias.clone() } else { ptbl_k.clone() }
+        let btbl_k2 = if probe_side == 1u64 { rtbl.clone() } else { ltbl.clone() }
+        let balias2 = if probe_side == 1u64 { ralias.clone() } else { lalias.clone() }
+        let build_exposed = if !balias2.is_empty() { balias2.clone() } else { btbl_k2.clone() }
+        if !jg_where_cols_probe_only(w0, pt, bt, probe_exposed, build_exposed) { return .None }
     }
 
     // group key probe column indices
@@ -4750,23 +4831,44 @@ priv fn try_fast_join_group_probe(
                 } else { return .None }
             } else { return .None }
         } else if oe.expr is .Col { table, name } {
-            // a table qualifier is accepted only when it names the probe side:
-            // every orderable output column is probe-derived, so anything else
-            // is either meaningless here or ambiguous — decline those
+            // a table qualifier is accepted only when it names the probe side's
+            // exposed name; a qualified key then resolves ONLY to the actual
+            // projected group-key source column — never to output aliases,
+            // which SQL reserves for the unqualified namespace
             if !table.is_empty() {
                 let qt = ascii_to_lower(table)
                 let ptbl_chk = if probe_side == 1u64 { ltbl.clone() } else { rtbl.clone() }
                 let pal_chk = if probe_side == 1u64 { lalias.clone() } else { ralias.clone() }
                 if qt != ptbl_chk && qt != pal_chk { return .None }
-            }
-            let oname = ascii_to_lower(name)
-            let ai2: u64 = 0u64
-            while ai2 < sel.items.len() {
-                if ascii_to_lower(select_item_name(sel.items[ai2], ai2)) == oname {
-                    oc = ai2
-                    break
+                let oname_q = ascii_to_lower(name)
+                let gpos_hit: u64 = 1_844_674_407_370_000_000u64
+                let gx2: u64 = 0u64
+                while gx2 < gcols.len() {
+                    if ascii_to_lower(pt.cols[gcols[gx2]].name) == oname_q {
+                        gpos_hit = gx2
+                        break
+                    }
+                    gx2 = gx2 + 1u64
                 }
-                ai2 = ai2 + 1u64
+                if gpos_hit == 1_844_674_407_370_000_000u64 { return .None }
+                let ai3: u64 = 0u64
+                while ai3 < sel.items.len() {
+                    if item_kind[ai3] == 1u64 && item_aux[ai3] == gpos_hit {
+                        oc = ai3
+                        break
+                    }
+                    ai3 = ai3 + 1u64
+                }
+            } else {
+                let oname = ascii_to_lower(name)
+                let ai2: u64 = 0u64
+                while ai2 < sel.items.len() {
+                    if ascii_to_lower(select_item_name(sel.items[ai2], ai2)) == oname {
+                        oc = ai2
+                        break
+                    }
+                    ai2 = ai2 + 1u64
+                }
             }
         } else { return .None }
         if oc == 1_844_674_407_370_000_000u64 { return .None }
@@ -4843,20 +4945,22 @@ priv fn try_fast_join_group_probe(
                 if pg.alive[si] == 1u8 {
                     seen_p = seen_p + 1u64
                     let row_vals = pg.flat.view_of()[si * pg.ncols..si * pg.ncols + pg.lens[si].to_u64()]
-                    let row_wanted = true
-                    if sel.where_expr is .Some(wp) {
-                        if fast_eval_simple_expr(wp, pt, ptbl_k, palias, row_vals, sess, params) is .Some(wv) {
-                            row_wanted = where_truthy(mut sess, wv)
-                        } else {
-                            bail = true
-                            row_wanted = false
-                        }
-                    }
-                    if row_wanted && pkci < pg.lens[si].to_u64() {
+                    if pkci < pg.lens[si].to_u64() {
                         let pkv = pg.flat[si * pg.ncols + pkci].clone()
                         if pkv is .Int(kn) {
                             let mult: u64 = if key_mult.lookup(kn) is .Some(m9) { m9 } else { 0u64 }
-                            if mult > 0u64 {
+                            // join-then-WHERE semantics: unmatched probe rows produce no
+                            // joined row, so the predicate never evaluates for them
+                            let row_wanted = mult > 0u64
+                            if row_wanted && sel.where_expr is .Some(wp) {
+                                if fast_eval_simple_expr(wp, pt, ptbl_k, palias, row_vals, sess, params) is .Some(wv) {
+                                    row_wanted = where_truthy(mut sess, wv)
+                                } else {
+                                    bail = true
+                                    row_wanted = false
+                                }
+                            }
+                            if row_wanted && mult > 0u64 {
                                 let kvals: Vec<Value> = []
                                 let gci: u64 = 0u64
                                 while gci < gcols.len() {
