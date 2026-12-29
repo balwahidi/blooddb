@@ -3197,7 +3197,23 @@ priv fn try_indexed_scan(
                             .Int(_) | .Float(_) | .Dec(_) => true,
                             _ => false,
                         }
-                        if !(is_text_col && is_num_val) {
+                        // a rounded DOUBLE probe on an integer column is only exact
+                        // when finite, integral, and strictly below 2^53 — beyond
+                        // that several BIGINTs round to the same double and the
+                        // index probe would miss matches Value.cmp treats as equal
+                        let float_int_unsafe = false
+                        if val is .Float(fv) {
+                            let is_int_col = match t.cols[ci].ty {
+                                .TinyInt | .SmallInt | .Int | .BigInt => true,
+                                _ => false,
+                            }
+                            if is_int_col {
+                                if !std.f64.is_finite(fv) || fv != std.f64.trunc(fv) || fv <= -9007199254740992.0 || fv >= 9007199254740992.0 {
+                                    float_int_unsafe = true
+                                }
+                            }
+                        }
+                        if !(is_text_col && is_num_val) && !float_int_unsafe {
                             let lookup_val = coerce_value(val, t.cols[ci].ty)
                             // an overflow sentinel must never become an index probe key:
                             // the lookup would silently miss every row, hiding the pending

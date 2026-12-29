@@ -178,6 +178,22 @@ check("const-key LEFT JOIN padding on no kv match", rpad3.length === 1 && rpad3[
   await c.query(`DROP TABLE ovf_o`);
 }
 
+
+// regression: rounded DOUBLE probes on integer columns at/above 2^53 must not miss BIGINT matches
+{
+  await c.query(`CREATE TABLE IF NOT EXISTS fp_bi (id BIGINT PRIMARY KEY, v INT)`);
+  await c.query(`DELETE FROM fp_bi`);
+  await c.query(`INSERT INTO fp_bi VALUES (9007199254740993, 1), (9007199254740992, 2), (5, 3)`);
+  const [q1] = await c.query(`SELECT v FROM fp_bi WHERE id = 9007199254740993`);
+  check("exact bigint probe hits only exact row", q1.length === 1 && q1[0].v === 1, JSON.stringify(q1));
+  const [q2] = await c.query(`SELECT v FROM fp_bi WHERE id = 9007199254740992.0`);
+  const [q3] = await c.query(`SELECT x.v FROM fp_bi x JOIN fp_bi y ON y.id = x.id WHERE x.id = 9007199254740992.0`);
+  check("float>=2^53 scan vs join probe parity", JSON.stringify(q2.map((x) => x.v).sort()) === JSON.stringify(q3.map((x) => x.v).sort()), JSON.stringify({ q2, q3 }));
+  const [q4] = await c.query(`SELECT v FROM fp_bi WHERE id = 5.0`);
+  check("small integral float probe exact", q4.length === 1 && q4[0].v === 3, JSON.stringify(q4));
+  await c.query(`DROP TABLE fp_bi`);
+}
+
 // RIGHT JOIN must NOT push down (correctness guard): right join shape still correct
 await c.query(`INSERT INTO child (id, parent_id, item_id, qty) VALUES (99999, 8888, 1, 1)`);
 const [rr] = await c.query(`SELECT a.id aid, c.id cid FROM parent a RIGHT JOIN child c ON c.parent_id = a.id WHERE a.id = 9999 OR c.id = 99999 ORDER BY cid`);
