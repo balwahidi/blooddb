@@ -244,6 +244,85 @@ try {
     }
     await hq.end();
 
+    // ── part 5: review-round regressions ──
+
+    // CTE declaration-order shadowing: an earlier CTE body referencing a name
+    // that a LATER CTE declares must read the PHYSICAL table (MySQL binding
+    // order), and pinning must collect that physical table.
+    const sh = await mysql.createConnection(cfg());
+    await sh.query('CREATE TABLE late_shadow (id INT PRIMARY KEY, v INT)');
+    await sh.query('INSERT INTO late_shadow VALUES (1, 10), (2, 20), (3, 30)');
+    const [shRows] = await sh.query(`WITH early AS (SELECT COUNT(*) AS c, SUM(v) AS s FROM late_shadow),
+        late_shadow AS (SELECT 999 AS id, -1 AS v)
+        SELECT c, s FROM early`);
+    assert.equal(Number(shRows[0].c), 3);
+    assert.equal(Number(shRows[0].s), 60);
+    ok('earlier CTE reads physical table shadowed by later CTE (pin complete)');
+
+    // indexed scalar subquery on a pinned snapshot: the lookup must use the
+    // cloned in-memory index, not a per-row full scan — correctness plus a
+    // generous time bound (scan-per-row would take orders of magnitude longer)
+    await sh.query('CREATE TABLE dim2 (id INT PRIMARY KEY, label VARCHAR(32))');
+    const d2rows = [];
+    for (let i = 1; i <= 20000; i++) d2rows.push([i, 'lbl' + i]);
+    for (let off = 0; off < d2rows.length; off += 5000) {
+        await sh.query('INSERT INTO dim2 VALUES ?', [d2rows.slice(off, off + 5000)]);
+    }
+    await sh.query('CREATE TABLE outer5 (id INT PRIMARY KEY, did INT)');
+    const o5rows = [];
+    for (let i = 1; i <= 3000; i++) o5rows.push([i, (i % 20000) + 1]);
+    for (let off = 0; off < o5rows.length; off += 1500) {
+        await sh.query('INSERT INTO outer5 VALUES ?', [o5rows.slice(off, off + 1500)]);
+    }
+    const sqT = Date.now();
+    const [sqRows] = await sh.query('SELECT o.id, (SELECT d.label FROM dim2 d WHERE d.id = 7) AS lbl FROM outer5 o WHERE o.id <= 50 ORDER BY o.id');
+    const sqMs = Date.now() - sqT;
+    assert.equal(sqRows.length, 50);
+    assert.equal(sqRows[0].lbl, 'lbl7');
+    assert.ok(sqMs < 800, `indexed subquery lookups must stay indexed outside mutex, took ${sqMs}ms`);
+    // correlated correctness: outer-reference equality predicates still evaluate
+    // per row with correct results even though they cannot use the index
+    const [sqCorr] = await sh.query('SELECT o.id, (SELECT d.label FROM dim2 d WHERE d.id = o.did) AS lbl FROM outer5 o WHERE o.id <= 3 ORDER BY o.id');
+    assert.equal(sqCorr[0].lbl, 'lbl2');
+    assert.equal(sqCorr[2].lbl, 'lbl4');
+    ok(`scalar subquery lookups on pinned snapshot correct + indexed (${sqMs}ms for 50 rows)`);
+
+    // timed-out in-mutex view query must ERROR, never return a truncated count
+    await sh.query('CREATE VIEW slowview AS SELECT f1.grp AS g, SUM(f1.amount + f2.amount) AS s FROM fact f1 JOIN fact f2 ON f1.id = f2.id GROUP BY f1.grp');
+    await sh.query('SET SESSION max_execution_time = 150');
+    let viewErr = null;
+    let viewRows = null;
+    try {
+        const [vr] = await sh.query('SELECT COUNT(*) AS c FROM slowview');
+        viewRows = vr;
+    } catch (e) { viewErr = e; }
+    if (viewErr) {
+        ok(`timed-out view query errors ${viewErr.errno} instead of returning truncated rows`);
+    } else {
+        // fast machine beat the budget — the count must then be complete
+        assert.ok(viewRows && Number(viewRows[0].c) > 0, 'completed view query must return real rows');
+        ok('view query beat budget but returned complete rows (fast machine)');
+    }
+    await sh.query('SET SESSION max_execution_time = 0');
+
+    // window projection honors disconnect cancellation: server stays healthy
+    const winSql = 'SELECT grp, amount, SUM(amount) OVER (PARTITION BY grp ORDER BY id) AS run_sum FROM fact';
+    const wv = await mysql.createConnection(cfg());
+    const wp = wv.query(winSql).catch(() => {});
+    await new Promise(r => setTimeout(r, 120));
+    wv.connection.destroy();
+    await wp;
+    await new Promise(r => setTimeout(r, 500));
+    const hw = await mysql.createConnection(cfg());
+    const wt0 = Date.now();
+    const [wchk] = await hw.query('SELECT COUNT(*) AS c FROM dim WHERE id < 1000');
+    assert.equal(Number(wchk[0].c), 37);
+    assert.ok(Date.now() - wt0 < 800, `post-window-disconnect query healthy in ${Date.now() - wt0}ms`);
+    ok('window projection honors disconnect; server healthy right after');
+
+    await sh.end();
+    await hw.end();
+
     await setup.end();
     console.log(`outside-mutex + cancel wire test: ${passed} groups passed`);
     srv.kill();

@@ -7478,6 +7478,9 @@ priv fn eval_window_func(
     let part_keys: Vec<Vec<u8>> = []
     let ri: u64 = 0u64
     while ri < rows.len() {
+        // cooperative cancellation: bail out promptly on disconnect/timeout;
+        // the outer snapshot wrapper converts the abort into error 1021
+        if ri % 256u64 == 0u64 && eng.is_snapshot_aborted() { return .Null }
         let vals: Vec<Value> = []
         let pi: u64 = 0u64
         while pi < spec.partition_by.len() {
@@ -7490,6 +7493,7 @@ priv fn eval_window_func(
     let part: Vec<u64> = []
     let ri2: u64 = 0u64
     while ri2 < rows.len() {
+        if ri2 % 256u64 == 0u64 && eng.is_snapshot_aborted() { return .Null }
         if window_bytes_eq(part_keys[row_ix], part_keys[ri2]) {
             part.push(ri2)
         }
@@ -10984,16 +10988,15 @@ priv fn factor_pin_collect(tf: TableFactor, sess: Session, mut out: Vec<(str, st
 }
 
 priv fn select_pin_collect(sel: SelectStmt, sess: Session, mut out: Vec<(str, str)>, mut cte_scope: Vec<str>) -> bool {
-    // CTE names become visible in order; walk each body with the growing scope
+    // CTE names bind incrementally in declaration order: a body can only see
+    // the CTEs declared BEFORE it, so an earlier body referencing a name that a
+    // later CTE declares reads the physical table — it must be pinned. Push
+    // each name into scope only after its own body is collected.
     let base_scope_len = cte_scope.len()
-    let ci: u64 = 0u64
-    while ci < sel.ctes.len() {
-        cte_scope.push(ascii_to_lower(sel.ctes[ci].name))
-        ci = ci + 1u64
-    }
     let bi: u64 = 0u64
     while bi < sel.ctes.len() {
         if !select_pin_collect(sel.ctes[bi].query, sess, mut out, mut cte_scope) { return false }
+        cte_scope.push(ascii_to_lower(sel.ctes[bi].name))
         bi = bi + 1u64
     }
     if sel.from is .Some(tf) {
@@ -11189,6 +11192,9 @@ pub fn try_pin_select_snapshot(
         let t_col_map: Map<str, u64> = Map.new()
         let t_live: u64 = 0u64
         let t_auto: i64 = 1
+        let t_pk_col: Option<u64> = .None
+        let t_pk_idx: Map<i64, u64> = Map.new()
+        let t_indexes: Vec<TableIndex> = []
         if eng.dbs.get_view(db_k) is .Some(d) {
             if d.tables.get_view(tbl_k) is .Some(t) {
                 ptid = t.page_table_id
@@ -11197,6 +11203,13 @@ pub fn try_pin_select_snapshot(
                 t_col_map = t.col_map.clone()
                 t_live = t.live_count
                 t_auto = t.auto_inc
+                // Index entries map values to page row-ids, and the pinned pages
+                // keep the same row-ids — so the in-memory index clone is valid
+                // verbatim on the snapshot and point lookups never degrade into
+                // per-row full scans inside subqueries.
+                t_pk_col = t.pk_int_col
+                t_pk_idx = t.pk_int_idx.clone()
+                t_indexes = t.indexes.clone()
             }
         }
         match eng.page_store.pin_table(ptid, now_ns, "select_ro") {
@@ -11217,9 +11230,9 @@ pub fn try_pin_select_snapshot(
                         free_slots: [],
                         live_count: t_live,
                         auto_inc: t_auto,
-                        pk_int_col: .None,
-                        pk_int_idx: Map.new(),
-                        indexes: [],
+                        pk_int_col: t_pk_col,
+                        pk_int_idx: move t_pk_idx,
+                        indexes: move t_indexes,
                         fulltext: [],
                         foreign_keys: [],
                         checks: [],

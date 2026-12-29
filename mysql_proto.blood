@@ -1941,10 +1941,23 @@ priv fn exec_stmt_with_lock_retry(
                     }
                 }
             }
-            let r = if sess.tx.active && eng.locks.wait_turn(sess.tx.tx_id) == 2u64 {
+            let r0 = if sess.tx.active && eng.locks.wait_turn(sess.tx.tx_id) == 2u64 {
                 ExecResult.Err { code: 1205u16, sqlstate: "HY000", msg: "Queued behind earlier row lock waiter" }
             } else {
                 execute_stmt(mut eng, mut sess, stmt, raw_sql, params, true)
+            }
+            // Aborted scans bail out of their loops and return truncated rows —
+            // while the cancel flag is still pushed and the deadline still set,
+            // convert a silently truncated success into the explicit abort error
+            // (the pinned-snapshot path does the same in exec_select_on_snapshot).
+            let r = if cancelable_read && eng.is_snapshot_aborted() {
+                if r0 is .Rows { .. } {
+                    ExecResult.Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot cancelled or expired under retention pressure" }
+                } else {
+                    r0
+                }
+            } else {
+                r0
             }
             if cancelable_read {
                 eng.snap_deadline_ns = saved_dl
