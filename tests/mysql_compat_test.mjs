@@ -413,6 +413,13 @@ chk('greatest/least byte comparison order-independent', g1.length === 1 && gstr(
 // binary promotion returns bytes: downstream comparison stays case-sensitive
 const [g2b] = await conn.query("SELECT GREATEST('a', 'B', CONVERT('x' USING binary)) = 'X' AS ci_hit, GREATEST('a', 'B', CONVERT('x' USING binary)) = CONVERT('x' USING binary) AS bin_hit");
 chk('binary extrema winner stays case-sensitive bytes', g2b.length === 1 && Number(g2b[0].ci_hit) === 0 && Number(g2b[0].bin_hit) === 1, g2b);
+// binary digit strings coerce numerically into numeric columns (never zero)
+await conn.query('DROP TABLE IF EXISTS bnum_t');
+await conn.query('CREATE TABLE bnum_t (i INT, d DECIMAL(10,2), f DOUBLE)');
+await conn.query("INSERT INTO bnum_t VALUES (GREATEST('42', CONVERT('10' USING binary)), CONVERT('3.25' USING binary), CONVERT('2.5' USING binary))");
+const [bn] = await conn.query('SELECT i, d, f FROM bnum_t');
+chk('binary digits coerce numerically on insert', bn.length === 1 && Number(bn[0].i) === 42 && Number(bn[0].d) === 3.25 && Number(bn[0].f) === 2.5, bn);
+
 
 
 
