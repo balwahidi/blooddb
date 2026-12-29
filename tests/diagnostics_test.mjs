@@ -3,7 +3,11 @@ import mysql from 'mysql2/promise.js';
 import { spawn } from 'child_process';
 import fs from 'fs';
 fs.rmSync('/tmp/diag-data', { recursive: true, force: true });
-const srv = spawn('/home/ubuntu/repos/blooddb-pr/blooddb', ['--port', '3399', '--data', '/tmp/diag-data', '--db', 'd1', '--wait-timeout', '60'], { env: { ...process.env, BLOODDB_PASSWORD: 'pw' }, stdio: ['ignore', 'ignore', 'pipe'] });
+// binary path: env override or the repo build output resolved from this file
+import { fileURLToPath } from 'url';
+import path from 'path';
+const BIN = process.env.BLOODDB_BIN || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'blooddb');
+const srv = spawn(BIN, ['--port', '3399', '--data', '/tmp/diag-data', '--db', 'd1', '--wait-timeout', '60'], { env: { ...process.env, BLOODDB_PASSWORD: 'pw' }, stdio: ['ignore', 'ignore', 'pipe'] });
 let logs = '';
 srv.stderr.on('data', d => logs += d);
 await new Promise(r => setTimeout(r, 1200));
