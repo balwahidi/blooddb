@@ -457,6 +457,22 @@ try {
     ok('dense non-unique range topk correct');
     await f9.end();
 
+    // ── part 10: fulltext index selection regression ──
+    const f10 = await mysql.createConnection(cfg());
+    await f10.query('CREATE TABLE ftm (id BIGINT PRIMARY KEY, c1 TEXT, c2 TEXT, FULLTEXT KEY f1 (c1), FULLTEXT KEY f2 (c2))');
+    await f10.query("INSERT INTO ftm VALUES (9007199254740992, 'alpha beta', 'gamma delta'), (9007199254740993, 'alpha beta', 'zeta eta')");
+    // inexact BIGINT equality (lossy double) + MATCH on c2 — the probe must
+    // use the f2 (c2) index; using f1 would omit the 'gamma' row entirely
+    const [fm] = await f10.execute("SELECT id FROM ftm WHERE id = ? AND MATCH(c2) AGAINST('gamma')", [9007199254740992.0]);
+    assert.equal(fm.length, 1);
+    assert.equal(Number(fm[0].id), 9007199254740992);
+    ok('fulltext probe uses the MATCH-column index');
+    // MATCH on c1 still works through its own index
+    const [fm1] = await f10.query("SELECT id FROM ftm WHERE MATCH(c1) AGAINST('alpha') ORDER BY id");
+    assert.equal(fm1.length, 2);
+    ok('first fulltext index still probes correctly');
+    await f10.end();
+
     await sh.end();
     await hw.end();
 

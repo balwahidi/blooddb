@@ -3067,11 +3067,19 @@ priv fn tx_touches_table(tx: TxOverlay, db_k: str, tbl_k: str) -> bool {
     false
 }
 
-priv fn extract_match_query(w: Expr, eng: Engine, sess: Session, params: [Value]) -> Option<str> needs { std.sys.Clock } {
+priv fn extract_match_query(w: Expr, eng: Engine, sess: Session, params: [Value]) -> Option<(Vec<str>, str)> needs { std.sys.Clock } {
     match w {
-        .MatchAgainst { query, .. } => {
+        .MatchAgainst { cols, query, .. } => {
             let qv = eval_expr(eng, sess, query, EvalRow.empty(), params)
-            .Some(Value.to_text(qv))
+            let cnames: Vec<str> = []
+            let ci: u64 = 0u64
+            while ci < cols.len() {
+                if cols[ci] is .Col { name: cn, .. } {
+                    cnames.push(cn.clone())
+                }
+                ci = ci + 1u64
+            }
+            .Some((move cnames, Value.to_text(qv)))
         }
         .Binary { op, left, right } => {
             if op == .And {
@@ -3229,11 +3237,41 @@ priv fn try_indexed_scan(
                 }
             }
         }
-        if extract_match_query(w, eng, sess, params) is .Some(q_text) {
+        if extract_match_query(w, eng, sess, params) is .Some((mcols, q_text)) {
             if eng.dbs.get_view(db_k) is .Some(d) {
                 if d.tables.get_view(tbl_k) is .Some(t) {
+                    // The probe must use the FULLTEXT index whose column list is
+                    // exactly the MATCH column list — searching the wrong index
+                    // omits every matching row, and downstream filtering cannot
+                    // recover rows the probe never produced. No matching index
+                    // means no fulltext probe at all (fall back to full scan).
+                    let ft_pick: i64 = -1
                     if t.fulltext.len() > 0u64 {
-                        let rids = t.fulltext[0].search_candidates(q_text)
+                        let fi: u64 = 0u64
+                        while fi < t.fulltext.len() && ft_pick < 0 {
+                            let fx = t.fulltext[fi]
+                            if fx.col_idxs.len() == mcols.len() {
+                                let all_hit = true
+                                let mi: u64 = 0u64
+                                while mi < mcols.len() {
+                                    if t.col_index(ascii_to_lower(mcols[mi])) is .Some(mc_idx) {
+                                        let present = false
+                                        let xi: u64 = 0u64
+                                        while xi < fx.col_idxs.len() {
+                                            if fx.col_idxs[xi] == mc_idx { present = true; break }
+                                            xi = xi + 1u64
+                                        }
+                                        if !present { all_hit = false; break }
+                                    } else { all_hit = false; break }
+                                    mi = mi + 1u64
+                                }
+                                if all_hit { ft_pick = fi.to_i64() }
+                            }
+                            fi = fi + 1u64
+                        }
+                    }
+                    if ft_pick >= 0 {
+                        let rids = t.fulltext[ft_pick.to_u64()].search_candidates(q_text)
                         let out: Vec<LiveRow> = []
                         let i: u64 = 0u64
                         while i < rids.len() {
