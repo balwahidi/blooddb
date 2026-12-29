@@ -400,6 +400,37 @@ try {
     ok('bounded top-k correct with aliased ordering');
     await f7.end();
 
+    // ── part 8: review round 4 regressions ──
+    const f8 = await mysql.createConnection(cfg());
+
+    // exact-range integral DOUBLE probes stay fast AND correct (mysql2 hot path)
+    const [exq] = await f8.execute('SELECT id FROM fact WHERE id = ?', [7]);
+    assert.equal(exq.length, 1);
+    assert.equal(Number(exq[0].id), 7);
+    ok('integral double probe exact match');
+
+    // fractional double probes match nothing (no integer equals 7.5)
+    const [frq] = await f8.execute('SELECT id FROM fact WHERE id = ?', [7.5]);
+    assert.equal(frq.length, 0);
+    ok('fractional double probe empty');
+
+    // NaN must never match any row (Value.cmp no longer treats NaN as equal)
+    const [nnq] = await f8.execute('SELECT id FROM fact WHERE id = ?', [NaN]);
+    assert.equal(nnq.length, 0, 'NaN probe must be empty');
+    ok('NaN equality matches no rows');
+
+    // lossy-range doubles still scan with float semantics (2^53 both rows)
+    const [lfq] = await f8.execute('SELECT id FROM bigf WHERE id = ? ORDER BY v', [9007199254740992.0]);
+    assert.ok(lfq.length === 2, `lossy double probe must match both rows, got ${lfq.length}`);
+    ok('lossy double probe full-scan semantics');
+
+    // narrow indexed range + ORDER BY ... LIMIT correct
+    const [rgq] = await f8.query('SELECT id FROM fact WHERE id >= 5 AND id <= 9 ORDER BY id DESC LIMIT 2');
+    assert.equal(rgq.length, 2);
+    assert.equal(Number(rgq[0].id), 9);
+    ok('indexed range ordered limit correct');
+    await f8.end();
+
     await sh.end();
     await hw.end();
 

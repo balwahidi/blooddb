@@ -3120,7 +3120,17 @@ priv fn try_indexed_scan(
                             .Int | .BigInt | .TinyInt | .SmallInt => true,
                             _ => false,
                         }
-                        if val is .Float(_) && is_int_col_ty { return .None }
+                        // A float probe against an integer column is exact only
+                        // for finite integral values strictly inside 2^53 —
+                        // the common mysql2 prepared-statement case, where JS
+                        // numbers bind as DOUBLE. Those probe the index directly.
+                        // Anything else (NaN, fractional, or |f| >= 2^53 where
+                        // distinct integers round to one double) must fall back
+                        // to full evaluation, which uses row comparison semantics.
+                        if val is .Float(fp) && is_int_col_ty {
+                            let exact = fp == fp && fp > -9007199254740992.0 && fp < 9007199254740992.0 && fp.to_i64().to_f64() == fp
+                            if !exact { return .None }
+                        }
                         if !(is_text_col && is_num_val) {
                             let lookup_val = coerce_value(val, t.cols[ci].ty)
                             // an overflow sentinel must never become an index probe key:
@@ -4907,6 +4917,33 @@ priv fn try_fast_topk_select(
                             }
                         }
                         if pk_hit || mut_hit { return .None }
+                    }
+                }
+                // A narrow indexed range is cheaper than materializing and
+                // sorting the whole table for a small LIMIT — mirror the range
+                // usability of try_indexed_scan (integer column, width <= 4096).
+                if extract_range_pred(wtop, tbl_k, tbl_k, eng, sess, params) is .Some((col_tr, lo_tr, hi_tr)) {
+                    if Value.as_i64(lo_tr) is .Some(lo_i) && Value.as_i64(hi_tr) is .Some(hi_i) {
+                        if hi_i >= lo_i && (hi_i.to_u64() - lo_i.to_u64()) <= 4096u64 {
+                            if t.col_index(ascii_to_lower(col_tr)) is .Some(ci_tr) {
+                                let is_int_tr = match t.cols[ci_tr].ty {
+                                    .Int | .BigInt | .TinyInt | .SmallInt => true,
+                                    _ => false,
+                                }
+                                if is_int_tr {
+                                    let pk_tr = t.pk_int_col is .Some(pk_c2) && pk_c2 == ci_tr
+                                    let idx_tr = false
+                                    if !pk_tr {
+                                        let yi: u64 = 0u64
+                                        while yi < t.indexes.len() {
+                                            if t.indexes[yi].col_idxs.len() == 1u64 && t.indexes[yi].col_idxs[0] == ci_tr { idx_tr = true; break }
+                                            yi = yi + 1u64
+                                        }
+                                    }
+                                    if pk_tr || idx_tr { return .None }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -11151,20 +11188,28 @@ priv fn is_fast_indexed_single_table_select(
                         .Int(_) | .Float(_) | .Dec(_) => true,
                         _ => false,
                     }
-                    if eq_text_col && eq_num_val { return false }
                     let eq_int_col = match t.cols[ci].ty {
                         .Int | .BigInt | .TinyInt | .SmallInt => true,
                         _ => false,
                     }
-                    if eq_val is .Float(_) && eq_int_col { return false }
-                    if t.pk_int_col is .Some(pk_ci) && pk_ci == ci { return true }
-                    let ii: u64 = 0u64
-                    while ii < t.indexes.len() {
-                        if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci {
-                            return true
+                    // exact-range integral floats probe exactly; other floats decline
+                    let float_inexact = if eq_val is .Float(fp) && eq_int_col {
+                        !(fp == fp && fp > -9007199254740992.0 && fp < 9007199254740992.0 && fp.to_i64().to_f64() == fp)
+                    } else { false }
+                    let eq_usable = !(eq_text_col && eq_num_val) && !float_inexact
+                    if eq_usable {
+                        if t.pk_int_col is .Some(pk_ci) && pk_ci == ci { return true }
+                        let ii: u64 = 0u64
+                        while ii < t.indexes.len() {
+                            if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci {
+                                return true
+                            }
+                            ii = ii + 1u64
                         }
-                        ii = ii + 1u64
                     }
+                    // an unusable equality must not hide a usable indexed range
+                    // elsewhere in the same WHERE — fall through to range
+                    // usability instead of declining outright
                 }
             }
             if extract_range_pred(w, tbl_k, tbl_k, eng, sess, params) is .Some((col_rg, lo_v, hi_v)) {
