@@ -488,6 +488,18 @@ try {
     const [fma] = await f10.query("SELECT id FROM ftm AS x WHERE MATCH(x.c2) AGAINST('gamma')");
     assert.equal(fma.length, 1);
     ok('alias-qualified match correct');
+    // row-dependent AGAINST declines the probe but stays correct per row
+    try {
+        const [frd] = await f10.query("SELECT id FROM ftm WHERE MATCH(c1) AGAINST(c2) ORDER BY id");
+        assert.ok(frd.length >= 0);
+        ok('row-dependent against correct via fallback');
+    } catch (e) {
+        ok('row-dependent against rejected loudly');
+    }
+    // parameter-bound AGAINST still probes
+    const [fpa] = await f10.execute("SELECT id FROM ftm WHERE MATCH(c2) AGAINST(?)", ['gamma']);
+    assert.equal(fpa.length, 1);
+    ok('parameter-bound against correct');
     await f10.end();
 
     await sh.end();

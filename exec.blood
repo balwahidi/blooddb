@@ -3085,6 +3085,11 @@ priv fn extract_match_query(w: Expr, tbl_k: str, alias: str, eng: Engine, sess: 
                 ci = ci + 1u64
             }
             if cnames.len() == 0u64 { return .None }
+            // The AGAINST expression must be constant or parameter-bound: a
+            // row-dependent query expression evaluates once per scan here but
+            // should evaluate per row, so probing would search the wrong text
+            // for every row after the first.
+            if !is_const_expr(query) { return .None }
             .Some((move cnames, Value.to_text(qv)))
         }
         .Binary { op, left, right } => {
