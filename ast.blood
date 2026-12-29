@@ -18,6 +18,7 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    Xor,
     BitAnd,
     BitOr,
     BitXor,
@@ -159,6 +160,7 @@ pub struct SelectStmt {
     pub lock_mode: LockMode,
     pub union_all: bool,
     pub union_op: SetOp,
+    pub parenthesized: bool,
     pub union_next: Option<SelectStmt>,
 }
 

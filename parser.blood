@@ -785,9 +785,21 @@ priv fn Parser.parse_table_element(
     }
     if p.eat_kw("CHECK") {
         if p.eat_kind(.LParen) {
-            let cexpr = p.parse_expr()?
-            p.expect_kind(.RParen, ")")?
-            checks.push(cexpr)
+            // Tolerate expressions BloodDB cannot parse yet (e.g. written by a
+            // newer server version): skip the balanced body instead of failing
+            // the whole DDL, so snapshot replay never loses the table.
+            let parsed_ck: Option<Expr> = try { .Some(p.parse_expr()?) } catch { _ => .None }
+            if parsed_ck is .Some(cexpr) {
+                p.expect_kind(.RParen, ")")?
+                checks.push(cexpr)
+            } else {
+                let depth: u64 = 1u64
+                while depth > 0u64 && p.peek().kind != .Eof {
+                    if p.eat_kind(.LParen) { depth = depth + 1u64 }
+                    else if p.eat_kind(.RParen) { depth = depth - 1u64 }
+                    else { let _ = p.advance() }
+                }
+            }
         }
         return
     }
@@ -945,8 +957,18 @@ priv fn Parser.parse_col_def(mut p: Parser) -> ColDef fails { ParseError } {
             let _ = p.advance()
         } else if p.eat_kw("CHECK") {
             if p.eat_kind(.LParen) {
-                check_expr = .Some(p.parse_expr()?)
-                p.expect_kind(.RParen, ")")?
+                let parsed_ck: Option<Expr> = try { .Some(p.parse_expr()?) } catch { _ => .None }
+                if parsed_ck is .Some(cex) {
+                    check_expr = .Some(cex)
+                    p.expect_kind(.RParen, ")")?
+                } else {
+                    let depth: u64 = 1u64
+                    while depth > 0u64 && p.peek().kind != .Eof {
+                        if p.eat_kind(.LParen) { depth = depth + 1u64 }
+                        else if p.eat_kind(.RParen) { depth = depth - 1u64 }
+                        else { let _ = p.advance() }
+                    }
+                }
             }
         } else if p.eat_kw("AFTER") || p.eat_kw("FIRST") {
             if p.peek().kind == .Ident || p.peek().kind == .QuotedIdent {
@@ -1302,9 +1324,6 @@ priv fn Parser.parse_select_stmt(mut p: Parser) -> SelectStmt fails { ParseError
         let _ = p.eat_kw("MODE")
         lock_mode = .ForShare
     }
-    if wrapped {
-        let _ = p.eat_kind(.RParen)
-    }
     let union_all = false
     let union_next: Option<SelectStmt> = .None
     let union_op = SetOp.Union
@@ -1323,6 +1342,9 @@ priv fn Parser.parse_select_stmt(mut p: Parser) -> SelectStmt fails { ParseError
         else { let _ = p.eat_kw("DISTINCT") }
         union_next = .Some(p.parse_select_stmt()?)
     }
+    if wrapped {
+        let _ = p.eat_kind(.RParen)
+    }
     SelectStmt {
         ctes,
         distinct,
@@ -1339,6 +1361,7 @@ priv fn Parser.parse_select_stmt(mut p: Parser) -> SelectStmt fails { ParseError
         union_all,
         union_next,
         union_op,
+        parenthesized: wrapped,
     }
 }
 
@@ -1497,10 +1520,19 @@ priv fn Parser.parse_expr(mut p: Parser) -> Expr fails { ParseError } {
 }
 
 priv fn Parser.parse_or_expr(mut p: Parser) -> Expr fails { ParseError } {
-    let left = p.parse_and_expr()?
+    let left = p.parse_xor_expr()?
     while p.eat_kw("OR") || p.eat_kind(.OrOr) {
-        let right = p.parse_and_expr()?
+        let right = p.parse_xor_expr()?
         left = .Binary { op: .Or, left, right }
+    }
+    left
+}
+
+priv fn Parser.parse_xor_expr(mut p: Parser) -> Expr fails { ParseError } {
+    let left = p.parse_and_expr()?
+    while p.eat_kw("XOR") {
+        let right = p.parse_and_expr()?
+        left = .Binary { op: .Xor, left, right }
     }
     left
 }
