@@ -352,6 +352,27 @@ chk('fmt column key pri', fc.id.ck === 'PRI');
 chk('fmt column key uni', fc.vc.ck === 'UNI');
 chk('fmt column key mul', fc.bi.ck === 'MUL');
 chk('fmt column key empty', fc.qty.ck === '');
+// collation + convert-generation-expression regression coverage
+await conn.query('DROP TABLE IF EXISTS coll_t');
+await conn.query(`CREATE TABLE coll_t (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  bin_txt LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
+  plain_txt VARCHAR(20),
+  code CHAR(9),
+  conv_gen VARCHAR(20) GENERATED ALWAYS AS (CONVERT(code USING utf8mb4)) VIRTUAL,
+  cast_gen VARCHAR(20) GENERATED ALWAYS AS (CAST(code AS CHAR(9))) VIRTUAL
+)`);
+const [ccols] = await conn.query("SELECT COLUMN_NAME, COLLATION_NAME, COLUMN_TYPE, GENERATION_EXPRESSION ge FROM information_schema.columns WHERE TABLE_NAME='coll_t'");
+const ccx = {}; for (const r of ccols) ccx[r.COLUMN_NAME] = r;
+chk('column-level collate preserved', ccx.bin_txt.COLLATION_NAME === 'utf8mb4_bin', ccx.bin_txt);
+chk('default collation unchanged', ccx.plain_txt.COLLATION_NAME === 'utf8mb4_general_ci', ccx.plain_txt);
+chk('collation not leaked into column_type', ccx.bin_txt.COLUMN_TYPE === 'longtext', ccx.bin_txt);
+chk('convert using preserved in generation expr', typeof ccx.conv_gen.ge === 'string' && ccx.conv_gen.ge.indexOf('convert(') === 0 && ccx.conv_gen.ge.indexOf('using utf8mb4') > 0, ccx.conv_gen);
+chk('cast-to-char normalizes to convert form', typeof ccx.cast_gen.ge === 'string' && ccx.cast_gen.ge.indexOf('convert(') === 0 && ccx.cast_gen.ge.indexOf('using utf8mb4') > 0, ccx.cast_gen);
+const [crow] = await conn.query("INSERT INTO coll_t (bin_txt, plain_txt, code) VALUES ('a','b','xy9'), ('c','d','ab12')");
+const [gcheck] = await conn.query("SELECT conv_gen, cast_gen FROM coll_t ORDER BY id");
+chk('convert/cast generated columns evaluate', gcheck.length === 2 && gcheck[0].conv_gen === 'xy9' && gcheck[1].cast_gen === 'ab12', gcheck);
+
 const [fmttabs] = await conn.query("SELECT TABLE_COLLATION FROM information_schema.tables WHERE TABLE_NAME='fmt_t'");
 chk('fmt table collation', fmttabs.length === 1 && fmttabs[0].TABLE_COLLATION === 'utf8mb4_general_ci');
 // json implicit checks + constraint naming

@@ -9714,7 +9714,15 @@ priv fn expr_to_sql(e: Expr) -> str {
             "${fname}(${parts})"
         }
         .Like { expr, pattern, negated, .. } => "${expr_to_sql(expr)} ${if negated { "not " } else { "" }}like ${expr_to_sql(pattern)}",
-        .Cast { expr, target } => "cast(${expr_to_sql(expr)} as ${coltype_sql(target)})",
+        .Cast { expr, target } => {
+            // MariaDB normalizes casts into the char family inside stored
+            // generation expressions to convert(<expr> using <charset>).
+            if target == .Varchar || target == .Text {
+                "convert(${expr_to_sql(expr)} using utf8mb4)"
+            } else {
+                "cast(${expr_to_sql(expr)} as ${coltype_sql(target)})"
+            }
+        },
         .Case { operand, branches, else_expr } => {
             let out = "case"
             if operand is .Some(op) { out = "${out} ${expr_to_sql(op.clone())}" }
@@ -9779,7 +9787,8 @@ priv fn maria_int_width(base_t: str, uns: bool) -> u64 {
 // Full COLUMN_TYPE the way MariaDB 10.6 renders it: lowercase, default integer
 // display widths inserted when none was written, enum/set quotes doubled,
 // JSON reported as its longtext alias.
-priv fn maria_column_type(raw_type: str) -> str {
+priv fn maria_column_type(raw_type_full: str) -> str {
+    let raw_type = raw_type_without_collate(raw_type_full)
     let low = lower_type_decl(raw_type)
     let (base_t, params_t) = coltype_base_params(raw_type)
     if base_t == "json" { return "longtext" }
@@ -9958,8 +9967,31 @@ priv fn maria_extra(c: ColDef) -> str {
 
 // utf8mb4 collation by type family: json aliases to the binary collation,
 // non-character types carry no collation at all
+// Extract a column-level COLLATE clause preserved in the raw type declaration.
+priv fn raw_type_collation(raw: str) -> Option<str> {
+    let low = ascii_to_lower(raw)
+    let needle = " collate "
+    let pos = low.find(needle) ?? return .None
+    let rest = std.text.from_utf8_slice(low[pos + needle.len()..low.len()]) ?? ""
+    let rb: [u8] = rest
+    let end: u64 = 0u64
+    while end < rb.len && rb[end] != 32u8 && rb[end] != 41u8 { end = end + 1u64 }
+    let name = std.text.from_utf8_slice(rb[0u64..end]) ?? ""
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+// Render the type declaration without any trailing COLLATE clause so
+// information_schema COLUMN_TYPE never leaks it.
+priv fn raw_type_without_collate(raw: str) -> str {
+    let low = ascii_to_lower(raw)
+    let needle = " collate "
+    let pos = low.find(needle) ?? return raw.clone()
+    std.text.from_utf8_slice(raw[0u64..pos]) ?? raw.clone()
+}
+
 priv fn maria_collation(c: ColDef) -> Value {
     let (base_t, _) = coltype_base_params(c.raw_type.clone())
+    if raw_type_collation(c.raw_type.clone()) is .Some(coll) { return .Text(coll) }
     if base_t == "json" { return .Text("utf8mb4_bin") }
     if is_char_family(base_t) { return .Text("utf8mb4_general_ci") }
     if base_t == "binary" || base_t == "varbinary" { return .Text("utf8mb4_general_ci") }

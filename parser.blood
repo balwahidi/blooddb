@@ -876,7 +876,9 @@ priv fn Parser.parse_col_type(mut p: Parser) -> (ColType, str, Vec<str>) fails {
         let _ = p.parse_ident()?
     }
     if p.eat_kw("COLLATE") {
-        let _ = p.parse_ident()?
+        let coll_name = p.parse_ident()?
+        raw.push(" collate ")
+        raw.push(ascii_to_lower(coll_name))
     }
 
     let ty: ColType = if base == "TINYINT" || base == "BOOL" || base == "BOOLEAN" {
@@ -927,6 +929,7 @@ priv fn Parser.parse_col_def(mut p: Parser) -> ColDef fails { ParseError } {
     let generated_stored = false
     let check_expr: Option<Expr> = .None
     let col_check_name = ""
+    let col_collate = ""
 
     while p.peek().kind != .Comma && p.peek().kind != .RParen && p.peek().kind != .Semi && p.peek().kind != .Eof {
         if p.eat_kw("NOT") {
@@ -963,7 +966,9 @@ priv fn Parser.parse_col_def(mut p: Parser) -> ColDef fails { ParseError } {
             let _ = p.eat_kw("SET")
             let _ = p.advance()
         } else if p.eat_kw("COLLATE") {
-            let _ = p.advance()
+            if p.peek().kind == .Ident || p.peek().kind == .QuotedIdent {
+                col_collate = ascii_to_lower(p.advance().text)
+            }
         } else if p.eat_kw("CONSTRAINT") {
             // column-level named constraint prefix: only CHECK is meaningful here;
             // the name attaches to the following CHECK clause
@@ -994,10 +999,16 @@ priv fn Parser.parse_col_def(mut p: Parser) -> ColDef fails { ParseError } {
         }
     }
 
+    let raw_out = ct.1
+    if !col_collate.is_empty() && !raw_out.contains("collate") {
+        raw_out.push(" collate ")
+        raw_out.push(col_collate)
+    }
+
     ColDef {
         name,
         ty: ct.0,
-        raw_type: ct.1,
+        raw_type: raw_out,
         nullable,
         auto_increment,
         primary_key,
@@ -1880,9 +1891,13 @@ priv fn Parser.parse_primary_expr(mut p: Parser) -> Expr fails { ParseError } {
                 p.expect_kind(.RParen, ")")?
                 return .Cast { expr, target: ct.0 }
             }
-            // CONVERT(expr USING charset)
+            // CONVERT(expr USING charset): BloodDB stores text as utf8 internally,
+            // so the conversion is a semantic no-op, but the cast node is kept so
+            // generation expressions render the wrapper back faithfully.
             if p.eat_kw("USING") {
                 let _ = p.parse_ident()?
+                p.expect_kind(.RParen, ")")?
+                return .Cast { expr, target: .Varchar }
             }
             p.expect_kind(.RParen, ")")?
             return expr
