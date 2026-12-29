@@ -283,6 +283,29 @@ try {
         await conn.end();
     }
 
+    // ── part 8: overflow in range bounds errors 1690 in every form ──
+    {
+        const conn = await mysql.createConnection(cfg());
+        await conn.query('DROP TABLE IF EXISTS ovf_t');
+        await conn.query('CREATE TABLE ovf_t (id INT PRIMARY KEY, grp INT, KEY k_grp (grp))');
+        await conn.query('INSERT INTO ovf_t VALUES (1, 3), (2, 9)');
+        const big = '(99999999999999.99 * 99999999999999.99)';
+        for (const [label, sql] of [
+            ['BETWEEN', `SELECT COUNT(*) AS c FROM ovf_t WHERE grp BETWEEN 0 AND ${big}`],
+            ['ge/le pair', `SELECT COUNT(*) AS c FROM ovf_t WHERE grp >= 0 AND grp <= ${big}`],
+        ]) {
+            let errno = 0;
+            try { await conn.query(sql); } catch (e) { errno = e.errno; }
+            if (errno !== 1690) fail('overflow range bound must error 1690 (' + label + ')', errno);
+        }
+        // sanity: in-range decimal arithmetic bounds still evaluate normally
+        const [norm] = await conn.query('SELECT COUNT(*) AS c FROM ovf_t WHERE grp BETWEEN (1.5 + 0.5) AND (3.5 + 0.5)');
+        if (Number(norm[0].c) !== 1) fail('normal arithmetic bounds wrong', norm);
+        ok('overflowing range bounds surface error 1690 in both BETWEEN and ge/le forms');
+        await conn.query('DROP TABLE ovf_t');
+        await conn.end();
+    }
+
     console.log(`shared-index-snapshot wire test: ${passed} groups passed`);
 } catch (e) {
     console.error('FATAL', e);
