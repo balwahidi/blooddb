@@ -3819,7 +3819,7 @@ priv fn try_fast_topk_select(
             // fall back to the generic layered sort instead of diverging
             let km: u64 = 0u64
             while km < kmasks.len() {
-                if kmasks[km] >= 3u64 { return .None }
+                if (kmasks[km] & 8u64) != 0u64 || (kmasks[km] & (kmasks[km] - 1u64)) != 0u64 { return .None }
                 km = km + 1u64
             }
 
@@ -4475,9 +4475,9 @@ priv fn jg_keys_homogeneous(rows: [JoinedRow], ocols: [u64]) -> bool {
         let ki: u64 = 0u64
         while ki < ocols.len {
             let m = sort_key_class_mask(rows[i].eval_row.vals[ocols[ki]])
-            if m == 4u64 { return false }
+            if m == 8u64 { return false }
             masks[ki] = masks[ki] | m
-            if masks[ki] == 3u64 { return false }
+            if (masks[ki] & (masks[ki] - 1u64)) != 0u64 { return false }
             ki = ki + 1u64
         }
         i = i + 1u64
@@ -6737,7 +6737,7 @@ priv fn sort_key_class_mask(v: Value) -> u64 {
         .Dec(_) => 1u64,
         .Float(_) => 1u64,
         .Text(_) => 2u64,
-        _ => 4u64,
+        .Blob(_) => 4u64,
     }
 }
 
@@ -6750,7 +6750,7 @@ priv fn sort_keys_homogeneous(keys: [Vec<Value>], ncols: u64) -> bool {
         let j: u64 = 0u64
         while j < ncols && j < keys[i].len() {
             let m = sort_key_class_mask(keys[i][j])
-            if m == 4u64 { return false }
+            if m == 8u64 { return false }
             masks[j] = masks[j] | m
             j = j + 1u64
         }
@@ -6758,7 +6758,7 @@ priv fn sort_keys_homogeneous(keys: [Vec<Value>], ncols: u64) -> bool {
     }
     let k: u64 = 0u64
     while k < ncols {
-        if masks[k] == 3u64 { return false }
+        if (masks[k] & (masks[k] - 1u64)) != 0u64 { return false }
         k = k + 1u64
     }
     true
