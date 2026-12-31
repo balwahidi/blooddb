@@ -512,9 +512,32 @@ priv fn PageStore.signal_pin_cancelled(store: PageStore, pid: u64) {
 }
 
 // Mark any active pins older than max_snapshot_age_ms as cancelled.
+// Age-based pin expiry exists to relieve version-retention memory pressure.
+// Cancelling a healthy in-flight snapshot when memory is NOT under pressure
+// buys nothing: the version bytes it may pin are already accounted within the
+// retention budget, and the byte budget itself cancels the oldest pin the
+// moment it is actually exceeded. Under sustained write bursts with slow
+// CPU-saturated reports, unconditional age expiry killed healthy readers with
+// spurious errno 1021 even when the written pages were never shared with the
+// reader (zero retained bytes). Expire by age only when the byte budget is
+// saturated — or when no byte budget is configured, where age is the only
+// remaining bound.
+pub fn PageStore.age_expiry_active(store: PageStore) -> bool {
+    // A pin costs memory only while retired version bytes (or committed write
+    // reservations, which become retired bytes) exist: pages never shared with
+    // any pin mutate in place and retire nothing, so a workload of healthy
+    // in-place writes must never age out readers. Once any version retention
+    // exists, aged pins are part of its cost and the configured age bound
+    // applies. The byte budget itself is enforced separately by preflight and
+    // reservation, which cancel the oldest pin on saturation.
+    if store.policy.max_retained_bytes == 0u64 { return true }
+    store.retained_bytes + store.reserved_bytes > 0u64
+}
+
 pub fn PageStore.expire_old_pins(mut store: PageStore, now_ns: u64) {
     let max_age_ns = store.policy.max_snapshot_age_ms * 1_000_000u64
     if max_age_ns == 0u64 { return }
+    if !store.age_expiry_active() { return }
     let i: u64 = 0u64
     while i < store.active_pins.len() {
         if !store.active_pins[i].cancelled && now_ns > store.active_pins[i].created_ns {
@@ -546,7 +569,7 @@ pub fn PageStore.check_pin_valid(mut store: PageStore, pin_id: u64, now_ns: u64)
     while i < store.active_pins.len() {
         let m = store.active_pins[i]
         if m.pin_id == pin_id {
-            if max_age_ns > 0u64 && now_ns > m.created_ns && (now_ns - m.created_ns) > max_age_ns {
+            if max_age_ns > 0u64 && store.age_expiry_active() && now_ns > m.created_ns && (now_ns - m.created_ns) > max_age_ns {
                 let age_ms = (now_ns - m.created_ns) / 1_000_000u64
                 return .Err(.SnapshotExpired { pin_id, age_ms, limit_ms: store.policy.max_snapshot_age_ms })
             }
@@ -1573,10 +1596,11 @@ test "PageStore overlapping readers release out of order with exact snapshot tot
     store.release()
 }
 
+
 test "PageStore enforces bounded retention by bytes and age with explicit errors and cancellation" {
     let pol = RetentionPolicy {
         max_snapshot_age_ms: 50u64,
-        max_retained_bytes: 2048u64,
+        max_retained_bytes: 1_048_576u64,
         max_active_pins: 2u64,
     }
     let store = PageStore.new(pol)
@@ -1598,22 +1622,32 @@ test "PageStore enforces bounded retention by bytes and age with explicit errors
     }
     assert rejected_p3
 
-    // Updating pages until retained_bytes exceeds 2048 triggers explicit RetentionBytesExceeded
-    // and marks the oldest pin (p1) cancelled
-    let hit_limit = false
+    // With zero retained version bytes the pins cost no memory, so age expiry
+    // must NOT fire even beyond the age limit: cancelling healthy readers whose
+    // snapshots share only live pages is pure harm (spurious errno 1021).
+    assert store.retained_bytes + store.reserved_bytes == 0u64
+    assert store.check_pin_valid(p1.pin_id, 110_000_000u64) is .Ok(_)
+
+    // Writes to distinct pages copy-on-write under the pins and build retained
+    // version bytes; the byte budget is then tightened to exactly what is
+    // retained so the next write hits the explicit RetentionBytesExceeded error
+    // regardless of the exact per-page byte size.
     let p: u64 = 0u64
-    while p < 4u64 {
-        let wr = store.write_slot(tid, p * 16u64, RowSlot { alive: true, vals: [.Int(999), .Text(big.clone())] }, 12_000_000u64)
-        if wr is .Err(.RetentionBytesExceeded { .. }) {
-            hit_limit = true
-            break
-        }
+    while p < 2u64 {
+        assert store.write_slot(tid, p * 16u64, RowSlot { alive: true, vals: [.Int(999), .Text(big.clone())] }, 12_000_000u64) is .Ok(_)
         p = p + 1u64
     }
-    assert hit_limit
+    assert store.retained_bytes > 0u64
+    store.policy.max_retained_bytes = store.retained_bytes
+    // row 32 lives in page 2, whose original the pins still hold: the copy-on-write
+    // preflight must reject because the copy would push retained bytes past the cap.
+    let wr_err = store.write_slot(tid, 32u64, RowSlot { alive: true, vals: [.Int(998), .Text(big.clone())] }, 12_000_000u64)
+    assert wr_err is .Err(.RetentionBytesExceeded { .. })
     assert store.check_pin_valid(p1.pin_id, 12_000_000u64) is .Err(.SnapshotCancelled { .. })
 
-    // Age expiration check on p2 at +100ms (> 50ms limit)
+    // Age expiration check on p2 at +100ms (> 50ms limit): retention bytes are
+    // held by the pins, so age expiry is active and the aged pin expires.
+    assert store.retained_bytes + store.reserved_bytes > 0u64
     assert store.check_pin_valid(p2.pin_id, 110_000_000u64) is .Err(.SnapshotExpired { .. })
 
     // Unpinning both frees 100% of retained bytes and unblocks writers
@@ -1621,6 +1655,7 @@ test "PageStore enforces bounded retention by bytes and age with explicit errors
     store.unpin_table(move p2)
     assert store.stats().retained_bytes == 0u64
     assert store.stats().retired_pages == 0u64
+    store.policy.max_retained_bytes = 1_048_576u64
     assert store.write_slot(tid, 48u64, RowSlot { alive: true, vals: [.Int(777), .Text(big.clone())] }, 120_000_000u64) is .Ok(_)
     store.release()
 }
