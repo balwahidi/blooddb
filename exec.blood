@@ -386,6 +386,7 @@ pub fn execute_stmt(
                 let ki2: u64 = 0u64
                 while ki2 < tkeys.len() {
                     if d.tables.get_view(tkeys[ki2]) is .Some(t) {
+                        evict_pin_idx_cache(mut eng, t.page_table_id)
                         eng.page_store.drop_table_committed(t.page_table_id, now_ns)
                     }
                     ki2 = ki2 + 1u64
@@ -663,6 +664,7 @@ pub fn execute_stmt(
                 let removed = false
                 if eng.dbs.remove(target_db) is .Some(d) {
                     if d.tables.remove(tbl_k) is .Some(t) {
+                        evict_pin_idx_cache(mut eng, t.page_table_id)
                         if !log_wal {
                             eng.page_store.drop_table_committed(t.page_table_id, now_ns)
                             let _ = std.mem.trim_heap()
@@ -972,6 +974,7 @@ pub fn execute_stmt(
                         }
                         oi = oi + 1u64
                     }
+                    t.write_gen = t.write_gen + 1u64
                     let did_rename = rename_to != tbl_k
                     if did_rename {
                         t.name = rename_raw.clone()
@@ -1689,6 +1692,7 @@ priv fn add_index_to_table(mut t: Table, ps: PageStore, idef: IndexDef) {
         }
         t.indexes.push(move tidx)
     }
+    t.write_gen = t.write_gen + 1u64
 }
 
 // ─── Transaction commit ───────────────────────────────────────────────────────
@@ -3114,6 +3118,232 @@ priv fn float_exact_for_int_probe(v: Value) -> bool {
     true
 }
 
+// Snapshot-aware index point lookup. On a pinned shell table (whose own index
+// fields are empty), resolves the frozen shared index bundle registered for the
+// shell's snapshot page_table_id and reads inside the Shared borrow; on the live
+// engine (no registered shares) falls straight through to the live table maps.
+priv fn snap_lookup_by_col(eng: Engine, t: Table, col_idx: u64, val: Value) -> Option<Vec<u64>> {
+    let si: u64 = 0u64
+    while si < eng.snap_idx_shares.len_linear() {
+        if eng.snap_idx_shares.view_linear()[si].ptid == t.page_table_id {
+            let h = eng.snap_idx_shares.view_linear()[si].snap
+            return std.sync.Shared.with(h) { sn =>
+                let out: Option<Vec<u64>> = .None
+                if t.pk_int_col is .Some(pk_ci) {
+                    if pk_ci == col_idx {
+                        if Value.as_i64(val) is .Some(n) {
+                            if sn.pk_int_idx.lookup(n) is .Some(rid) {
+                                out = .Some([rid])
+                            } else {
+                                out = .Some([])
+                            }
+                        }
+                    }
+                }
+                if out is .None {
+                    let ii: u64 = 0u64
+                    while ii < sn.indexes.len() {
+                        if sn.indexes[ii].col_idxs.len() == 1u64 && sn.indexes[ii].col_idxs[0] == col_idx {
+                            let key = encode_index_key([val.clone()])
+                            if sn.indexes[ii].entries.get_view(key) is .Some(rids) {
+                                out = .Some(rids.to_owned())
+                            } else {
+                                out = .Some([])
+                            }
+                            break
+                        }
+                        ii = ii + 1u64
+                    }
+                }
+                out
+            }
+        }
+        si = si + 1u64
+    }
+    t.lookup_by_col(col_idx, val)
+}
+
+priv fn snap_has_single_col_index(eng: Engine, t: Table, ci: u64) -> bool {
+    // Pinned shell tables carry no index maps: resolve single-column index
+    // presence through the shared frozen bundle when this table is a pinned
+    // snapshot, falling back to the live maps on the real engine.
+    let si: u64 = 0u64
+    while si < eng.snap_idx_shares.len_linear() {
+        if eng.snap_idx_shares.view_linear()[si].ptid == t.page_table_id {
+            let h = eng.snap_idx_shares.view_linear()[si].snap
+            return std.sync.Shared.with(h) { sn =>
+                let found = false
+                let ii: u64 = 0u64
+                while ii < sn.indexes.len() {
+                    if sn.indexes[ii].col_idxs.len() == 1u64 && sn.indexes[ii].col_idxs[0] == ci {
+                        found = true
+                        break
+                    }
+                    ii = ii + 1u64
+                }
+                found
+            }
+        }
+        si = si + 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < t.indexes.len() {
+        if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci {
+            return true
+        }
+        ii = ii + 1u64
+    }
+    false
+}
+
+priv fn snap_has_unique_single_col_index(eng: Engine, t: Table, ci: u64) -> bool {
+    // unique-variant of snap_has_single_col_index for the ordered-limit
+    // planner: resolve index kind through the frozen bundle on pinned shells.
+    let si: u64 = 0u64
+    while si < eng.snap_idx_shares.len_linear() {
+        if eng.snap_idx_shares.view_linear()[si].ptid == t.page_table_id {
+            let h = eng.snap_idx_shares.view_linear()[si].snap
+            return std.sync.Shared.with(h) { sn =>
+                let found = false
+                let ii: u64 = 0u64
+                while ii < sn.indexes.len() {
+                    if sn.indexes[ii].col_idxs.len() == 1u64 && sn.indexes[ii].col_idxs[0] == ci {
+                        if sn.indexes[ii].def.kind is .Unique { found = true }
+                        break
+                    }
+                    ii = ii + 1u64
+                }
+                found
+            }
+        }
+        si = si + 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < t.indexes.len() {
+        if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci {
+            if t.indexes[ii].def.kind is .Unique { return true }
+        }
+        ii = ii + 1u64
+    }
+    false
+}
+
+// Walk a WHERE tree for constant operands that evaluate to a decimal overflow
+// sentinel. An overflowing sibling predicate must never be masked by an index
+// probe on a different range: when one exists, indexed scans decline so the
+// full WHERE evaluation surfaces error 1690 per ordinary row filtering.
+
+// Row-independent deterministic evaluation gate for const_overflow_scan: true
+// when the expression carries no column references, no subqueries, no window
+// specs, and no assignment side effects, so evaluating it once against an
+// empty row yields the same value full per-row evaluation would produce for
+// the constant portion. Deliberately separate from is_const_expr (which probe
+// extraction relies on staying narrow): composite constant arithmetic like
+// (9223372036854775807 + 1) must be evaluated as a unit so its overflow
+// sentinel is caught, without widening what probe extractors treat as a
+// constant key.
+priv fn expr_row_independent(e: Expr) -> bool {
+    match e {
+        .Lit(_) | .Placeholder(_) | .UserVar(_) | .SysVar(_) => true,
+        .Unary { expr, .. } => expr_row_independent(expr.clone()),
+        .Binary { left, right, .. } => expr_row_independent(left.clone()) && expr_row_independent(right.clone()),
+        .IsNull { expr, .. } => expr_row_independent(expr.clone()),
+        .Between { expr, lo, hi, .. } => {
+            expr_row_independent(expr.clone()) && expr_row_independent(lo.clone()) && expr_row_independent(hi.clone())
+        }
+        .InList { expr, list, .. } => {
+            if !expr_row_independent(expr.clone()) { return false }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if !expr_row_independent(list[i].clone()) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        .Like { expr, pattern, .. } => expr_row_independent(expr.clone()) && expr_row_independent(pattern.clone()),
+        .Func { args, over, .. } => {
+            if over is .Some(_) { return false }
+            let i: u64 = 0u64
+            while i < args.len() {
+                if !expr_row_independent(args[i].clone()) { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        .Case { operand, branches, else_expr } => {
+            if operand is .Some(oe) && !expr_row_independent(oe.clone()) { return false }
+            let i: u64 = 0u64
+            while i < branches.len() {
+                if !expr_row_independent(branches[i].cond.clone()) { return false }
+                if !expr_row_independent(branches[i].then_expr.clone()) { return false }
+                i = i + 1u64
+            }
+            if else_expr is .Some(ee) { return expr_row_independent(ee.clone()) }
+            true
+        }
+        .Cast { expr, .. } => expr_row_independent(expr.clone()),
+        .Interval { expr, .. } => expr_row_independent(expr.clone()),
+        _ => false,
+    }
+}
+
+priv fn const_overflow_scan(e: Expr, eng: Engine, sess: Session, params: [Value]) -> bool needs { std.sys.Clock } {
+    if expr_row_independent(e.clone()) {
+        let v = eval_expr(eng, sess, e.clone(), EvalRow.empty(), params)
+        if v is .Dec(d) && Decimal.is_overflow(d) { return true }
+        return false
+    }
+    match e {
+        .Binary { left, right, .. } => {
+            const_overflow_scan(left.clone(), eng, sess, params) || const_overflow_scan(right.clone(), eng, sess, params)
+        }
+        .Between { expr, lo, hi, .. } => {
+            const_overflow_scan(expr.clone(), eng, sess, params)
+                || const_overflow_scan(lo.clone(), eng, sess, params)
+                || const_overflow_scan(hi.clone(), eng, sess, params)
+        }
+        .Unary { expr, .. } => const_overflow_scan(expr.clone(), eng, sess, params),
+        .IsNull { expr, .. } => const_overflow_scan(expr.clone(), eng, sess, params),
+        .Like { expr, pattern, .. } => {
+            const_overflow_scan(expr.clone(), eng, sess, params) || const_overflow_scan(pattern.clone(), eng, sess, params)
+        }
+        .InList { expr, list, .. } => {
+            if const_overflow_scan(expr.clone(), eng, sess, params) { return true }
+            let i: u64 = 0u64
+            while i < list.len() {
+                if const_overflow_scan(list[i].clone(), eng, sess, params) { return true }
+                i = i + 1u64
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+
+// Non-materializing mirror of try_indexed_scan's integer range-probe
+// eligibility: exact finite integral DOUBLE bounds inside 2^53, width at most
+// 4096, an integer-typed column, and an integer PK or single-column secondary
+// index resolved through the frozen bundle on pinned shells. Planners use this
+// to decide whether deferring to the indexed scan can actually serve the probe
+// — declining shapes (wide ranges, lossy float bounds, unindexed columns) must
+// stay on their own streaming paths instead of falling to a full scan.
+priv fn indexed_range_probe_eligible(eng: Engine, t: Table, ci: u64, lo_val: Value, hi_val: Value) -> bool {
+    if !(float_exact_for_int_probe(lo_val) && float_exact_for_int_probe(hi_val)) { return false }
+    let is_int_col = match t.cols[ci].ty {
+        .Int | .BigInt | .TinyInt | .SmallInt => true,
+        _ => false,
+    }
+    if !is_int_col { return false }
+    if Value.as_i64(lo_val) is .Some(lo_i) && Value.as_i64(hi_val) is .Some(hi_i) {
+        if hi_i < lo_i { return false }
+        if (hi_i.to_u64() - lo_i.to_u64()) > 4096u64 { return false }
+        if t.pk_int_col is .Some(pk_ci) { if pk_ci == ci { return true } }
+        return snap_has_single_col_index(eng, t, ci)
+    }
+    false
+}
+
 priv fn try_indexed_scan(
     eng: Engine,
     sess: Session,
@@ -3125,6 +3355,10 @@ priv fn try_indexed_scan(
 ) -> Option<(Vec<ColDef>, Vec<LiveRow>)> needs { std.sys.Clock } {
     if (sess.tx.active && !sess.tx_current_read && sess.tx.isolation_level == "REPEATABLE READ") || tx_touches_table(sess.tx, db_k, tbl_k) { return .None }
     if where_opt is .Some(w) {
+        // Any constant arithmetic overflow anywhere in the predicate must
+        // surface as error 1690 through full row evaluation — probing an index
+        // on a sibling equality/range first would mask it behind filtered rows.
+        if const_overflow_scan(w.clone(), eng, sess, params) { return .None }
         if extract_eq_pred(w, tbl_k, alias, eng, sess, params) is .Some((col_name, val)) {
             if eng.dbs.get_view(db_k) is .Some(d) {
                 if d.tables.get_view(tbl_k) is .Some(t) {
@@ -3167,7 +3401,7 @@ priv fn try_indexed_scan(
                             // the lookup would silently miss every row, hiding the pending
                             // 1690. Bail to full evaluation, which surfaces the error.
                             if lookup_val is .Dec(ovd) && Decimal.is_overflow(ovd) { return .None }
-                            if t.lookup_by_col(ci, lookup_val) is .Some(rids) {
+                            if snap_lookup_by_col(eng, t, ci, lookup_val) is .Some(rids) {
                                 let out: Vec<LiveRow> = []
                                 let i: u64 = 0u64
                                 while i < rids.len() {
@@ -3187,44 +3421,21 @@ priv fn try_indexed_scan(
                 }
             }
         }
-        if extract_range_pred(w, tbl_k, tbl_k, eng, sess, params) is .Some((col_name, lo_val, hi_val)) {
+        if extract_range_pred(w, tbl_k, alias, eng, sess, params) is .Some((col_name, lo_val, hi_val)) {
             // DOUBLE bounds must be finite, integral, and inside 2^53 — i64
             // truncation of fractional or lossy-range floats can exclude keys
             // the row comparison would have matched (e.g. negative fractional
             // upper bounds), and candidates omitted by the probe cannot be
             // recovered by the downstream filter.
-            let bounds_exact = float_exact_for_int_probe(lo_val) && float_exact_for_int_probe(hi_val)
-            if bounds_exact && Value.as_i64(lo_val) is .Some(lo_i) && Value.as_i64(hi_val) is .Some(hi_i) {
-                let width_u: u64 = if hi_i >= lo_i { hi_i.to_u64() - lo_i.to_u64() } else { 9999u64 }
-                if hi_i >= lo_i && width_u <= 4096u64 {
-                    if eng.dbs.get_view(db_k) is .Some(d) {
-                        if d.tables.get_view(tbl_k) is .Some(t) {
-                            if t.col_index(col_name) is .Some(ci) {
-                                // Only use integer-key range probing on integer-typed columns
-                                // so decimal/float/text ranges never drop fractional rows.
-                                let is_int_col = match t.cols[ci].ty {
-                                    .Int | .BigInt | .TinyInt | .SmallInt => true,
-                                    _ => false,
-                                }
-                                // Check whether ci has an index (int PK or secondary index)
-                                let has_idx = if is_int_col {
-                                    if t.pk_int_col is .Some(pk_ci) { pk_ci == ci } else { false }
-                                } else { false }
-                                if is_int_col && !has_idx {
-                                    let ii: u64 = 0u64
-                                    while ii < t.indexes.len() {
-                                        if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci {
-                                            has_idx = true
-                                            break
-                                        }
-                                        ii = ii + 1u64
-                                    }
-                                }
-                                if has_idx {
+            if eng.dbs.get_view(db_k) is .Some(d) {
+                if d.tables.get_view(tbl_k) is .Some(t) {
+                    if t.col_index(col_name) is .Some(ci) {
+                        if indexed_range_probe_eligible(eng, t, ci, lo_val, hi_val) {
+                            if Value.as_i64(lo_val) is .Some(lo_i) && Value.as_i64(hi_val) is .Some(hi_i) {
                                     let out: Vec<LiveRow> = []
                                     let k = lo_i
                                     while true {
-                                        if t.lookup_by_col(ci, .Int(k)) is .Some(rids) {
+                                        if snap_lookup_by_col(eng, t, ci, .Int(k)) is .Some(rids) {
                                             let ri: u64 = 0u64
                                             while ri < rids.len() {
                                                 let rid = rids[ri]
@@ -3246,7 +3457,6 @@ priv fn try_indexed_scan(
                         }
                     }
                 }
-            }
         }
         if extract_match_query(w, tbl_k, alias, eng, sess, params) is .Some((mcols, q_text)) {
             if eng.dbs.get_view(db_k) is .Some(d) {
@@ -3338,9 +3548,17 @@ priv fn extract_eq_pred(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Sess
 priv fn col_matches_target_table(col_tbl: str, tbl_k: str, alias: str) -> bool {
     if col_tbl.is_empty() { return true }
     let low = ascii_to_lower(col_tbl)
+    let al = ascii_to_lower(alias)
+    // when the table carries a distinct alias, its base name no longer refers
+    // to it (SQL scoping) — it resolves to an outer same-named table instead,
+    // so an index probe keyed on that qualifier would filter inner rows by
+    // outer values. Only the alias (or an unqualified reference) may probe.
+    if !al.is_empty() && al != tbl_k {
+        return low == al
+    }
     // the alias arrives as written (mixed case) from some call sites —
     // normalize both sides so AS O / AS o qualify identically
-    low == tbl_k || (!alias.is_empty() && low == ascii_to_lower(alias))
+    low == tbl_k || (!alias.is_empty() && low == al)
 }
 
 priv fn extract_range_pred(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: Session, params: [Value]) -> Option<(str, Value, Value)> needs { std.sys.Clock } {
@@ -3351,6 +3569,11 @@ priv fn extract_range_pred(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: S
                     if col_matches_target_table(col_tbl, tbl_k, alias) && is_const_expr(lo) && is_const_expr(hi) {
                         let lv = eval_expr(eng, sess, lo, EvalRow.empty(), params)
                         let hv = eval_expr(eng, sess, hi, EvalRow.empty(), params)
+                        // an overflow sentinel must never become a probe bound:
+                        // the scan would silently mis-filter rows and hide the
+                        // pending 1690 — decline so full evaluation surfaces it.
+                        if lv is .Dec(ld) && Decimal.is_overflow(ld) { return .None }
+                        if hv is .Dec(hd) && Decimal.is_overflow(hd) { return .None }
                         return .Some((name.clone(), lv, hv))
                     }
                 }
@@ -3367,6 +3590,8 @@ priv fn extract_range_pred(e: Expr, tbl_k: str, alias: str, eng: Engine, sess: S
                                ascii_to_lower(n1) == ascii_to_lower(n2) && is_const_expr(lr) && is_const_expr(rr) {
                                 let lv = eval_expr(eng, sess, lr, EvalRow.empty(), params)
                                 let hv = eval_expr(eng, sess, rr, EvalRow.empty(), params)
+                                if lv is .Dec(ld) && Decimal.is_overflow(ld) { return .None }
+                                if hv is .Dec(hd) && Decimal.is_overflow(hd) { return .None }
                                 return .Some((n1.clone(), lv, hv))
                             }
                         }
@@ -3513,6 +3738,12 @@ pub fn eval_expr(
             let v = eval_expr(eng, sess, expr, row, params)
             let lv = eval_expr(eng, sess, lo, row, params)
             let hv = eval_expr(eng, sess, hi, row, params)
+            // propagate arithmetic overflow markers exactly like the comparison
+            // operators do — comparing a sentinel as a number would launder a
+            // pending 1690 into a silent true/false filter decision
+            if v is .Dec(vd) && Decimal.is_overflow(vd) { return v }
+            if lv is .Dec(ld) && Decimal.is_overflow(ld) { return lv }
+            if hv is .Dec(hd) && Decimal.is_overflow(hd) { return hv }
             if Value.is_null(v) || Value.is_null(lv) || Value.is_null(hv) { return .Null }
             let inside = Value.cmp(v, lv) != Ordering.Less && Value.cmp(v, hv) != Ordering.Greater
             .Int(if negated { if inside { 0 } else { 1 } } else { if inside { 1 } else { 0 } })
@@ -4514,6 +4745,11 @@ priv fn fast_eval_simple_expr(
             if fast_eval_simple_expr(expr, t, tbl_k, alias, vals, sess, params) is .Some(v) {
                 if fast_eval_simple_expr(lo, t, tbl_k, alias, vals, sess, params) is .Some(lv) {
                     if fast_eval_simple_expr(hi, t, tbl_k, alias, vals, sess, params) is .Some(hv) {
+                        // propagate overflow markers so the scan surfaces 1690
+                        // instead of laundering them into a filter decision
+                        if v is .Dec(vd) && Decimal.is_overflow(vd) { return .Some(v) }
+                        if lv is .Dec(ld) && Decimal.is_overflow(ld) { return .Some(lv) }
+                        if hv is .Dec(hd) && Decimal.is_overflow(hd) { return .Some(hv) }
                         if Value.is_null(v) || Value.is_null(lv) || Value.is_null(hv) { return .Some(.Null) }
                         let inside = Value.cmp(v, lv) != Ordering.Less && Value.cmp(v, hv) != Ordering.Greater
                         return .Some(.Int(if negated { if inside { 0 } else { 1 } } else { if inside { 1 } else { 0 } }))
@@ -4988,7 +5224,7 @@ priv fn try_fast_topk_select(
                 // A narrow indexed range is cheaper than materializing and
                 // sorting the whole table for a small LIMIT — mirror the range
                 // usability of try_indexed_scan (integer column, width <= 4096).
-                if extract_range_pred(wtop, tbl_k, tbl_k, eng, sess, params) is .Some((col_tr, lo_tr, hi_tr)) {
+                if extract_range_pred(wtop, tbl_k, alias, eng, sess, params) is .Some((col_tr, lo_tr, hi_tr)) {
                     if Value.as_i64(lo_tr) is .Some(lo_i) && Value.as_i64(hi_tr) is .Some(hi_i) {
                         if hi_i >= lo_i && (hi_i.to_u64() - lo_i.to_u64()) <= 4096u64 {
                             if t.col_index(ascii_to_lower(col_tr)) is .Some(ci_tr) {
@@ -5003,16 +5239,7 @@ priv fn try_fast_topk_select(
                                     // match far more rows than a bounded top-k
                                     // read, so keep top-k for those.
                                     let pk_tr = t.pk_int_col is .Some(pk_c2) && pk_c2 == ci_tr
-                                    let idx_tr = false
-                                    if !pk_tr {
-                                        let yi: u64 = 0u64
-                                        while yi < t.indexes.len() {
-                                            if t.indexes[yi].col_idxs.len() == 1u64 && t.indexes[yi].col_idxs[0] == ci_tr {
-                                                if t.indexes[yi].def.kind is .Unique { idx_tr = true; break }
-                                            }
-                                            yi = yi + 1u64
-                                        }
-                                    }
+                                    let idx_tr = if pk_tr { false } else { snap_has_unique_single_col_index(eng, t, ci_tr) }
                                     if pk_tr || idx_tr { return .None }
                                 }
                             }
@@ -6989,14 +7216,15 @@ priv fn try_fast_group_select(
             // index, defer to try_indexed_scan instead of full-scanning page_store.
             let rc_fast = eng.page_store.row_count(t.page_table_id)
             if sel.where_expr is .Some(w_idx) && rc_fast > 256u64 {
-                let indexed_col: Option<str> = if extract_eq_pred(w_idx, tbl_k, alias, eng, sess, params) is .Some((col_eq, _)) {
+                // Defer to try_indexed_scan only when the scan can actually
+                // probe — an equality on an indexed column, or a range that
+                // passes the shared non-materializing eligibility mirror.
+                // Wide or otherwise declined ranges must stay on this
+                // streaming aggregation path instead of falling to a full scan.
+                let eq_col: Option<str> = if extract_eq_pred(w_idx, tbl_k, alias, eng, sess, params) is .Some((col_eq, _)) {
                     .Some(col_eq)
-                } else if extract_range_pred(w_idx, tbl_k, alias, eng, sess, params) is .Some((col_rg, _, _)) {
-                    .Some(col_rg)
-                } else {
-                    .None
-                }
-                if indexed_col is .Some(cname) {
+                } else { .None }
+                if eq_col is .Some(cname) {
                     if t.col_index(ascii_to_lower(cname)) is .Some(ci_idx) {
                         let is_int_col = match t.cols[ci_idx].ty {
                             .Int | .BigInt | .TinyInt | .SmallInt => true,
@@ -7004,14 +7232,15 @@ priv fn try_fast_group_select(
                         }
                         if is_int_col {
                             if t.pk_int_col is .Some(pk_ci) && pk_ci == ci_idx { return .None }
-                            let ix: u64 = 0u64
-                            while ix < t.indexes.len() {
-                                if t.indexes[ix].col_idxs.len() >= 1u64 && t.indexes[ix].col_idxs[0] == ci_idx {
-                                    return .None
-                                }
-                                ix = ix + 1u64
-                            }
+                            // defer only when the scan can actually probe: single-column
+                            // secondary indexes, resolved through the frozen bundle on
+                            // pinned shells (t.indexes is empty there)
+                            if snap_has_single_col_index(eng, t, ci_idx) { return .None }
                         }
+                    }
+                } else if extract_range_pred(w_idx, tbl_k, alias, eng, sess, params) is .Some((col_rg, lo_rg, hi_rg)) {
+                    if t.col_index(ascii_to_lower(col_rg)) is .Some(ci_idx) {
+                        if indexed_range_probe_eligible(eng, t, ci_idx, lo_rg, hi_rg) { return .None }
                     }
                 }
             }
@@ -8853,6 +9082,48 @@ priv fn eval_agg_expr(
                 bi = bi + 1u64
             }
             if else_expr is .Some(ee) { eval_agg_expr(eng, sess, ee, grp, params) } else { .Null }
+        }
+        .Between { expr, lo, hi, negated } => {
+            // aggregate-aware operands: HAVING COUNT(*) BETWEEN x AND y must
+            // evaluate COUNT(*) per group, not against the first row where it
+            // degenerates to NULL and silently drops matching groups
+            let v = eval_agg_expr(eng, sess, expr, grp, params)
+            let lv = eval_agg_expr(eng, sess, lo, grp, params)
+            let hv = eval_agg_expr(eng, sess, hi, grp, params)
+            if v is .Dec(vd) && Decimal.is_overflow(vd) { return v }
+            if lv is .Dec(ld) && Decimal.is_overflow(ld) { return lv }
+            if hv is .Dec(hd) && Decimal.is_overflow(hd) { return hv }
+            if Value.is_null(v) || Value.is_null(lv) || Value.is_null(hv) { return .Null }
+            let inside = Value.cmp(v, lv) != Ordering.Less && Value.cmp(v, hv) != Ordering.Greater
+            .Int(if negated { if inside { 0 } else { 1 } } else { if inside { 1 } else { 0 } })
+        }
+        .InList { expr, list, negated } => {
+            let v = eval_agg_expr(eng, sess, expr, grp, params)
+            if Value.is_null(v) { return .Null }
+            let matched = false
+            let saw_null = false
+            let i: u64 = 0u64
+            while i < list.len() {
+                let lv = eval_agg_expr(eng, sess, list[i], grp, params)
+                if Value.is_null(lv) { saw_null = true }
+                else if Value.cmp(v, lv) == Ordering.Equal { matched = true; break }
+                i = i + 1u64
+            }
+            if matched { return .Int(if negated { 0 } else { 1 }) }
+            if saw_null { return .Null }
+            .Int(if negated { 1 } else { 0 })
+        }
+        .IsNull { expr, negated } => {
+            let v = eval_agg_expr(eng, sess, expr, grp, params)
+            let is_n = Value.is_null(v)
+            .Int(if negated { if is_n { 0 } else { 1 } } else { if is_n { 1 } else { 0 } })
+        }
+        .Like { expr, pattern, negated } => {
+            let v = eval_agg_expr(eng, sess, expr, grp, params)
+            let p = eval_agg_expr(eng, sess, pattern, grp, params)
+            if Value.is_null(v) || Value.is_null(p) { return .Null }
+            let m = sql_like_match(Value.to_text(v), Value.to_text(p))
+            .Int(if negated { if m { 0 } else { 1 } } else { if m { 1 } else { 0 } })
         }
         _ => {
             if grp.len > 0u64 {
@@ -11247,6 +11518,11 @@ priv fn is_fast_indexed_single_table_select(
     // fast in-mutex probe too — missing them pins the table and clones its
     // indexes under the global mutex for no reason
     let scan_alias = if sel.from is .Some(.Base { alias, .. }) { ascii_to_lower(alias) } else { "" }
+    // Constant arithmetic overflow anywhere in the predicate must surface as
+    // error 1690 through full row evaluation. try_indexed_scan declines to
+    // probe in that case, so the classifier must not exempt the query either —
+    // it routes to the outside-mutex pinned snapshot where evaluation errors.
+    if const_overflow_scan(w.clone(), eng, sess, params) { return false }
     let t_opt: Option<bool> = if eng.dbs.get_view(db_k) is .Some(d) {
         if d.tables.get_view(tbl_k) is .Some(t) {
             if extract_eq_pred(w, tbl_k, scan_alias, eng, sess, params) is .Some((col_eq, eq_val)) {
@@ -11282,32 +11558,11 @@ priv fn is_fast_indexed_single_table_select(
                             ii = ii + 1u64
                         }
                     }
-                    // an unusable equality must not hide a usable indexed range
-                    // elsewhere in the same WHERE — fall through to range
-                    // usability instead of declining outright
-                }
-            }
-            if extract_range_pred(w, tbl_k, tbl_k, eng, sess, params) is .Some((col_rg, lo_v, hi_v)) {
-                let rg_exact = float_exact_for_int_probe(lo_v) && float_exact_for_int_probe(hi_v)
-                if rg_exact && Value.as_i64(lo_v) is .Some(lo_i) && Value.as_i64(hi_v) is .Some(hi_i) {
-                    if hi_i >= lo_i && (hi_i.to_u64() - lo_i.to_u64()) <= 4096u64 {
-                        if t.col_index(ascii_to_lower(col_rg)) is .Some(ci) {
-                            let is_int_col = match t.cols[ci].ty {
-                                .Int | .BigInt | .TinyInt | .SmallInt => true,
-                                _ => false,
-                            }
-                            if is_int_col {
-                                if t.pk_int_col is .Some(pk_ci) && pk_ci == ci { return true }
-                                let ii: u64 = 0u64
-                                while ii < t.indexes.len() {
-                                    if t.indexes[ii].col_idxs.len() == 1u64 && t.indexes[ii].col_idxs[0] == ci {
-                                        return true
-                                    }
-                                    ii = ii + 1u64
-                                }
-                            }
-                        }
-                    }
+                    // an unusable equality never exempts the query: range reads
+                    // are deliberately NOT kept in-mutex — they already probe the
+                    // zero-clone Shared frozen index bundle on the outside-mutex
+                    // pinned snapshot, so exempting them would serialize heavy
+                    // range scans against every other session for no benefit.
                 }
             }
             .Some(false)
@@ -11321,6 +11576,81 @@ priv fn is_fast_indexed_single_table_select(
 // (zero row cloning, zero index-map cloning). Returns .Ok(.None) when the
 // query should fall back to normal execution under Mutex<Engine> (views,
 // information_schema, subqueries, CTEs, UNIONs, or fast indexed point lookups).
+// Drop a table's cached frozen index bundle (memory hygiene on DROP TABLE;
+// correctness never depends on this because the cache is keyed by the unique
+// page_table_id and validated by write generation).
+pub fn evict_pin_idx_cache(mut eng: Engine, ptid: u64) {
+    let i: u64 = 0u64
+    while i < eng.pin_idx_cache.len_linear() {
+        if eng.pin_idx_cache.view_linear()[i].ptid == ptid {
+            let stale = eng.pin_idx_cache.swap_remove(i) catch { _ =>
+                PinIdxCacheEntry { ptid: 0u64, snap: std.sync.Shared.new(TableIndexSnap { gen: 0u64, pk_int_idx: Map.new(), indexes: [] }) }
+            }
+            std.sync.Shared.release(move stale.snap)
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+// Resolve the frozen immutable index bundle for one table pin. One bundle per
+// (db, table) write generation is cached in the engine behind std.sync.Shared:
+// the first pin of a generation deep-clones the index maps exactly once, and
+// every concurrent or later pin of the same generation shares the same bundle
+// with an O(1) refcount bump — zero cloning under Mutex<Engine>. Any write
+// mutation bumps write_gen, so a pin rebuilds at most once per write batch,
+// never once per reader. The frozen bundle stays alive as long as any pin
+// holds it, exactly matching the frozen pinned-page generation.
+priv fn resolve_pin_idx_share(
+    mut eng: Engine,
+    db_k: str,
+    tbl_k: str,
+    ptid: u64,
+    wgen: u64,
+) -> std.sync.Shared<TableIndexSnap> {
+    // The cache is keyed by page_table_id — unique for the table object's whole
+    // lifetime — so DROP+CREATE or RENAME can never collide a fresh table with
+    // a stale bundle keyed by name.
+    let centry: i64 = -1
+    let cscan: u64 = 0u64
+    while cscan < eng.pin_idx_cache.len_linear() {
+        if eng.pin_idx_cache.view_linear()[cscan].ptid == ptid {
+            centry = cscan.to_i64()
+            break
+        }
+        cscan = cscan + 1u64
+    }
+    if centry >= 0 {
+        let ce = eng.pin_idx_cache.view_linear()[centry.to_u64()]
+        let cached_gen = std.sync.Shared.with(ce.snap) { sn => sn.gen }
+        if cached_gen == wgen {
+            return std.sync.Shared.share(ce.snap)
+        }
+    }
+    if eng.dbs.get_view(db_k) is .Some(d2) {
+        if d2.tables.get_view(tbl_k) is .Some(t2) {
+            let snap_data = TableIndexSnap {
+                gen: wgen,
+                pk_int_idx: t2.pk_int_idx.clone(),
+                indexes: t2.indexes.clone(),
+            }
+            let nsnap = std.sync.Shared.new(move snap_data)
+            let out = std.sync.Shared.share(nsnap)
+            if centry >= 0 {
+                let stale = eng.pin_idx_cache.swap_remove(centry.to_u64()) catch { _ =>
+                    PinIdxCacheEntry { ptid: 0u64, snap: std.sync.Shared.new(TableIndexSnap { gen: 0u64, pk_int_idx: Map.new(), indexes: [] }) }
+                }
+                std.sync.Shared.release(move stale.snap)
+            }
+            eng.pin_idx_cache.push_linear(PinIdxCacheEntry { ptid, snap: move nsnap })
+            return move out
+        }
+    }
+    // Unreachable in practice (pinning verifies table existence first); an
+    // empty bundle is harmless because a missing table never resolves rows.
+    std.sync.Shared.new(TableIndexSnap { gen: 0u64, pk_int_idx: Map.new(), indexes: [] })
+}
+
 pub fn try_pin_select_snapshot(
     mut eng: Engine,
     sess: Session,
@@ -11376,8 +11706,7 @@ pub fn try_pin_select_snapshot(
         let t_live: u64 = 0u64
         let t_auto: i64 = 1
         let t_pk_col: Option<u64> = .None
-        let t_pk_idx: Map<i64, u64> = Map.new()
-        let t_indexes: Vec<TableIndex> = []
+        let t_wgen: u64 = 0u64
         if eng.dbs.get_view(db_k) is .Some(d) {
             if d.tables.get_view(tbl_k) is .Some(t) {
                 ptid = t.page_table_id
@@ -11386,15 +11715,14 @@ pub fn try_pin_select_snapshot(
                 t_col_map = t.col_map.clone()
                 t_live = t.live_count
                 t_auto = t.auto_inc
-                // Index entries map values to page row-ids, and the pinned pages
-                // keep the same row-ids — so the in-memory index clone is valid
-                // verbatim on the snapshot and point lookups never degrade into
-                // per-row full scans inside subqueries.
                 t_pk_col = t.pk_int_col
-                t_pk_idx = t.pk_int_idx.clone()
-                t_indexes = t.indexes.clone()
+                t_wgen = t.write_gen
             }
         }
+        // Zero-clone index sharing: pin-time work inside Mutex<Engine> is an
+        // O(1) refcount bump whenever a frozen bundle for the table's current
+        // write generation is already cached (see resolve_pin_idx_share).
+        let idx_share = resolve_pin_idx_share(mut eng, db_k, tbl_k, ptid, t_wgen)
         match eng.page_store.pin_table(ptid, now_ns, "select_ro") {
             .Ok(pinned) => {
                 let dl = eng.page_store.pin_deadline_ns(pinned.pin_id)
@@ -11414,18 +11742,27 @@ pub fn try_pin_select_snapshot(
                         live_count: t_live,
                         auto_inc: t_auto,
                         pk_int_col: t_pk_col,
-                        pk_int_idx: move t_pk_idx,
-                        indexes: move t_indexes,
+                        // Index data is NOT cloned into the shell: lookups resolve
+                        // through the shared frozen bundle registered in
+                        // snap_idx_shares (see snap_lookup_by_col). Index entries
+                        // map values to page row-ids, and the pinned pages keep
+                        // the same row-ids, so the frozen bundle is valid verbatim
+                        // on the snapshot.
+                        pk_int_idx: Map.new(),
+                        indexes: [],
                         fulltext: [],
                         foreign_keys: [],
                         checks: [],
+                        write_gen: 0u64,
                     }
                     sd.tables.insert(tbl_k.clone(), move shell)
                     snap_eng.dbs.insert(db_k.clone(), move sd)
                 }
+                snap_eng.snap_idx_shares.push_linear(SnapIdxShare { ptid: snap_ptid, snap: move idx_share })
                 pins.push_linear(move pinned)
             }
             .Err(_) => {
+                std.sync.Shared.release(move idx_share)
                 snap_eng.release()
                 for p in move pins { eng.page_store.unpin_table(move p) }
                 return .Err(.Err { code: 1021u16, sqlstate: "HY000", msg: "Snapshot pin limit exceeded; retry later" })
